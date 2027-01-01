@@ -12,7 +12,8 @@ import {
   profileIdBySubject,
   storeBlob,
 } from "./fixtures";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import { setupUsers } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 
@@ -279,7 +280,9 @@ describe("filesGateway/admin moderation queue", () => {
     expect(afterRetry?.moderatedAt).toBeUndefined();
     expect(afterRetry?.moderationCategories).toBeUndefined();
 
-    await flushScheduledFunctions(ctx.t);
+    const retryTaskId = afterRetry?.moderationTaskId;
+    if (!retryTaskId) throw new Error("missing retry moderation task");
+    await runModerationTask(ctx, retryTaskId);
     const afterFlush = await getFile(ctx.t, skippedId);
     expect(afterFlush?.moderationStatus).toBe("skipped");
 
@@ -459,7 +462,9 @@ describe("filesGateway/admin moderation queue", () => {
     expect(afterRetry?.moderatedAt).toBeUndefined();
     expect(afterRetry?.moderationCategories).toBeUndefined();
 
-    await flushScheduledFunctions(ctx.t);
+    const retryTaskId = afterRetry?.moderationTaskId;
+    if (!retryTaskId) throw new Error("missing retry moderation task");
+    await runModerationTask(ctx, retryTaskId);
     const afterFlush = await getFile(ctx.t, failedId);
     expect(afterFlush?.moderationStatus).toBe("skipped");
     const audits = await auditActions(ctx.t, orgA);

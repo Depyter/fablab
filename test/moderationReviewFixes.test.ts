@@ -1,19 +1,20 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { applyMessageModerationState } from "../convex/comms/service";
 import {
   moderateTextItems,
   validateTextContent,
 } from "../convex/content/service/moderation";
 import {
-  getModerationTargetAdapter,
+  applyModerationTargetState,
+  loadModerationTargetState,
   type ModerationTargetType,
 } from "../convex/content/service/moderationTargets";
+import { applyFileModeration } from "../convex/filesGateway/service";
 import {
-  assertFileModerationAdapterTransition,
-  assertModerationAdapterTransition,
-  FILE_MODERATION_ADAPTER_TRANSITIONS,
-  MODERATION_ADAPTER_TRANSITIONS,
+  assertFileModerationTransition,
+  assertModerationTransition,
 } from "../convex/lib/moderationState";
 import {
   auditActions,
@@ -25,6 +26,7 @@ import {
   storeBlob,
 } from "./fixtures";
 import { setupUsers, type TestSetup } from "./helper";
+import { runModerationAttempt, runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -45,32 +47,6 @@ const MOD_ENV = {
   ALLOW_UNMODERATED_FILES: undefined,
 } as const;
 
-const claimTask = async (
-  ctx: TestSetup,
-  taskId: Id<"moderationTasks">,
-  now: number,
-  leaseMs: number,
-) => {
-  const claim = await ctx.t.mutation(
-    internal.content.moderationQueue.claimModerationTask,
-    { taskId, now, leaseMs },
-  );
-  if (!claim.claimed) throw new Error("expected claim");
-  return claim.leaseUntil;
-};
-const applyTask = (
-  ctx: TestSetup,
-  taskId: Id<"moderationTasks">,
-  leaseUntil: number,
-  now?: number,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.applyModerationTaskResult, {
-    taskId,
-    flagged: false,
-    categories: "",
-    leaseUntil,
-    ...(now !== undefined ? { now } : {}),
-  });
 const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
   ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
 const getRes = (ctx: TestSetup, id: Id<"catalogResources">) =>
@@ -257,21 +233,23 @@ describe("moderation review fixes: provider error sanitization", () => {
             cause: new Error(RAW_CAUSE),
           }),
         );
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          await ctx.t.run((c) =>
-            c.db.patch("moderationTasks", taskId, {
-              nextAttemptAt: Date.now() - 1,
-            }),
-          );
-          const result = await ctx.t.action(
-            internal.content.moderationQueue.processModerationTask,
-            { taskId },
-          );
-          expect(result.error).toBe(
-            "OpenAI moderation request failed with status 429",
-          );
-          expect(result.error).not.toContain(RAW_SECRET);
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const result = await runModerationAttempt(ctx, taskId);
+          expect(result).toEqual({
+            kind: "failed",
+            error: "OpenAI moderation request failed with status 429",
+          });
+          expect(await getTask(ctx, taskId)).toMatchObject({
+            status: "pending",
+            attempts: attempt + 1,
+            lastError: "OpenAI moderation request failed with status 429",
+          });
         }
+        const final = await runModerationTask(ctx, taskId);
+        expect(final).toMatchObject({
+          kind: "failed",
+          error: "OpenAI moderation request failed with status 429",
+        });
         const task = await getTask(ctx, taskId);
         expect(task).toMatchObject({
           status: "failed",
@@ -297,49 +275,77 @@ describe("moderation review fixes: provider error sanitization", () => {
 });
 
 describe("moderation review fixes: transition enforcement across all targets", () => {
-  test("adapter transition matrices document strict legal reopen paths", () => {
-    expect(MODERATION_ADAPTER_TRANSITIONS).toEqual({
-      pending: ["clean", "flagged", "failed"],
-      clean: ["pending"],
-      flagged: ["pending"],
-      failed: ["pending"],
-    });
-    expect(FILE_MODERATION_ADAPTER_TRANSITIONS).toEqual({
-      pending: ["clean", "flagged", "failed", "skipped"],
-      clean: ["pending"],
-      flagged: ["pending"],
-      failed: ["pending"],
-      skipped: ["pending"],
-    });
-    expect(() =>
-      assertModerationAdapterTransition(undefined, "clean"),
-    ).not.toThrow();
-    expect(() =>
-      assertModerationAdapterTransition("pending", "clean"),
-    ).not.toThrow();
-    expect(() => assertModerationAdapterTransition("clean", "flagged")).toThrow(
+  test("strict transition guards enforce legal reopen paths", () => {
+    expect(() => assertModerationTransition(undefined, "clean")).not.toThrow();
+    expect(() => assertModerationTransition("pending", "clean")).not.toThrow();
+    expect(() => assertModerationTransition("clean", "pending")).not.toThrow();
+    expect(() => assertModerationTransition("clean", "flagged")).toThrow(
+      /Invalid moderation status transition/,
+    );
+    expect(() => assertModerationTransition("failed", "clean")).toThrow(
       /Invalid moderation status transition/,
     );
     expect(() =>
-      assertFileModerationAdapterTransition("pending", "skipped"),
+      assertFileModerationTransition("pending", "skipped"),
     ).not.toThrow();
-    expect(() =>
-      assertFileModerationAdapterTransition("clean", "skipped"),
-    ).toThrow(/Invalid moderation status transition/);
+    expect(() => assertFileModerationTransition("clean", "skipped")).toThrow(
+      /Invalid moderation status transition/,
+    );
   });
 
-  test("adapter applyState rejects illegal terminal outcome transitions for all six target types", async () => {
+  test("direct internal moderation writers reject flagged -> clean rewrites", async () => {
+    const ctx = await setupUsers();
+    const organizationId = await createOrg(ctx, "Direct Guard Org");
+    const targets = await insertTargetFixtures(ctx, organizationId);
+    const fileId = targets.fileRecord as Id<"fileRecords">;
+    const messageId = targets.commsMessage as Id<"commsMessages">;
+    await ctx.t.run(async (c) => {
+      await c.db.patch("fileRecords", fileId, {
+        moderationStatus: "flagged",
+        status: "flagged",
+      });
+      await c.db.patch("commsMessages", messageId, {
+        moderationStatus: "flagged",
+      });
+    });
+
+    await expect(
+      ctx.t.run((c) => applyFileModeration(c, { fileId, status: "clean" })),
+    ).rejects.toThrow(/Invalid moderation status transition/);
+    await expect(
+      ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+        fileId,
+        status: "clean",
+      }),
+    ).rejects.toThrow(/Invalid moderation status transition/);
+    await expect(
+      ctx.t.run((c) =>
+        applyMessageModerationState(c, {
+          messageId,
+          moderationStatus: "clean",
+        }),
+      ),
+    ).rejects.toThrow(/Invalid moderation status transition/);
+    expect(
+      await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
+    ).toMatchObject({ moderationStatus: "flagged" });
+    expect(
+      await ctx.t.run((c) => c.db.get("commsMessages", messageId)),
+    ).toMatchObject({ moderationStatus: "flagged" });
+  });
+
+  test("direct target updates reject illegal terminal outcome transitions for all six target types", async () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Transition Review Org");
     const targets = await insertTargetFixtures(ctx, organizationId);
     for (const targetType of Object.keys(targets) as ModerationTargetType[]) {
-      const adapter = getModerationTargetAdapter(targetType);
       const targetId = targets[targetType];
       for (const moderationStatus of ["flagged", "failed"] as const) {
         await expect(
           ctx.t.run((c) =>
-            adapter.applyState(
+            applyModerationTargetState(
               c,
+              targetType,
               targetId,
               { moderationStatus, moderationCategory: "illegal" },
               organizationId,
@@ -349,8 +355,11 @@ describe("moderation review fixes: transition enforcement across all targets", (
         ).rejects.toThrow(/Invalid moderation status transition/);
       }
       expect(
-        (await ctx.t.run((c) => adapter.loadState(c, targetId, organizationId)))
-          .moderationStatus,
+        (
+          await ctx.t.run((c) =>
+            loadModerationTargetState(c, targetType, targetId, organizationId),
+          )
+        ).moderationStatus,
         targetType,
       ).toBe("clean");
     }
@@ -361,7 +370,6 @@ describe("moderation review fixes: transition enforcement across all targets", (
     const organizationId = await createOrg(ctx, "Legal Transition Org");
     const targets = await insertTargetFixtures(ctx, organizationId);
     for (const targetType of Object.keys(targets) as ModerationTargetType[]) {
-      const adapter = getModerationTargetAdapter(targetType);
       const targetId = targets[targetType];
       for (const [moderationStatus, moderationCategory] of [
         ["clean", "ignored"],
@@ -370,8 +378,9 @@ describe("moderation review fixes: transition enforcement across all targets", (
       ] as const) {
         await expect(
           ctx.t.run((c) =>
-            adapter.applyState(
+            applyModerationTargetState(
               c,
+              targetType,
               targetId,
               { moderationStatus, moderationCategory },
               organizationId,
@@ -384,66 +393,99 @@ describe("moderation review fixes: transition enforcement across all targets", (
   });
 });
 
-describe("moderation review fixes: lease expiry enforcement", () => {
-  test("expired-but-unreclaimed lease rejects result and failure without applying", async () => {
+describe("moderation review fixes: fail-closed completion", () => {
+  test("canceled and unexpected skipped outcomes terminal-fail task and target with audit", async () => {
+    const ctx = await setupUsers();
+    const cases = [
+      {
+        orgName: "Canceled Moderation Org",
+        result: { kind: "canceled" as const },
+        expectedError: "Moderation job canceled",
+      },
+      {
+        orgName: "Skipped Moderation Org",
+        result: {
+          kind: "success" as const,
+          returnValue: { kind: "skipped" },
+        },
+        expectedError: "Moderation task returned malformed result",
+      },
+    ];
+    for (const entry of cases) {
+      const { organizationId, resourceId, taskId } =
+        await setupPendingResourceTask(
+          ctx,
+          entry.orgName,
+          `${entry.orgName} text`,
+        );
+      await ctx.t.mutation(
+        internal.content.moderationQueue.onModerationComplete,
+        {
+          workId: "test-work" as never,
+          context: { taskId },
+          result: entry.result,
+        },
+      );
+      expect(await getTask(ctx, taskId)).toMatchObject({
+        status: "failed",
+        lastError: entry.expectedError,
+      });
+      expect(await getRes(ctx, resourceId)).toMatchObject({
+        moderationStatus: "failed",
+        moderationTaskId: taskId,
+      });
+      const failureAudit = (await auditActions(ctx, organizationId)).find(
+        (row) =>
+          row.action === "moderation.failed" && row.targetId === resourceId,
+      );
+      expect(failureAudit?.details).toContain(entry.expectedError);
+    }
+  });
+});
+
+describe("moderation review fixes: stale worker isolation", () => {
+  test("completed tasks reject further provider work and stale completion leaves target untouched", async () => {
     await withEnv(MOD_ENV, async () => {
       const ctx = await setupUsers();
       const { resourceId, taskId } = await setupPendingResourceTask(
         ctx,
-        "Expired Lease Org",
-        "lease text",
+        "Stale Worker Org",
+        "stale text",
       );
-      const expiredLeaseUntil = await claimTask(
-        ctx,
-        taskId,
-        Date.now() - 10_000,
-        1_000,
-      );
-      expect(expiredLeaseUntil).toBeLessThan(Date.now());
-      await expect(applyTask(ctx, taskId, expiredLeaseUntil)).rejects.toThrow(
-        /expired/i,
-      );
-      await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.recordModerationFailure,
-          {
-            taskId,
-            error: "late failure",
-            leaseUntil: expiredLeaseUntil,
-          },
-        ),
-      ).rejects.toThrow(/expired/i);
-      expect(await getTask(ctx, taskId)).toMatchObject({
-        status: "pending",
-        attempts: 0,
-        leaseUntil: expiredLeaseUntil,
+      openaiMock.create.mockResolvedValue({
+        results: [{ flagged: false, categories: {} }],
       });
+      const result = await runModerationTask(ctx, taskId);
+      expect(result.kind).toBe("success");
       expect(await getRes(ctx, resourceId)).toMatchObject({
-        moderationStatus: "pending",
+        moderationStatus: "clean",
+        moderationTaskId: taskId,
       });
-
-      const freshLeaseUntil = await claimTask(ctx, taskId, Date.now(), 60_000);
-      await expect(applyTask(ctx, taskId, freshLeaseUntil)).resolves.toEqual({
-        applied: true,
-      });
+      openaiMock.create.mockClear();
+      await expect(
+        ctx.t.action(internal.content.moderationQueue.runModerationAction, {
+          taskId,
+        }),
+      ).resolves.toEqual({ kind: "stale" });
+      expect(openaiMock.create).not.toHaveBeenCalled();
+      await ctx.t.mutation(
+        internal.content.moderationQueue.onModerationComplete,
+        {
+          workId: "test-work" as never,
+          context: { taskId },
+          result: {
+            kind: "success",
+            returnValue: {
+              kind: "verdict",
+              flagged: true,
+              categories: "hate",
+            },
+          },
+        },
+      );
       expect(await getRes(ctx, resourceId)).toMatchObject({
         moderationStatus: "clean",
       });
-    });
-  });
-
-  test("lease mutation now parameter is validated", async () => {
-    await withEnv(MOD_ENV, async () => {
-      const ctx = await setupUsers();
-      const { taskId } = await setupPendingResourceTask(
-        ctx,
-        "Lease Now Org",
-        "now text",
-      );
-      const leaseUntil = await claimTask(ctx, taskId, Date.now(), 60_000);
-      await expect(
-        applyTask(ctx, taskId, leaseUntil, Number.NaN),
-      ).rejects.toThrow(/now must be a finite timestamp/);
     });
   });
 });

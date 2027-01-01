@@ -1,45 +1,48 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   PermanentProviderError,
-  ProviderError,
   sanitizeProviderErrorMessage,
-  TransientProviderError,
 } from "../convex/lib/providers/errors";
-import { moderateInputs } from "../convex/lib/providers/openai";
+import {
+  ModerationRequestError,
+  moderateInputs,
+} from "../convex/lib/providers/openai";
 import { processEmailEvent } from "../convex/notify/service/emailEvents";
 import { validateWebhookUrl } from "../shared/webhook";
 import { captureError } from "./fixtures";
 
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock("openai", () => ({
+  default: class MockOpenAI {
+    moderations = { create: openaiMock.create };
+  },
+}));
+
 const SECRET = "SECRET_MARKER_DO_NOT_LEAK_123456";
-type ModerationOptions = NonNullable<Parameters<typeof moderateInputs>[1]>;
-type FetchImpl = NonNullable<ModerationOptions["fetchImpl"]>;
 afterEach(() => {
   vi.restoreAllMocks();
+  openaiMock.create.mockReset();
 });
 const hasControlChars = (v: string) =>
   [...v].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
-function expectNoSecret(error: unknown): ProviderError {
-  expect(error).toBeInstanceOf(ProviderError);
-  const err = error as ProviderError;
+function expectNoSecret(error: unknown): ModerationRequestError {
+  expect(error).toBeInstanceOf(ModerationRequestError);
+  const err = error as ModerationRequestError;
   expect(err.message).not.toContain(SECRET);
   expect(err.cause).toBeUndefined();
   expect(String(err.cause)).not.toContain(SECRET);
   expect(JSON.stringify(err)).not.toContain(SECRET);
   return err;
 }
-const rejectModeration = (
-  fetchImpl: FetchImpl,
-  overrides: Partial<ModerationOptions> = {},
-) =>
-  captureError(() =>
+let moderationKeySeq = 0;
+const rejectModeration = async (thrown: unknown) => {
+  openaiMock.create.mockRejectedValueOnce(thrown);
+  return await captureError(() =>
     moderateInputs([{ type: "text", text: "hello" }], {
-      apiKey: "test-key",
-      fetchImpl,
-      maxAttempts: 1,
-      sleep: async () => {},
-      ...overrides,
+      apiKey: `test-key-security-${++moderationKeySeq}`,
     }),
   );
+};
 describe("IPv6 SSRF fail-closed outside 2000::/3", () => {
   it("blocks non-global-unicast literals", () => {
     for (const url of [
@@ -71,65 +74,66 @@ describe("IPv6 SSRF fail-closed outside 2000::/3", () => {
     );
   });
 });
-describe("OpenAI fetchImpl error sanitization", () => {
+describe("OpenAI provider error sanitization", () => {
   it("sanitizes secret-bearing Error throws and preserves status classification", async () => {
-    for (const [status, Expected] of [
-      [400, PermanentProviderError],
-      [429, TransientProviderError],
-      [503, TransientProviderError],
+    for (const [status, retryable] of [
+      [400, false],
+      [429, true],
+      [503, true],
     ] as const) {
       const err = expectNoSecret(
-        await rejectModeration(async () => {
-          throw Object.assign(new Error(`provider body ${SECRET}`), {
+        await rejectModeration(
+          Object.assign(new Error(`provider body ${SECRET}`), {
             status,
             cause: new Error(SECRET),
-          });
-        }),
+          }),
+        ),
       );
-      expect(err).toBeInstanceOf(Expected);
+      expect(err.retryable).toBe(retryable);
       expect(err).toMatchObject({
         message: `OpenAI moderation request failed with status ${status}`,
         status,
       });
     }
     const plain = expectNoSecret(
-      await rejectModeration(async () => {
-        throw new Error(`network down ${SECRET}`);
-      }),
+      await rejectModeration(new Error(`network down ${SECRET}`)),
     );
-    expect(plain).toBeInstanceOf(TransientProviderError);
+    expect(plain.retryable).toBe(true);
     expect(plain).toMatchObject({
       message: "OpenAI moderation request failed",
       status: undefined,
     });
   });
+
   it("sanitizes thrown strings and plain objects without leaking cause or detail", async () => {
-    for (const [label, thrown, Expected, message, status] of [
+    for (const [label, thrown, retryable, message, status] of [
       [
         "thrown string",
         `fetch exploded ${SECRET}`,
-        TransientProviderError,
+        true,
         "OpenAI moderation request failed",
+        undefined,
       ],
       [
         "plain object 401",
         { status: 401, message: SECRET, cause: new Error(SECRET) },
-        PermanentProviderError,
+        false,
         "OpenAI moderation request failed with status 401",
         401,
       ],
       [
         "plain object 429",
         { status: 429, code: "rate_limit", detail: SECRET },
-        TransientProviderError,
+        true,
         "OpenAI moderation request failed with status 429",
         429,
       ],
       [
         "plain object without status",
         { message: SECRET, nested: { cause: SECRET } },
-        TransientProviderError,
+        true,
         "OpenAI moderation request failed",
+        undefined,
       ],
       [
         "spoofed ProviderError",
@@ -138,54 +142,38 @@ describe("OpenAI fetchImpl error sanitization", () => {
           status: 400,
           cause: new Error(SECRET),
         }),
-        PermanentProviderError,
+        false,
         "OpenAI moderation request failed with status 400",
         400,
       ],
     ] as const) {
-      const err = expectNoSecret(
-        await rejectModeration(() => Promise.reject(thrown)),
-      );
-      expect(err, label).toBeInstanceOf(Expected);
+      const err = expectNoSecret(await rejectModeration(thrown));
+      expect(err.retryable, label).toBe(retryable);
       expect(err.message, label).toBe(message);
       expect(err.status, label).toBe(status);
     }
   });
-  it("preserves transient retry classification after sanitizing a thrown object", async () => {
-    let attempts = 0;
-    const result = await moderateInputs([{ type: "text", text: "retry me" }], {
-      apiKey: "test-key",
-      fetchImpl: async () => {
-        attempts += 1;
-        if (attempts === 1)
-          return Promise.reject({ status: 503, message: SECRET });
-        return new Response(
-          JSON.stringify({ results: [{ flagged: false, categories: {} }] }),
-          { status: 200 },
-        );
-      },
-      maxAttempts: 2,
-      retryBaseDelayMs: 0,
-      sleep: async () => {},
-    });
-    expect(result.flagged).toBe(false);
-    expect(attempts).toBe(2);
+
+  it("classifies a transient thrown object without retrying inside the provider helper", async () => {
+    const error = expectNoSecret(
+      await rejectModeration({ status: 503, message: SECRET }),
+    );
+    expect(error.retryable).toBe(true);
+    expect(error.status).toBe(503);
+    expect(openaiMock.create).toHaveBeenCalledTimes(1);
   });
-  it("preserves its own timeout ProviderError for fetchImpl-abort rejections", async () => {
+
+  it("maps timeouts to a sanitized transient error", async () => {
     const error = expectNoSecret(
       await rejectModeration(
-        async (_input, init) =>
-          await new Promise<Response>((_, reject) => {
-            init?.signal?.addEventListener("abort", () =>
-              reject(new Error(`aborted ${SECRET}`)),
-            );
-          }),
-        { timeoutMs: 5 },
+        Object.assign(new Error(`aborted ${SECRET}`), {
+          name: "APIConnectionTimeoutError",
+        }),
       ),
     );
-    expect(error).toBeInstanceOf(TransientProviderError);
+    expect(error.retryable).toBe(true);
+    expect(error.status).toBeUndefined();
     expect(error.message).toContain("timed out");
-    expect(error.code).toBe("timeout");
   });
 });
 describe("Resend email.failed reason redaction", () => {

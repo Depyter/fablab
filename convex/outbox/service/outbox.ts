@@ -568,6 +568,38 @@ export async function processDomainEventsService(
   return { processed, failed, deadLettered, pending };
 }
 
+const WAKE_BOOKING_MODERATION_SCAN = 100;
+
+/** Wake booking events that were deferred or dead-lettered on moderation. */
+export async function wakeBookingModerationEffects(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  args: { bookingId: string },
+): Promise<void> {
+  const rows = await ctx.db
+    .query("domainEvents")
+    .withIndex("by_aggregate", (q) =>
+      q.eq("aggregateType", "booking").eq("aggregateId", args.bookingId),
+    )
+    .order("asc")
+    .take(WAKE_BOOKING_MODERATION_SCAN);
+  let woke = false;
+  for (const row of rows) {
+    if (row.consumedAt !== 0 && row.deadLetteredAt === undefined) continue;
+    if (!row.lastError?.includes("Booking moderation pending")) continue;
+    await ctx.db.patch("domainEvents", row._id, {
+      consumedAt: 0,
+      attempts: 0,
+      nextAttemptAt: 0,
+      deadLetteredAt: undefined,
+      lastError: undefined,
+    });
+    woke = true;
+  }
+  if (woke) {
+    await scheduleOutboxWakeup(ctx, 0);
+  }
+}
+
 export async function listDomainEventsService(
   ctx: Pick<QueryCtx, "db"> & { actor: Actor },
   _args: { organizationId?: Id<"organizations"> } = {},

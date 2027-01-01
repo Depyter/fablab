@@ -20,7 +20,6 @@ import {
   sumStockMovementsForMaterialWithStats,
 } from "../catalog/service";
 import { getMessageInternal } from "../comms/service";
-import { getDueModerationTasks } from "../content/service";
 import {
   getEventTypeById,
   getOccurrenceById,
@@ -1800,7 +1799,6 @@ export interface SweepDueQueuesReport {
   notifications: boolean;
   reminders: boolean;
   webhooks: boolean;
-  moderation: boolean;
 }
 /** Hourly O(1) safety-net probe per queue; schedules only overdue workers. */
 export async function sweepDueQueues(
@@ -1808,16 +1806,13 @@ export async function sweepDueQueues(
   args: { now?: number } = {},
 ): Promise<SweepDueQueuesReport> {
   const now = args.now === undefined ? Date.now() : assertEpochMs(args.now);
-  const [outboxDue, notifications, reminders, webhooks, moderationDue] =
-    await Promise.all([
-      listDueDomainEventIdsService(ctx, { limit: 1, now }),
-      hasDueNotifications(ctx, now),
-      hasDueReminders(ctx, now),
-      hasDueWebhookDeliveries(ctx, now),
-      getDueModerationTasks(ctx, { limit: 1, now }),
-    ]);
+  const [outboxDue, notifications, reminders, webhooks] = await Promise.all([
+    listDueDomainEventIdsService(ctx, { limit: 1, now }),
+    hasDueNotifications(ctx, now),
+    hasDueReminders(ctx, now),
+    hasDueWebhookDeliveries(ctx, now),
+  ]);
   const outbox = outboxDue.length > 0;
-  const moderation = moderationDue.length > 0;
   if (outbox) {
     await ctx.scheduler.runAfter(
       0,
@@ -1846,12 +1841,5 @@ export async function sweepDueQueues(
       {},
     );
   }
-  if (moderation) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.content.moderationQueue.processDueModerationTasks,
-      {},
-    );
-  }
-  return { outbox, notifications, reminders, webhooks, moderation };
+  return { outbox, notifications, reminders, webhooks };
 }

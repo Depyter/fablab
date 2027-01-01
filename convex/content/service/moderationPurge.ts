@@ -3,7 +3,7 @@
 import { ConvexError } from "convex/values";
 import type { MutationCtx } from "../../_generated/server";
 import { resolveScanLimit } from "../../lib/invariants";
-import { getModerationTargetAdapter } from "./moderationTargets";
+import { clearModerationTargetTaskReference } from "./moderationTargets";
 
 const DEFAULT_PURGE_LIMIT = 200;
 const MAX_PURGE_LIMIT = 1_000;
@@ -34,8 +34,9 @@ export async function purgeModerationTasks(
       .take(limit);
     for (const row of rows) {
       if (row._creationTime >= cutoff) continue;
-      await getModerationTargetAdapter(row.targetType).clearTaskReference(
+      await clearModerationTargetTaskReference(
         ctx,
+        row.targetType,
         row.targetId,
         row._id,
       );

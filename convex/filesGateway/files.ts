@@ -1,10 +1,6 @@
 // Thin files-gateway endpoints over service/files.ts.
 import { v } from "convex/values";
-import {
-  internalAction,
-  internalMutation,
-  internalQuery,
-} from "../_generated/server";
+import { internalMutation, internalQuery } from "../_generated/server";
 import { authzAction, authzMutation, authzQuery } from "../lib/authz";
 import {
   applyFileModeration,
@@ -12,11 +8,11 @@ import {
   claimGatewayFiles as claimGatewayFilesService,
   generateUploadUrl as generateUploadUrlService,
   getFileRecordById,
+  getFileRecordForModeration,
   getFileStatuses as getFileStatusesService,
   getFileUrl as getFileUrlService,
   insertTrackedUpload,
   listFileRecordsByStorageId,
-  moderateFileRecord as moderateFileRecordService,
   purgeOrphanedFiles as purgeOrphanedFilesService,
   resolveUploadIntent,
   resolveUploadMetadata as resolveUploadMetadataService,
@@ -127,6 +123,11 @@ export const getRecordInternal = internalQuery({
   args: { fileId: v.id("fileRecords") },
   handler: async (ctx, args) => await getFileRecordById(ctx, args.fileId),
 });
+export const getRecordForModerationInternal = internalQuery({
+  args: { targetId: v.string() },
+  handler: async (ctx, args) =>
+    await getFileRecordForModeration(ctx, args.targetId),
+});
 export const applyModerationInternal = internalMutation({
   args: {
     fileId: v.id("fileRecords"),
@@ -146,16 +147,6 @@ export const setFileModeration = internalMutation({
   },
   handler: async (ctx, args) => {
     await setFileModerationService(ctx, args);
-  },
-});
-export const moderateFileRecord = internalAction({
-  args: {
-    fileId: v.id("fileRecords"),
-    attempt: v.optional(v.number()),
-    taskId: v.optional(v.id("moderationTasks")),
-  },
-  handler: async (ctx, args) => {
-    await moderateFileRecordService(ctx, args);
   },
 });
 export const purgeOrphanedFiles = internalMutation({

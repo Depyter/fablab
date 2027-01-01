@@ -13,9 +13,8 @@ import {
   sanitizeProviderErrorMessage,
 } from "../../lib/providers/errors";
 import {
-  getOpenAiClient,
+  ModerationRequestError,
   moderateTexts,
-  type OpenAiModerationClient,
 } from "../../lib/providers/openai";
 import { MODERATION_LIMITS } from "./limits";
 
@@ -163,17 +162,8 @@ export async function moderateTextItems(
   if (!texts.some((text) => text.trim().length > 0)) {
     return { flagged: false, categories: "" };
   }
-  const sdk = getOpenAiClient(apiKey, MODERATION_TIMEOUT_MS);
-  const client: OpenAiModerationClient = {
-    moderations: {
-      create: async (params, options) =>
-        await sdk.moderations.create(params, options),
-    },
-  };
   const result = await moderateTexts(texts, {
     apiKey,
-    client,
-    maxAttempts: 1,
     timeoutMs: MODERATION_TIMEOUT_MS,
   });
   return {
@@ -211,7 +201,7 @@ export async function validateTextContent(
     return await moderateTextItems(texts);
   } catch (error) {
     const safeMessage =
-      error instanceof ProviderError
+      error instanceof ProviderError || error instanceof ModerationRequestError
         ? sanitizeModerationErrorMessage(error)
         : "unexpected moderation error";
     console.error("Text content validation failed:", safeMessage);

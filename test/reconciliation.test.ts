@@ -1593,7 +1593,6 @@ describe("periodic reconciliation", () => {
       notifications: false,
       reminders: false,
       webhooks: false,
-      moderation: false,
     });
 
     await ctx.t.run((c) =>
@@ -1618,7 +1617,6 @@ describe("periodic reconciliation", () => {
       notifications: false,
       reminders: false,
       webhooks: false,
-      moderation: false,
     });
   });
 

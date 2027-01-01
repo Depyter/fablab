@@ -3,10 +3,7 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import {
-  enqueueFileModerationTask,
-  getModerationTask,
-} from "../../content/service";
+import { enqueueFileModerationTask } from "../../content/service";
 import {
   getProfileById,
   getProfileDisplayName,
@@ -15,7 +12,6 @@ import {
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
 import { compareByCreationDesc, resolveScanLimit } from "../../lib/invariants";
-import { isModerationLeaseActive } from "../../lib/moderationState";
 import { toLookaheadRowsPage } from "../../lib/pagination";
 import { getFileRecordById } from "./files";
 
@@ -289,23 +285,6 @@ export interface RetryFileModerationResult {
   fileId: Id<"fileRecords">;
   scheduled: true;
 }
-async function hasActiveFileModerationLease(
-  ctx: RetryCtx,
-  record: Doc<"fileRecords">,
-  now: number,
-): Promise<boolean> {
-  if (record.moderationTaskId === undefined) return false;
-  const task = await getModerationTask(ctx, {
-    taskId: record.moderationTaskId,
-  });
-  if (task?.targetType !== "fileRecord" || task.targetId !== record._id) {
-    return false;
-  }
-  return (
-    task.status === "pending" && isModerationLeaseActive(task.leaseUntil, now)
-  );
-}
-
 export async function retryFileModeration(
   ctx: RetryCtx,
   args: RetryFileModerationArgs,
@@ -324,11 +303,6 @@ export async function retryFileModeration(
   if (record.status === "flagged" || record.moderationStatus === "flagged") {
     throw new ConvexError(
       "Flagged files cannot be re-moderated: the blob is removed when a file is flagged",
-    );
-  }
-  if (await hasActiveFileModerationLease(ctx, record, Date.now())) {
-    throw new ConvexError(
-      "Moderation task is currently leased for processing; wait for the lease to expire before retrying",
     );
   }
   await enqueueFileModerationTask(ctx, {

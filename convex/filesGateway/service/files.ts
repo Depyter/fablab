@@ -13,16 +13,12 @@ import { compareByCreationAsc } from "../../lib/invariants";
 import {
   assertFileModerationTransition,
   type FileModerationStatus,
-  fileModerationRetryAt,
-  isModerationAttemptExhausted,
-  MODERATION_LEASE_MS,
 } from "../../lib/moderationState";
 import {
   safeErrorMessage,
   sanitizeProviderErrorMessage,
 } from "../../lib/providers/errors";
 import {
-  getOpenAiClient,
   type ModerationInput,
   moderateInputs,
 } from "../../lib/providers/openai";
@@ -38,8 +34,6 @@ import {
 } from "./storage";
 
 const filesApi = internal.filesGateway.files;
-const adminApi = internal.filesGateway.admin;
-const moderationQueue = internal.content.moderationQueue;
 const ALREADY_TRACKED_MESSAGE = "This uploaded file is already tracked";
 const FILE_REMOVED_MESSAGE =
   "This file was removed for violating content policies.";
@@ -116,6 +110,14 @@ export async function getFileRecordById(
   fileId: Id<"fileRecords">,
 ): Promise<Doc<"fileRecords"> | null> {
   return await ctx.db.get("fileRecords", fileId);
+}
+
+export async function getFileRecordForModeration(
+  ctx: DbCtx,
+  targetId: string,
+): Promise<Doc<"fileRecords"> | null> {
+  const fileId = ctx.db.normalizeId("fileRecords", targetId);
+  return fileId ? await getFileRecordById(ctx, fileId) : null;
 }
 
 export async function getFileRecordByStorageId(
@@ -1046,107 +1048,52 @@ async function evaluateFileModeration(
   }
   const { apiKey } = getOpenAiConfig();
   if (!apiKey) throw new Error("OPENAI_API_KEY is not configured");
-  const aggregated = await moderateInputs(items, {
-    client: getOpenAiClient(apiKey),
-    maxAttempts: 1,
-  });
+  const aggregated = await moderateInputs(items, { apiKey });
   return {
     effectiveMime: plan.effectiveMime,
     flagged: aggregated.flagged,
     categories: aggregated.categories.join(", "),
   };
 }
-export type FileModerationTaskStatus = Doc<"moderationTasks">["status"];
-export interface FileModerationTaskOutcome {
-  processed: boolean;
-  status: FileModerationTaskStatus | "skipped";
-  flagged?: boolean;
-  error?: string;
-}
-const FILE_TASK_SKIPPED: FileModerationTaskOutcome = {
-  processed: false,
-  status: "skipped",
-};
-async function failFileTaskAttempt(
+export type FileModerationEvaluation =
+  | {
+      kind: "result";
+      flagged: boolean;
+      categories: string;
+      mimeType: string;
+    }
+  | { kind: "skipped" }
+  | { kind: "superseded" }
+  | { kind: "permanentFailure"; error: string; category: string };
+
+/** Evaluate one file moderation task without mutating task/target state. */
+export async function evaluateFileModerationTask(
   ctx: ActionCtx,
-  args: {
-    taskId: Id<"moderationTasks">;
-    leaseUntil: number;
-    error: string;
-    permanent?: boolean;
-    failureCategory: string;
-  },
-): Promise<FileModerationTaskOutcome> {
-  try {
-    const failure = await ctx.runMutation(
-      moderationQueue.recordModerationFailure,
-      {
-        taskId: args.taskId,
-        error: args.error,
-        leaseUntil: args.leaseUntil,
-        ...(args.permanent === true ? { permanent: true } : {}),
-        failureCategory: args.failureCategory,
-      },
-    );
-    return { processed: true, status: failure.status, flagged: false };
-  } catch (error) {
-    logGatewayError("Gateway moderation failure record failed:", error);
-    return FILE_TASK_SKIPPED;
-  }
-}
-async function moderateFileRecordTask(
-  ctx: ActionCtx,
-  args: { fileId: string; taskId: Id<"moderationTasks"> },
-): Promise<FileModerationTaskOutcome> {
-  const claim = await ctx.runMutation(moderationQueue.claimModerationTask, {
-    taskId: args.taskId,
-    now: Date.now(),
-    leaseMs: MODERATION_LEASE_MS,
+  args: { targetId: string },
+): Promise<FileModerationEvaluation> {
+  const record = await ctx.runQuery(filesApi.getRecordForModerationInternal, {
+    targetId: args.targetId,
   });
-  if (!claim.claimed) return FILE_TASK_SKIPPED;
-  const task = claim.task;
-  const fileId = claim.fileRecordTargetId;
-  if (
-    task.targetType !== "fileRecord" ||
-    task.targetId !== args.fileId ||
-    fileId === undefined
-  )
-    return FILE_TASK_SKIPPED;
-  const lease = { taskId: args.taskId, leaseUntil: claim.leaseUntil };
-  const record = await ctx.runQuery(filesApi.getRecordInternal, { fileId });
   if (!record) {
-    return await failFileTaskAttempt(ctx, {
-      ...lease,
+    return {
+      kind: "permanentFailure",
       error: "Gateway moderation target not found",
-      permanent: true,
-      failureCategory: "moderation-unavailable",
-    });
+      category: "moderation-unavailable",
+    };
   }
   if (record.moderatedAt || record.moderationStatus !== "pending") {
-    const abandoned = await ctx.runMutation(
-      moderationQueue.abandonModerationTask,
-      lease,
-    );
-    return abandoned.abandoned
-      ? { processed: true, status: "superseded", flagged: false }
-      : FILE_TASK_SKIPPED;
+    return { kind: "superseded" };
   }
   if (!getOpenAiConfig().apiKey) {
-    await ctx.runMutation(moderationQueue.applyModerationTaskSkip, lease);
-    return { processed: true, status: "skipped", flagged: false };
+    return { kind: "skipped" };
   }
   try {
     const evaluated = await evaluateFileModeration(ctx, record);
-    await ctx.runMutation(moderationQueue.applyModerationTaskResult, {
-      ...lease,
+    return {
+      kind: "result",
       flagged: evaluated.flagged,
       categories: evaluated.categories,
       mimeType: evaluated.effectiveMime,
-    });
-    return {
-      processed: true,
-      status: evaluated.flagged ? "flagged" : "clean",
-      flagged: evaluated.flagged,
     };
   } catch (error) {
     if (error instanceof PermanentModerationError) {
@@ -1155,117 +1102,14 @@ async function moderateFileRecordTask(
         error,
         record._id,
       );
-      return await failFileTaskAttempt(ctx, {
-        ...lease,
+      return {
+        kind: "permanentFailure",
         error: error.message,
-        permanent: true,
-        failureCategory: error.category,
-      });
+        category: error.category,
+      };
     }
     logGatewayError("Gateway moderation failed:", error);
-    return await failFileTaskAttempt(ctx, {
-      ...lease,
-      error: errorMessageOf(error),
-      failureCategory: "moderation-unavailable",
-    });
-  }
-}
-
-export async function runFileModerationTask(
-  ctx: ActionCtx,
-  args: { fileId: Id<"fileRecords"> | string; taskId: Id<"moderationTasks"> },
-): Promise<FileModerationTaskOutcome> {
-  return await moderateFileRecordTask(ctx, args);
-}
-async function isLegacyModerationStillCurrent(
-  ctx: ActionCtx,
-  fileId: Id<"fileRecords">,
-): Promise<boolean> {
-  const current = await ctx.runQuery(filesApi.getRecordInternal, { fileId });
-  return (
-    current !== null &&
-    current.moderatedAt === undefined &&
-    current.moderationStatus === "pending" &&
-    current.moderationTaskId === undefined
-  );
-}
-
-export async function moderateFileRecord(
-  ctx: ActionCtx,
-  args: {
-    fileId: Id<"fileRecords">;
-    attempt?: number;
-    taskId?: Id<"moderationTasks">;
-  },
-): Promise<void> {
-  const attempt = args.attempt ?? 0;
-  if (!Number.isSafeInteger(attempt) || attempt < 0)
-    throw new ConvexError("attempt must be a non-negative integer");
-  if (args.taskId !== undefined) {
-    await moderateFileRecordTask(ctx, {
-      fileId: args.fileId,
-      taskId: args.taskId,
-    });
-    return;
-  }
-  const fileId = args.fileId;
-  const record = await ctx.runQuery(filesApi.getRecordInternal, { fileId });
-  if (
-    !record ||
-    record.moderatedAt ||
-    record.moderationStatus !== "pending" ||
-    record.moderationTaskId !== undefined
-  )
-    return;
-  const applyLegacy = async (result: {
-    status: "clean" | "flagged" | "failed" | "skipped" | "pending";
-    categories?: string;
-    mimeType?: string;
-  }): Promise<boolean> => {
-    if (!(await isLegacyModerationStillCurrent(ctx, fileId))) return false;
-    await ctx.runMutation(adminApi.applyLegacyModerationInternal, {
-      fileId,
-      ...result,
-    });
-    return true;
-  };
-  if (!getOpenAiConfig().apiKey) {
-    await applyLegacy({ status: "skipped" });
-    return;
-  }
-  try {
-    const evaluated = await evaluateFileModeration(ctx, record);
-    await applyLegacy({
-      status: evaluated.flagged ? "flagged" : "clean",
-      categories: evaluated.categories || undefined,
-      mimeType: evaluated.effectiveMime,
-    });
-  } catch (error) {
-    if (error instanceof PermanentModerationError) {
-      logGatewayError(
-        "Gateway moderation rejected file content:",
-        error,
-        record._id,
-      );
-      await applyLegacy({ status: "failed", categories: error.category });
-      return;
-    }
-    logGatewayError("Gateway moderation failed:", error);
-    if (!(await isLegacyModerationStillCurrent(ctx, fileId))) return;
-    if (!isModerationAttemptExhausted(attempt + 1)) {
-      const now = Date.now();
-      await ctx.scheduler.runAfter(
-        fileModerationRetryAt(now, attempt) - now,
-        filesApi.moderateFileRecord,
-        { fileId, attempt: attempt + 1 },
-      );
-    } else {
-      await ctx.runMutation(adminApi.applyLegacyModerationInternal, {
-        fileId,
-        status: "failed",
-        categories: "moderation-unavailable",
-      });
-    }
+    throw error;
   }
 }
 

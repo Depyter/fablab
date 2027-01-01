@@ -315,6 +315,10 @@ describe("Phase 7.2 payment gaps", () => {
 
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId: p2.fileId,
+      status: "pending",
+    });
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId: p2.fileId,
       status: "flagged",
       categories: "violence",
     });

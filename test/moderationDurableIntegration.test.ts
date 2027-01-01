@@ -10,7 +10,8 @@ import {
   moderationResponse,
   storeBlob,
 } from "./fixtures";
-import { flushScheduledFunctions, setupUsers, type TestActor } from "./helper";
+import { setupUsers, type TestActor } from "./helper";
+import { runModerationAttempt, runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -68,39 +69,6 @@ const firstTask = async (
   return requireRow(tasks[0], label);
 };
 
-const scheduledJobNames = (ctx: Ctx) =>
-  ctx.t.run(async (c) =>
-    (await c.db.system.query("_scheduled_functions").collect()).map((j) =>
-      String(j.name),
-    ),
-  );
-
-const claimTask = (
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
-  now: number,
-  leaseMs = 60_000,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.claimModerationTask, {
-    taskId,
-    now,
-    leaseMs,
-  });
-
-const recordFailure = (
-  ctx: Ctx,
-  taskId: Id<"moderationTasks">,
-  error: string,
-  leaseUntil: number,
-  now?: number,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.recordModerationFailure, {
-    taskId,
-    error,
-    leaseUntil,
-    ...(now !== undefined ? { now } : {}),
-  });
-
 const listMsgs = (
   ctx: Ctx,
   organizationId: Id<"organizations">,
@@ -143,16 +111,6 @@ const uploadFile = async (
   return { fileId: tracked.fileId as Id<"fileRecords">, storageId };
 };
 
-const moderateFile = (
-  ctx: Ctx,
-  fileId: Id<"fileRecords">,
-  taskId: Id<"moderationTasks">,
-) =>
-  ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-    fileId,
-    taskId,
-  });
-
 const createChat = async (ctx: Ctx, orgName: string) => {
   const organizationId = await createOrg(ctx, orgName);
   const { conversationId } = await ctx.tMaker.mutation(
@@ -180,32 +138,20 @@ afterEach(() => {
 });
 
 describe("durable moderation integration: production chat send path", () => {
-  const originalFetch = globalThis.fetch;
-
   beforeEach(() => {
     openaiMock.create.mockReset();
   });
 
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  test("sendMessage creates a shared queue task, hides until generic worker cleans it, and purge clears pointer", async () => {
+  test("sendMessage creates a shared queue task, hides until worker cleans it, and purge clears pointer", async () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const { organizationId, conversationId, threadId } = await createChat(
         ctx,
         "Durable Chat Queue Org",
       );
-      let fetchCalls = 0;
-      globalThis.fetch = (async () => {
-        fetchCalls += 1;
-        return {
-          ok: true,
-          status: 200,
-          json: async () => moderationResponse([{ flagged: false }]),
-        } as Response;
-      }) as typeof fetch;
+      openaiMock.create.mockResolvedValue(
+        moderationResponse([{ flagged: false }]),
+      );
 
       const sent = await sendMsg(
         ctx,
@@ -234,20 +180,15 @@ describe("durable moderation integration: production chat send path", () => {
         moderationStatus: "pending",
         moderationTaskId: task._id,
       });
-      const jobNames = await scheduledJobNames(ctx);
-      expect(jobNames.some((n) => n.includes("processModerationTask"))).toBe(
-        true,
-      );
-      expect(jobNames.some((n) => n.includes("moderateMessage"))).toBe(false);
-
       expect(
         (await listMsgs(ctx, organizationId, threadId)).find(
           (r) => r._id === sent.messageId,
         ),
       ).toMatchObject({ content: "", moderationStatus: "pending" });
 
-      await flushScheduledFunctions(ctx.t);
-      expect(fetchCalls).toBe(1);
+      const completed = await runModerationTask(ctx, task._id);
+      expect(completed.kind).toBe("success");
+      expect(openaiMock.create).toHaveBeenCalledTimes(1);
       expect(
         requireRow(await getMsg(ctx, sent.messageId), "clean message"),
       ).toMatchObject({
@@ -282,7 +223,8 @@ describe("durable moderation integration: production chat send path", () => {
     });
   });
 
-  test("chat task lease exclusivity, retry backoff, terminal failed, and stale internal action", async () => {
+  test("retry attempts terminal-fail after three failures and stale manual moderation wins", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const { organizationId, conversationId, threadId } = await createChat(
@@ -303,55 +245,26 @@ describe("durable moderation integration: production chat send path", () => {
         "chat task",
       );
 
-      const claimNow = Date.now() + 1_000_000;
-      const claim = await claimTask(ctx, task._id, claimNow);
-      if (!claim.claimed) throw new Error("expected initial claim");
-      expect(await claimTask(ctx, task._id, claimNow + 1_000)).toEqual({
-        claimed: false,
-      });
-      await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.applyModerationTaskResult,
-          {
-            taskId: task._id,
-            flagged: false,
-            categories: "",
-            leaseUntil: claim.leaseUntil - 1,
-          },
-        ),
-      ).rejects.toThrow(/stale/);
-
-      let activeClaim = claim;
-      for (const [idx, minDelay] of [29_000, 119_000].entries()) {
-        const before = Date.now();
-        expect(
-          await recordFailure(
-            ctx,
-            task._id,
-            "provider 503",
-            activeClaim.leaseUntil,
-          ),
-        ).toEqual({ attempts: idx + 1, status: "pending" });
-        const after = requireRow(
-          await getTask(ctx, task._id),
-          `task after failure ${idx + 1}`,
-        );
-        expect(after).toMatchObject({ status: "pending", attempts: idx + 1 });
-        expect(after.leaseUntil).toBeUndefined();
-        expect(after.nextAttemptAt).toBeGreaterThanOrEqual(before + minDelay);
-        const nextClaim = await claimTask(ctx, task._id, after.nextAttemptAt);
-        if (!nextClaim.claimed) throw new Error(`expected claim ${idx + 2}`);
-        activeClaim = nextClaim;
+      openaiMock.create.mockRejectedValue(
+        Object.assign(new Error("provider busy"), { status: 503 }),
+      );
+      for (const idx of [1, 2]) {
+        const result = await runModerationAttempt(ctx, task._id);
+        expect(result).toEqual({
+          kind: "failed",
+          error: "OpenAI moderation request failed with status 503",
+        });
+        expect(await getTask(ctx, task._id)).toMatchObject({
+          status: "pending",
+          attempts: idx,
+          lastError: "OpenAI moderation request failed with status 503",
+        });
       }
-
-      expect(
-        await recordFailure(
-          ctx,
-          task._id,
-          "provider 503",
-          activeClaim.leaseUntil,
-        ),
-      ).toEqual({ attempts: 3, status: "failed" });
+      const terminal = await runModerationTask(ctx, task._id);
+      expect(terminal).toMatchObject({
+        kind: "failed",
+        error: "OpenAI moderation request failed with status 503",
+      });
       const failedTask = requireRow(
         await getTask(ctx, task._id),
         "failed chat task",
@@ -390,25 +303,12 @@ describe("durable moderation integration: production chat send path", () => {
         status: "flagged",
         category: "violence",
       });
-      let staleFetchCalls = 0;
-      globalThis.fetch = (async () => {
-        staleFetchCalls += 1;
-        return {
-          ok: true,
-          status: 200,
-          json: async () => moderationResponse([{ flagged: false }]),
-        } as Response;
-      }) as typeof fetch;
+      openaiMock.create.mockResolvedValue(
+        moderationResponse([{ flagged: false }]),
+      );
       await expect(
-        ctx.t.action(internal.content.moderationQueue.processModerationTask, {
-          taskId: manualTask._id,
-        }),
-      ).resolves.toMatchObject({
-        processed: true,
-        status: "clean",
-        applied: false,
-      });
-      expect(staleFetchCalls).toBe(1);
+        runModerationTask(ctx, manualTask._id),
+      ).resolves.toMatchObject({ kind: "success" });
       expect(await getMsg(ctx, manualSent.messageId)).toMatchObject({
         moderationStatus: "flagged",
         moderationCategory: "violence",
@@ -417,47 +317,6 @@ describe("durable moderation integration: production chat send path", () => {
         status: "clean",
         texts: [],
       });
-    });
-  });
-
-  test("recordModerationFailure schedules retries from the injected now clock", async () => {
-    await withEnv(DURABLE_ENV, async () => {
-      const ctx = await setupUsers();
-      const { organizationId, conversationId, threadId } = await createChat(
-        ctx,
-        "Durable Moderation Clock Org",
-      );
-      const sent = await sendMsg(
-        ctx,
-        organizationId,
-        conversationId,
-        threadId,
-        "clock-injected moderation task",
-      );
-      const task = await firstTask(
-        ctx,
-        "commsMessage",
-        sent.messageId,
-        "clock chat task",
-      );
-      const claimNow = 1_800_000_000_000;
-      const claim = await claimTask(ctx, task._id, claimNow);
-      if (!claim.claimed) throw new Error("expected clock claim");
-      const failureNow = claimNow + 5_000;
-      await expect(
-        recordFailure(
-          ctx,
-          task._id,
-          "provider 503",
-          claim.leaseUntil,
-          failureNow,
-        ),
-      ).resolves.toEqual({ attempts: 1, status: "pending" });
-      const after = requireRow(
-        await getTask(ctx, task._id),
-        "clock task after failure",
-      );
-      expect(after.nextAttemptAt).toBe(failureNow + 30_000);
     });
   });
 
@@ -484,11 +343,6 @@ describe("durable moderation integration: production chat send path", () => {
         expect(
           await tasksForTarget(ctx, "commsMessage", sent.messageId),
         ).toHaveLength(0);
-        expect(
-          (await scheduledJobNames(ctx)).some((n) =>
-            n.includes("processModerationTask"),
-          ),
-        ).toBe(false);
         expect(
           (await listMsgs(ctx, organizationId, threadId)).find(
             (m) => m._id === sent.messageId,
@@ -529,7 +383,7 @@ describe("durable moderation integration: production file upload path", () => {
     openaiMock.create.mockReset();
   });
 
-  test("trackUpload creates a durable fileRecord task, hidden until dedicated worker cleans it, and purge clears pointer", async () => {
+  test("trackUpload creates a durable fileRecord task, hidden until worker cleans it, and purge clears pointer", async () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Queue Org");
@@ -556,11 +410,6 @@ describe("durable moderation integration: production file upload path", () => {
         moderationTaskId: task._id,
       });
       expect(isFileEligible(record)).toBe(false);
-      expect(
-        (await scheduledJobNames(ctx)).some((n) =>
-          n.includes("moderateFileRecord"),
-        ),
-      ).toBe(true);
 
       await expect(
         ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
@@ -577,7 +426,7 @@ describe("durable moderation integration: production file upload path", () => {
         }),
       ]);
 
-      await flushScheduledFunctions(ctx.t);
+      await runModerationTask(ctx, task._id);
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
       const cleanRecord = requireRow(
         await getFile(ctx.t, fileId),
@@ -620,7 +469,7 @@ describe("durable moderation integration: production file upload path", () => {
     });
   });
 
-  test("file worker retries with backoff, dead-letters after max attempts, and reclaims expired leases", async () => {
+  test("file worker retries failures, terminal-fails at max attempts, and records audits", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
@@ -632,51 +481,34 @@ describe("durable moderation integration: production file upload path", () => {
         fileId,
         "retry file task",
       );
-      openaiMock.create.mockRejectedValue(new Error("provider 503"));
+      openaiMock.create.mockRejectedValue(
+        Object.assign(new Error("provider 503"), { status: 503 }),
+      );
 
-      const beforeFirst = Date.now();
-      await flushScheduledFunctions(ctx.t);
-      let taskAfter = requireRow(
-        await getTask(ctx, task._id),
-        "task after first failure",
-      );
-      expect(taskAfter).toMatchObject({
-        status: "pending",
-        attempts: 1,
-        lastError: "OpenAI moderation request failed",
-      });
-      expect(taskAfter.leaseUntil).toBeUndefined();
-      expect(taskAfter.nextAttemptAt).toBeGreaterThanOrEqual(
-        beforeFirst + 29_000,
-      );
-      expect(await getFile(ctx.t, fileId)).toMatchObject({
-        moderationStatus: "pending",
-        moderationTaskId: task._id,
-      });
+      for (const idx of [1, 2]) {
+        const result = await runModerationAttempt(ctx, task._id);
+        expect(result).toEqual({
+          kind: "failed",
+          error: "OpenAI moderation request failed with status 503",
+        });
+        const taskAfter = requireRow(
+          await getTask(ctx, task._id),
+          `task after failure ${idx}`,
+        );
+        expect(taskAfter).toMatchObject({
+          status: "pending",
+          attempts: idx,
+          categories: "moderation-unavailable",
+          lastError: "OpenAI moderation request failed with status 503",
+        });
+        expect(await getFile(ctx.t, fileId)).toMatchObject({
+          moderationStatus: "pending",
+          moderationTaskId: task._id,
+        });
+      }
 
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, {
-          nextAttemptAt: Date.now() - 1,
-        }),
-      );
-      await moderateFile(ctx, fileId, task._id);
-      taskAfter = requireRow(
-        await getTask(ctx, task._id),
-        "task after second failure",
-      );
-      expect(taskAfter).toMatchObject({ status: "pending", attempts: 2 });
-      expect(taskAfter.leaseUntil).toBeUndefined();
-
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, {
-          nextAttemptAt: Date.now() - 1,
-        }),
-      );
-      const retryJobsBefore = (await scheduledJobNames(ctx)).filter((n) =>
-        n.includes("moderateFileRecord"),
-      ).length;
-      await moderateFile(ctx, fileId, task._id);
-      expect(openaiMock.create).toHaveBeenCalledTimes(3);
+      const terminal = await runModerationTask(ctx, task._id);
+      expect(terminal).toMatchObject({ kind: "failed" });
       const deadFileTask = requireRow(
         await getTask(ctx, task._id),
         "dead file task",
@@ -694,65 +526,16 @@ describe("durable moderation integration: production file upload path", () => {
         moderationTaskId: task._id,
         status: "pending",
       });
-      const retryJobsAfter = (await scheduledJobNames(ctx)).filter((n) =>
-        n.includes("moderateFileRecord"),
-      ).length;
-      expect(retryJobsAfter).toBe(retryJobsBefore);
       const audits = await auditActions(ctx.t, organizationId);
       for (const action of ["files.moderationFailed", "moderation.failed"]) {
         expect(
           audits.some((r) => r.action === action && r.targetId === fileId),
         ).toBe(true);
       }
-
-      openaiMock.create.mockReset();
-      mockCleanOpenAI();
-      const { fileId: fileId2 } = await uploadFile(
-        ctx,
-        ctx.tMaker,
-        "reclaim.png",
-      );
-      const task2 = await firstTask(
-        ctx,
-        "fileRecord",
-        fileId2,
-        "reclaim file task",
-      );
-      const claimNow = Date.now();
-      const shortClaim = await claimTask(ctx, task2._id, claimNow, 1);
-      if (!shortClaim.claimed) throw new Error("expected short claim");
-      expect(await claimTask(ctx, task2._id, claimNow, 60_000)).toEqual({
-        claimed: false,
-      });
-      await expect(
-        ctx.t.mutation(
-          internal.content.moderationQueue.applyModerationTaskResult,
-          {
-            taskId: task2._id,
-            flagged: false,
-            categories: "",
-            leaseUntil: shortClaim.leaseUntil - 1,
-            mimeType: "image/png",
-          },
-        ),
-      ).rejects.toThrow(/stale/);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      await moderateFile(ctx, fileId2, task2._id);
-      expect(openaiMock.create).toHaveBeenCalledTimes(1);
-      expect(await getFile(ctx.t, fileId2)).toMatchObject({
-        moderationStatus: "clean",
-        moderationTaskId: task2._id,
-      });
-      const cleanReclaimedTask = requireRow(
-        await getTask(ctx, task2._id),
-        "clean reclaimed task",
-      );
-      expect(cleanReclaimedTask.status).toBe("clean");
-      expect(cleanReclaimedTask.leaseUntil).toBeUndefined();
     });
   });
 
-  test("file permanent failures terminal-fail immediately; stale manual verdicts abandon tasks; untagged uploads queue with optional org", async () => {
+  test("file permanent failures terminal-fail immediately; stale manual verdicts supersede tasks; untagged uploads queue", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
@@ -770,7 +553,7 @@ describe("durable moderation integration: production file upload path", () => {
         mismatchId,
         "mismatch task",
       );
-      await moderateFile(ctx, mismatchId, mismatchTask._id);
+      await runModerationTask(ctx, mismatchTask._id);
       expect(openaiMock.create).not.toHaveBeenCalled();
       const mismatchTaskAfter = requireRow(
         await getTask(ctx, mismatchTask._id),
@@ -806,7 +589,7 @@ describe("durable moderation integration: production file upload path", () => {
         status: "flagged",
         categories: "violence",
       });
-      await moderateFile(ctx, staleId, staleTask._id);
+      await runModerationTask(ctx, staleTask._id);
       expect(openaiMock.create).not.toHaveBeenCalled();
       const staleTaskAfter = requireRow(
         await getTask(ctx, staleTask._id),
@@ -841,7 +624,7 @@ describe("durable moderation integration: production file upload path", () => {
       expect(untaggedRecord.moderationTaskId).toBe(untaggedTask._id);
       expect(organizationId).toBeDefined();
       mockCleanOpenAI();
-      await moderateFile(ctx, untaggedId, untaggedTask._id);
+      await runModerationTask(ctx, untaggedTask._id);
       expect(await getFile(ctx.t, untaggedId)).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: untaggedTask._id,
@@ -869,11 +652,6 @@ describe("durable moderation integration: production file upload path", () => {
         expect(record.moderationStatus).toBe("skipped");
         expect(record.moderationTaskId).toBeUndefined();
         expect(await tasksForTarget(ctx, "fileRecord", fileId)).toHaveLength(0);
-        expect(
-          (await scheduledJobNames(ctx)).some((n) =>
-            n.includes("moderateFileRecord"),
-          ),
-        ).toBe(false);
         expect(isFileEligible(record)).toBe(false);
       },
     );
@@ -887,7 +665,11 @@ describe("durable moderation integration: production file upload path", () => {
         "queued skip task",
       );
       await withEnv({ OPENAI_API_KEY: undefined }, async () => {
-        await moderateFile(ctx, fileId, task._id);
+        const result = await runModerationTask(ctx, task._id);
+        expect(result).toMatchObject({
+          kind: "success",
+          returnValue: { kind: "skipped" },
+        });
       });
       const skippedTask = requireRow(
         await getTask(ctx, task._id),
@@ -907,7 +689,7 @@ describe("durable moderation integration: production file upload path", () => {
     });
   });
 
-  test("processModerationTask dispatches fileRecord tasks to the dedicated pipeline, never generic text moderation", async () => {
+  test("fileRecord tasks use the dedicated file pipeline, never generic text moderation", async () => {
     await withEnv(DURABLE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Durable File Dispatch Org");
@@ -941,11 +723,7 @@ describe("durable moderation integration: production file upload path", () => {
       await ctx.t.run((c) =>
         c.db.patch("fileRecords", fileId, { moderationTaskId: taskId }),
       );
-      await expect(
-        ctx.t.action(internal.content.moderationQueue.processModerationTask, {
-          taskId,
-        }),
-      ).resolves.toMatchObject({ processed: true, status: "failed" });
+      await runModerationTask(ctx, taskId);
       expect(openaiMock.create).not.toHaveBeenCalled();
       expect(await getTask(ctx, taskId)).toMatchObject({
         status: "failed",

@@ -913,10 +913,8 @@ export default defineSchema({
     categories: v.optional(v.string()),
     lastError: v.optional(v.string()),
   })
-    .index("by_status_next", ["status", "nextAttemptAt"])
     .index("by_target_status", ["targetType", "targetId", "status"])
     // Needed for retention purge ordered by creation time rather than nextAttemptAt.
-    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_status", ["status"]),
 
   paymentIntents: defineTable({

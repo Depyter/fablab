@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
 import { idempotencyKey, retryBackoffSeconds } from "../shared/notifications";
@@ -13,7 +13,15 @@ import {
   profileIdBySubject,
 } from "./fixtures";
 import { flushScheduledFunctions, setupUsers, type TestSetup } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 import { withEnv, withUnmoderatedText } from "./testEnv";
+
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock("openai", () => ({
+  default: class MockOpenAI {
+    moderations = { create: openaiMock.create };
+  },
+}));
 
 type MutCtx = Parameters<Parameters<TestSetup["t"]["run"]>[0]>[0];
 type OrgId = Id<"organizations">;
@@ -306,88 +314,80 @@ describe("comms-review chat moderation fail-closed", () => {
       });
 
     let responseKind: "clean" | "flagged" | "empty" | "malformed" = "clean";
-    let fetchCalls = 0;
+    openaiMock.create.mockReset();
+    openaiMock.create.mockImplementation(async (params: unknown) => {
+      const input =
+        typeof params === "object" &&
+        params !== null &&
+        "input" in params &&
+        Array.isArray((params as { input?: unknown }).input)
+          ? (params as { input: unknown[] }).input
+          : [{ text: "x" }];
+      const results =
+        responseKind === "clean"
+          ? input.map(() => ({
+              flagged: false,
+              categories: { violence: false },
+            }))
+          : responseKind === "flagged"
+            ? input.map(() => ({
+                flagged: true,
+                categories: { violence: true },
+              }))
+            : responseKind === "empty"
+              ? []
+              : [{ flagged: "yes" }];
+      return { results };
+    });
     await withEnv(
       { ALLOW_UNMODERATED_TEXT: undefined, OPENAI_API_KEY: "review-test-key" },
-      () =>
-        withMockFetch(
-          (async () => {
-            fetchCalls++;
-            const results =
-              responseKind === "clean"
-                ? [{ flagged: false, categories: { violence: false } }]
-                : responseKind === "flagged"
-                  ? [{ flagged: true, categories: { violence: true } }]
-                  : responseKind === "empty"
-                    ? []
-                    : [{ flagged: "yes" }];
-            return {
-              ok: true,
-              status: 200,
-              json: async () => ({ results }),
-            } as Response;
-          }) as typeof fetch,
-          async () => {
-            const { messageId: cleanId } = await send("clean message");
-            expect((await getMsg(cleanId))?.moderationStatus).toBe("pending");
-            expect((await list()).find((m) => m._id === cleanId)).toMatchObject(
-              {
-                content: "",
-                moderationStatus: "pending",
-              },
-            );
+      async () => {
+        const findTask = async (targetId: string) => {
+          const task = await ctx.t.run((c) =>
+            c.db
+              .query("moderationTasks")
+              .withIndex("by_target_status", (q) =>
+                q.eq("targetType", "commsMessage").eq("targetId", targetId),
+              )
+              .first(),
+          );
+          if (!task) throw new Error("missing chat moderation task");
+          return task;
+        };
+        const { messageId: cleanId } = await send("clean message");
+        expect((await getMsg(cleanId))?.moderationStatus).toBe("pending");
+        expect((await list()).find((m) => m._id === cleanId)).toMatchObject({
+          content: "",
+          moderationStatus: "pending",
+        });
+        await runModerationTask(ctx, (await findTask(cleanId))._id);
+        expect((await getMsg(cleanId))?.moderationStatus).toBe("clean");
+        expect((await list()).find((m) => m._id === cleanId)).toMatchObject({
+          content: "clean message",
+        });
 
-            await flushScheduledFunctions(ctx.t);
-            expect(fetchCalls).toBe(1);
-            expect((await getMsg(cleanId))?.moderationStatus).toBe("clean");
-            expect((await list()).find((m) => m._id === cleanId)).toMatchObject(
-              {
-                content: "clean message",
-              },
-            );
+        responseKind = "flagged";
+        const { messageId: flagId } = await send("flag me");
+        await runModerationTask(ctx, (await findTask(flagId))._id);
+        const flaggedRow = await getMsg(flagId);
+        expect(flaggedRow?.moderationStatus).toBe("flagged");
+        expect(flaggedRow?.moderationCategory).toBeTruthy();
 
-            responseKind = "flagged";
-            const { messageId: flagId } = await send("flag me");
-            await flushScheduledFunctions(ctx.t);
-            const flaggedRow = await getMsg(flagId);
-            expect(flaggedRow?.moderationStatus).toBe("flagged");
-            expect(flaggedRow?.moderationCategory).toBeTruthy();
-
-            for (const kind of ["empty", "malformed"] as const) {
-              responseKind = kind;
-              const { messageId: badId } = await send(`bad ${kind}`);
-              const findTask = async () => {
-                const task = await ctx.t.run((c) =>
-                  c.db
-                    .query("moderationTasks")
-                    .withIndex("by_target_status", (q) =>
-                      q.eq("targetType", "commsMessage").eq("targetId", badId),
-                    )
-                    .first(),
-                );
-                if (!task) throw new Error("missing chat moderation task");
-                return task;
-              };
-              const proc = (taskId: Id<"moderationTasks">) =>
-                ctx.t.action(
-                  internal.content.moderationQueue.processModerationTask,
-                  { taskId },
-                );
-              await proc((await findTask())._id);
-              expect((await getMsg(badId))?.moderationStatus).toBe("pending");
-              for (const expected of ["pending", "failed"] as const) {
-                const task = await findTask();
-                await patchDoc(ctx, "moderationTasks", task._id, {
-                  nextAttemptAt: 0,
-                });
-                await proc(task._id);
-                expect((await getMsg(badId))?.moderationStatus).toBe(expected);
-              }
-            }
-          },
-        ),
+        for (const kind of ["empty", "malformed"] as const) {
+          responseKind = kind;
+          const { messageId: badId } = await send(`bad ${kind}`);
+          const task = await findTask(badId);
+          await runModerationTask(ctx, task._id);
+          expect((await getMsg(badId))?.moderationStatus).toBe("failed");
+          expect(
+            await ctx.t.query(
+              internal.content.moderationQueue.getModerationTask,
+              { taskId: task._id },
+            ),
+          ).toMatchObject({ status: "failed", attempts: 1, texts: [] });
+        }
+      },
     );
-    await flushScheduledFunctions(ctx.t);
   });
 
   test("T05-02 regression: non-staff viewers do not see another user's moderationStatus", async () => {

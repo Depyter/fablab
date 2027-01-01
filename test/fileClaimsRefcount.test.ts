@@ -908,13 +908,14 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
               if (entityId)
                 await releaseFiles(ctx, [fileId], "catalogResource", entityId);
             } else if (rec && rec.status !== "flagged") {
-              await ctx.t.run((c) =>
-                setFileModeration(c, {
+              await ctx.t.run(async (c) => {
+                await setFileModeration(c, { fileId, status: "pending" });
+                await setFileModeration(c, {
                   fileId,
                   status: "flagged",
                   categories: "violence",
-                }),
-              );
+                });
+              });
             }
             await assertInvariants(`step#${step}:${op.kind}`);
           }

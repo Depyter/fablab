@@ -354,7 +354,7 @@ describe("filesGateway representative row bounds", () => {
       () => fileRows(201),
       (table, id) =>
         table === "fileRecords" && id === fileId
-          ? makeFile(0, { status: "claimed", moderationStatus: "clean" })
+          ? makeFile(0, { status: "claimed", moderationStatus: "pending" })
           : null,
     );
     await expect(

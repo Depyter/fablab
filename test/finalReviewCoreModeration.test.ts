@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import type { ActionCtx, MutationCtx } from "../convex/_generated/server";
+import type { MutationCtx } from "../convex/_generated/server";
 import { sanitizeModerationErrorMessage } from "../convex/content/service/moderation";
 import {
   enqueueFileModerationTask,
   enqueueTargetModeration,
-  processModerationTask,
   retryTargetModeration,
 } from "../convex/content/service/moderationQueue";
 import { writeAudit } from "../convex/lib/audit";
@@ -26,12 +25,14 @@ import {
   createOrg,
   DAY_MS,
   HOUR_MS,
-  insertCleanFile,
+  insertFile,
   insertModerationTask,
   moderationResponse,
+  storeBlob,
   type TestSetup,
 } from "./fixtures";
-import { setupUsers, withFakeClock } from "./helper";
+import { setupUsers } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -88,11 +89,6 @@ function hasLoneSurrogate(value: string): boolean {
   }
   return false;
 }
-
-const hasScheduledContinuation = async (ctx: TestSetup, needle: string) =>
-  (
-    await ctx.t.run((c) => c.db.system.query("_scheduled_functions").collect())
-  ).some((j) => String(j.name).includes(needle));
 
 async function insertLineBookingInTx(
   c: MutationCtx,
@@ -156,67 +152,6 @@ const addLineBooking = (
 
 const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
   ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
-
-const processDue = (ctx: TestSetup, now: number, limit = 25) =>
-  ctx.t.action(internal.content.moderationQueue.processDueModerationTasks, {
-    limit,
-    now,
-  });
-
-const applyTask = (
-  ctx: TestSetup,
-  taskId: Id<"moderationTasks">,
-  leaseUntil: number,
-  mimeType?: string,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.applyModerationTaskResult, {
-    taskId,
-    flagged: false,
-    categories: "",
-    leaseUntil,
-    ...(mimeType ? { mimeType } : {}),
-  });
-
-async function seedResourceTasks(
-  ctx: TestSetup,
-  organizationId: Id<"organizations">,
-  count: number,
-  prefix: string,
-  leasedCount = 0,
-  baseNow = Date.now(),
-) {
-  return await ctx.t.run(async (c) => {
-    const ids: Array<Id<"moderationTasks">> = [];
-    for (let i = 0; i < count; i += 1) {
-      const resourceId = await c.db.insert("catalogResources", {
-        organizationId,
-        name: `${prefix} Resource ${i}`,
-        category: "machine",
-        type: "laser",
-        description: "fixture",
-        status: "available",
-        quantityTotal: 1,
-        imageFileIds: [],
-        moderationStatus: "pending",
-      });
-      const taskId = await c.db.insert("moderationTasks", {
-        organizationId,
-        targetType: "catalogResource",
-        targetId: resourceId,
-        texts: [`${prefix.toLowerCase()} text ${i}`],
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: 0,
-        ...(i < leasedCount ? { leaseUntil: baseNow + 60_000 } : {}),
-      });
-      await c.db.patch("catalogResources", resourceId, {
-        moderationTaskId: taskId,
-      });
-      ids.push(taskId);
-    }
-    return ids;
-  });
-}
 
 async function withUnhandledTracker(
   fn: (unhandled: unknown[]) => Promise<void>,
@@ -575,7 +510,8 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
     });
   });
 
-  test("malformed text moderation tasks terminal-fail without provider calls and require organizationId at enqueue/claim/apply", async () => {
+  test("malformed text moderation tasks terminal-fail without provider calls; untagged file tasks proceed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
     await withEnv(QUEUE_ENV, async () => {
       const ctx = await setupUsers();
       const orgId = await createOrg(ctx, "Malformed Task Org");
@@ -606,66 +542,31 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
       ).rejects.toThrow(/organizationId is required/);
       expect(openaiMock.create).not.toHaveBeenCalled();
 
-      const taskId = await insertModerationTask(ctx.t, {
+      const missingOrgTaskId = await insertModerationTask(ctx.t, {
         targetType: "catalogResource",
         targetId: resourceId,
-        texts: ["malformed sweep text"],
+        texts: ["malformed worker text"],
       });
       await ctx.t.run((c) =>
         c.db.patch("catalogResources", resourceId, {
-          moderationTaskId: taskId,
+          moderationTaskId: missingOrgTaskId,
         }),
       );
-      expect((await processDue(ctx, Date.now() + 1_000)).skipped).toBe(1);
+      const missingOrgResult = await runModerationTask(ctx, missingOrgTaskId);
+      expect(missingOrgResult).toMatchObject({
+        kind: "failed",
+        error: "Moderation task is malformed: missing organizationId",
+      });
       expect(openaiMock.create).not.toHaveBeenCalled();
-      const failed = await getTask(ctx, taskId);
-      expect(failed).toMatchObject({
+      expect(await getTask(ctx, missingOrgTaskId)).toMatchObject({
         status: "failed",
         attempts: 1,
         lastError: "Moderation task is malformed: missing organizationId",
         texts: [],
       });
-      expect(failed?.leaseUntil).toBeUndefined();
-      expect(await hasScheduledContinuation(ctx, "processModerationTask")).toBe(
-        false,
-      );
-      await processDue(ctx, Date.now() + 2_000);
-      expect(openaiMock.create).not.toHaveBeenCalled();
-
-      const claimTaskId = await insertModerationTask(ctx.t, {
-        targetType: "catalogResource",
-        targetId: resourceId,
-        texts: ["malformed claim"],
-      });
-      expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId: claimTaskId, now: Date.now(), leaseMs: 60_000 },
-        ),
-      ).toEqual({ claimed: false });
-      expect(await getTask(ctx, claimTaskId)).toMatchObject({
-        status: "failed",
-        texts: [],
-      });
-
-      const applyLease = Date.now() + 60_000;
-      const applyTaskId = await insertModerationTask(ctx.t, {
-        targetType: "catalogResource",
-        targetId: resourceId,
-        texts: ["malformed apply"],
-        leaseUntil: applyLease,
-      });
-      await expect(applyTask(ctx, applyTaskId, applyLease)).resolves.toEqual({
-        applied: false,
-      });
-      expect(await getTask(ctx, applyTaskId)).toMatchObject({
-        status: "failed",
-        texts: [],
-      });
       expect(
         await ctx.t.run((c) => c.db.get("catalogResources", resourceId)),
       ).toMatchObject({ moderationStatus: "pending" });
-      expect(openaiMock.create).not.toHaveBeenCalled();
 
       const invalidTargetTaskId = await insertModerationTask(ctx.t, {
         organizationId: orgId,
@@ -673,7 +574,14 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
         targetId: "not-a-valid-id",
         texts: ["malformed target"],
       });
-      await processDue(ctx, Date.now() + 3_000);
+      const invalidTargetResult = await runModerationTask(
+        ctx,
+        invalidTargetTaskId,
+      );
+      expect(invalidTargetResult).toMatchObject({
+        kind: "failed",
+        error: "Moderation task is malformed: invalid targetId",
+      });
       expect(openaiMock.create).not.toHaveBeenCalled();
       expect(await getTask(ctx, invalidTargetTaskId)).toMatchObject({
         status: "failed",
@@ -681,167 +589,31 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
         texts: [],
       });
 
-      const { fileId } = await insertCleanFile(
+      const storageId = await storeBlob(
         ctx.t,
-        ctx.makerId,
-        "untagged.png",
-        { moderationStatus: "pending" },
+        new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+        "image/png",
       );
+      const fileId = await insertFile(ctx.t, {
+        storageId,
+        uploadedBy: ctx.makerId,
+        originalName: "untagged.png",
+        mimeType: "image/png",
+        moderationStatus: "pending",
+      });
       const untaggedTaskId = await ctx.t.run((c) =>
         enqueueFileModerationTask(c, { fileId }),
       );
       expect(
         (await getTask(ctx, untaggedTaskId))?.organizationId,
       ).toBeUndefined();
-      const fileClaim = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId: untaggedTaskId, now: Date.now(), leaseMs: 60_000 },
-      );
-      expect(fileClaim.claimed).toBe(true);
-      if (!fileClaim.claimed) throw new Error("expected file claim");
-      await expect(
-        applyTask(ctx, untaggedTaskId, fileClaim.leaseUntil, "image/png"),
-      ).resolves.toEqual({ applied: true });
+      await runModerationTask(ctx, untaggedTaskId);
       expect(
         await ctx.t.run((c) => c.db.get("fileRecords", fileId)),
       ).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: untaggedTaskId,
       });
-    });
-  });
-});
-
-describe("final review: moderation batch budgets and file errors", () => {
-  test("processDueModerationTasks stops at the task budget and schedules continuation", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const orgId = await createOrg(ctx, "Batch Budget Org");
-      const totalTasks = 12;
-      const taskIds = await seedResourceTasks(ctx, orgId, totalTasks, "Budget");
-      mockOpenAiClean();
-
-      const now = Date.now() + 1_000;
-      const first = await processDue(ctx, now, 200);
-      expect(first.processed).toBeGreaterThan(0);
-      expect(first.processed).toBeLessThan(totalTasks);
-      expect(openaiMock.create).toHaveBeenCalledTimes(first.processed);
-      expect(
-        await hasScheduledContinuation(ctx, "processDueModerationTasks"),
-      ).toBe(true);
-
-      const afterFirst = await ctx.t.run((c) =>
-        Promise.all(taskIds.map((id) => c.db.get("moderationTasks", id))),
-      );
-      const pendingCount = afterFirst.filter(
-        (r) => r?.status === "pending",
-      ).length;
-      expect(pendingCount).toBeGreaterThan(0);
-      expect(pendingCount).toBe(totalTasks - first.processed);
-
-      const second = await processDue(ctx, now, 200);
-      expect(second.processed).toBe(pendingCount);
-      expect(openaiMock.create).toHaveBeenCalledTimes(totalTasks);
-    });
-  });
-
-  test("processDueModerationTasks skips actively leased rows without hot-looping or starving unleased tasks", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const orgId = await createOrg(ctx, "Leased Prefix Org");
-      const base = Date.now();
-      const taskIds = await seedResourceTasks(
-        ctx,
-        orgId,
-        12,
-        "Leased",
-        11,
-        base,
-      );
-      mockOpenAiClean();
-
-      const lastTaskId = taskIds[11];
-      if (!lastTaskId) throw new Error("missing unleased task fixture");
-      const due = await ctx.t.query(
-        internal.content.moderationQueue.getDueModerationTasks,
-        { now: base, limit: 200 },
-      );
-      expect(due.map((r) => r._id)).toEqual([lastTaskId]);
-
-      expect(await processDue(ctx, base, 200)).toEqual({
-        processed: 1,
-        skipped: 0,
-        errors: 0,
-      });
-      expect(openaiMock.create).toHaveBeenCalledTimes(1);
-      expect(
-        await hasScheduledContinuation(ctx, "processDueModerationTasks"),
-      ).toBe(false);
-
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", lastTaskId, {
-          leaseUntil: base + 60_000,
-        }),
-      );
-      expect(await processDue(ctx, base, 200)).toEqual({
-        processed: 0,
-        skipped: 0,
-        errors: 0,
-      });
-      expect(
-        await hasScheduledContinuation(ctx, "processDueModerationTasks"),
-      ).toBe(false);
-    });
-  });
-
-  test("processDueModerationTasks stops at the wall-clock budget and schedules continuation", async () => {
-    await withEnv(QUEUE_ENV, async () => {
-      const ctx = await setupUsers();
-      const orgId = await createOrg(ctx, "Wall Clock Budget Org");
-      const base = Date.now();
-      await seedResourceTasks(ctx, orgId, 5, "Wall");
-      mockOpenAiClean(() => {
-        vi.setSystemTime(Date.now() + 30_000);
-      });
-
-      await withFakeClock(base, async () => {
-        const result = await processDue(ctx, base, 200);
-        expect(result.processed).toBe(2);
-        expect(openaiMock.create).toHaveBeenCalledTimes(2);
-      });
-      expect(
-        await hasScheduledContinuation(ctx, "processDueModerationTasks"),
-      ).toBe(true);
-    });
-  });
-
-  test("direct file processing errors are wrapped like text task failures", async () => {
-    const fileTask = {
-      _id: "task_file_error" as Id<"moderationTasks">,
-      _creationTime: 1,
-      targetType: "fileRecord",
-      targetId: "file_target" as Id<"fileRecords">,
-      texts: [],
-      status: "pending",
-      attempts: 0,
-      nextAttemptAt: 0,
-    } as Doc<"moderationTasks">;
-    let queryCalls = 0;
-    const ctx = {
-      runQuery: async () => {
-        queryCalls += 1;
-        return fileTask;
-      },
-      runMutation: async () => {
-        throw new Error("synthetic file worker failure");
-      },
-    } as unknown as ActionCtx;
-    const result = await processModerationTask(ctx, { taskId: fileTask._id });
-    expect(queryCalls).toBe(1);
-    expect(result).toMatchObject({
-      processed: false,
-      status: "skipped",
-      error: "synthetic file worker failure",
     });
   });
 });

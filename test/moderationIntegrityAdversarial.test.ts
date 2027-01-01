@@ -7,7 +7,9 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
 import {
-  getModerationTargetAdapter,
+  applyModerationTargetState,
+  gatherTargetTexts,
+  loadModerationTargetState,
   MODERATION_TARGET_TYPES,
   type ModerationTargetType,
 } from "../convex/content/service/moderationTargets";
@@ -165,7 +167,6 @@ describe("adversarial: direct adapter organization enforcement", () => {
     const orgB = await createOrg(ctx, "Adapter Org B");
     const targets = await insertPendingTargets(ctx, orgA);
     for (const targetType of MODERATION_TARGET_TYPES) {
-      const adapter = getModerationTargetAdapter(targetType);
       const fixture = targets[targetType];
       const targetId = fixture.targetId;
       const before = JSON.stringify(await fixture.read());
@@ -175,21 +176,25 @@ describe("adversarial: direct adapter organization enforcement", () => {
         moderationCategory: undefined,
         ...(targetType === "fileRecord" ? { mimeType: "image/png" } : {}),
       };
+      const load = (org?: OrgId) =>
+        ctx.t.run((c) =>
+          loadModerationTargetState(c, targetType, targetId, org),
+        );
       const apply = (org?: OrgId) =>
-        ctx.t.run((c) => adapter.applyState(c, targetId, cleanState, org));
+        ctx.t.run((c) =>
+          applyModerationTargetState(c, targetType, targetId, cleanState, org),
+        );
       const gather = (org?: OrgId) =>
-        ctx.t.run((c) => adapter.gatherTexts(c, targetId, org));
+        ctx.t.run((c) => gatherTargetTexts(c, targetType, targetId, org));
       const unchanged = async (label: string) =>
         expect(
           JSON.stringify(await fixture.read()),
           `${targetType} ${label}`,
         ).toBe(before);
-      await expect(
-        ctx.t.run((c) => adapter.loadState(c, targetId, orgB)),
+      expect(
+        await load(orgB),
         `${targetType} wrong-org loadState`,
-      ).rejects.toThrow(
-        /Moderation target not found in this organization \(organization mismatch\)/,
-      );
+      ).toMatchObject({ exists: false });
       expect(
         await gather(orgB),
         `${targetType} wrong-org gatherTexts`,
@@ -200,16 +205,19 @@ describe("adversarial: direct adapter organization enforcement", () => {
       await unchanged("row after wrong-org attempts");
       expect(await apply(), `${targetType} omitted-org applyState`).toBe(false);
       await unchanged("row after omitted-org applyState");
-      const loaded = await ctx.t.run((c) => adapter.loadState(c, targetId));
-      expect(loaded).toMatchObject({ exists: true, organizationId: orgA });
+      const loaded = await load();
+      expect(loaded).toMatchObject({ exists: false });
       if (targetType === "fileRecord") {
         await expect(gather()).rejects.toThrow(
           /do not support generic text moderation/,
         );
       } else {
-        const texts = await gather();
-        expect(texts, `${targetType} omitted-org gatherTexts`).not.toBeNull();
-        expect(texts?.length).toBeGreaterThan(0);
+        expect(await gather()).toBeNull();
+        expect(
+          await ctx.t.run((c) =>
+            gatherTargetTexts(c, targetType, targetId, orgA),
+          ),
+        ).not.toBeNull();
       }
       expect(await apply(orgA), `${targetType} correct-org applyState`).toBe(
         true,

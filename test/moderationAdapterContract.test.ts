@@ -9,7 +9,7 @@ import {
   moderateTextItems,
   validateTextContent,
 } from "../convex/content/service/moderation";
-import { getModerationTargetAdapter } from "../convex/content/service/moderationTargets";
+import { applyModerationTargetState } from "../convex/content/service/moderationTargets";
 import { createOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 import { withEnv } from "./testEnv";
@@ -329,14 +329,18 @@ describe("content moderation service adapter contract", () => {
       moderationCategory: undefined,
     };
     for (const fixture of targets) {
-      const adapter = getModerationTargetAdapter(fixture.targetType);
       const readDoc = () =>
         ctx.t.run((rc) => rc.db.get(fixture.table, fixture.targetId));
       const before = JSON.stringify(await readDoc());
 
       expect(
         await withDbCounters((c) =>
-          adapter.applyState(c, fixture.targetId, cleanState),
+          applyModerationTargetState(
+            c,
+            fixture.targetType,
+            fixture.targetId,
+            cleanState,
+          ),
         ),
         `${fixture.targetType} omitted org`,
       ).toEqual({ result: false, error: undefined, queries: 0, gets: 0 });
@@ -344,14 +348,26 @@ describe("content moderation service adapter contract", () => {
 
       expect(
         await withDbCounters((c) =>
-          adapter.applyState(c, fixture.targetId, cleanState, orgB),
+          applyModerationTargetState(
+            c,
+            fixture.targetType,
+            fixture.targetId,
+            cleanState,
+            orgB,
+          ),
         ),
         `${fixture.targetType} mismatched org`,
       ).toEqual({ result: false, error: undefined, queries: 0, gets: 1 });
       expect(JSON.stringify(await readDoc())).toBe(before);
 
       const valid = await withDbCounters((c) =>
-        adapter.applyState(c, fixture.targetId, cleanState, orgA),
+        applyModerationTargetState(
+          c,
+          fixture.targetType,
+          fixture.targetId,
+          cleanState,
+          orgA,
+        ),
       );
       expect(valid.error, `${fixture.targetType} valid org`).toBeUndefined();
       expect(valid.result, `${fixture.targetType} valid org`).toBe(true);
@@ -361,8 +377,9 @@ describe("content moderation service adapter contract", () => {
       );
 
       const illegal = await withDbCounters((c) =>
-        adapter.applyState(
+        applyModerationTargetState(
           c,
+          fixture.targetType,
           fixture.targetId,
           { moderationStatus: "flagged", moderationCategory: "hate" },
           orgA,

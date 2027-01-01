@@ -10,7 +10,8 @@ import {
   moderationResponse,
   storeBlob,
 } from "./fixtures";
-import { flushScheduledFunctions, setupUsers, type TestSetup } from "./helper";
+import { setupUsers, type TestSetup } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -189,7 +190,10 @@ describe("durable rejected-upload cleanup (two-phase trackUpload)", () => {
           fileId: tracked.fileId,
         });
 
-        await flushScheduledFunctions(ctx.t);
+        const record = await getFile(ctx, tracked.fileId as Id<"fileRecords">);
+        const moderationTaskId = record?.moderationTaskId;
+        if (!moderationTaskId) throw new Error("missing moderation task");
+        await runModerationTask(ctx, moderationTaskId);
         expect(
           (await getFile(ctx, tracked.fileId as Id<"fileRecords">))
             ?.moderationStatus,

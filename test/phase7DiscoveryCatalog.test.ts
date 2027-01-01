@@ -811,6 +811,10 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     expect(afterReplace.images[0]?.fileId).toBe(r2.fileId);
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId: r2.fileId,
+      status: "pending",
+    });
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId: r2.fileId,
       status: "flagged",
       categories: "violence",
     });
@@ -865,6 +869,10 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
         })
       ).image?.fileId,
     ).toBe(m2.fileId);
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId: m2.fileId,
+      status: "pending",
+    });
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId: m2.fileId,
       status: "flagged",

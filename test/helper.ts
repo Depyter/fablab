@@ -1,9 +1,11 @@
 import presenceComponent from "@convex-dev/presence/test";
 import rateLimiterComponent from "@convex-dev/rate-limiter/test";
 import resendComponent from "@convex-dev/resend/test";
+import workpoolComponent from "@convex-dev/workpool/test";
 import { convexTest } from "convex-test";
 import { components } from "../convex/_generated/api";
 import betterAuthSchema from "../convex/betterAuth/schema";
+import { moderationWorkpool } from "../convex/content/service/moderationWorkpool";
 import schema from "../convex/schema";
 import { installDeterministicTestEnvDefaults } from "./testEnv";
 
@@ -13,6 +15,11 @@ const convexModules = import.meta.glob("../convex/**/*.{ts,tsx}");
 const betterAuthModules = import.meta.glob(
   "../convex/betterAuth/**/*.{ts,tsx}",
 );
+
+// Unit tests drive moderation actions deterministically through
+// test/moderationHelper.ts; keep the background Workpool loop from claiming
+// the same work concurrently. Dedicated Workpool integration tests opt back in.
+moderationWorkpool.options.maxParallelism = 0;
 
 // Fail-closed default: strip any developer/deployment moderation bypass,
 // provider key, allowlist, or deployment flag inherited from the shell before
@@ -81,6 +88,7 @@ export async function setupUsers() {
   presenceComponent.register(t);
   rateLimiterComponent.register(t);
   resendComponent.register(t);
+  workpoolComponent.register(t, "moderationWorkpool");
   t.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);
 
   // Create matching Better Auth users first: invitation acceptance and ban

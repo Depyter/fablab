@@ -3,6 +3,7 @@ import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { moderateTextItems } from "../convex/content/moderation";
 import { normalizeModerationTexts } from "../convex/content/moderationQueue";
+import { loadModerationTargetState } from "../convex/content/service/moderationTargets";
 import {
   auditActions,
   createEventType,
@@ -14,6 +15,7 @@ import {
   setupOrg,
 } from "./fixtures";
 import { setupUsers, type TestActor, type TestSetup } from "./helper";
+import { runModerationAttempt } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -220,13 +222,51 @@ const getTask = (ctx: TestSetup, id: TaskId) =>
     taskId: id,
   });
 const patchDue = (ctx: TestSetup, id: TaskId) =>
-  ctx.t.run((c) =>
-    c.db.patch("moderationTasks", id, { nextAttemptAt: Date.now() - 1000 }),
-  );
-const runTask = (ctx: TestSetup, id: TaskId) =>
-  ctx.t.action(internal.content.moderationQueue.processModerationTask, {
-    taskId: id,
+  ctx.t.run((c) => c.db.patch("moderationTasks", id, { nextAttemptAt: 0 }));
+const runTask = async (ctx: TestSetup, id: TaskId) => {
+  const attempt = await runModerationAttempt(ctx, id);
+  if (attempt.kind === "failed") {
+    return {
+      processed: false,
+      status: "pending" as const,
+      error: attempt.error,
+    };
+  }
+  const value = attempt.returnValue as {
+    kind?: string;
+    flagged?: boolean;
+    bypassed?: boolean;
+    mimeType?: string;
+  };
+  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+    workId: "test-work" as never,
+    context: { taskId: id },
+    result: { kind: "success", returnValue: attempt.returnValue },
   });
+  if (value.kind === "verdict") {
+    const task = await getTask(ctx, id);
+    return {
+      processed: true,
+      status: task?.status ?? (value.flagged ? "flagged" : "clean"),
+      flagged: value.flagged,
+      applied: true,
+    };
+  }
+  if (value.kind === "skipped") {
+    return {
+      processed: true,
+      status: "skipped",
+      flagged: false,
+      applied: true,
+    };
+  }
+  return {
+    processed: false,
+    status: "skipped",
+    flagged: false,
+    applied: false,
+  };
+};
 const listPub = (ctx: TestSetup) =>
   ctx.t.query(api.publishing.discovery.listPublicEventTypes, {});
 const getPub = (ctx: TestSetup, slug: string) =>
@@ -249,61 +289,58 @@ const findAudit = async (
       (!targetType || r.targetType === targetType),
   );
 
-const claim = (
-  ctx: TestSetup,
-  taskId: TaskId,
-  now = Date.now() + 1_000_000,
-  leaseMs = 60_000,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.claimModerationTask, {
-    taskId,
-    now,
-    leaseMs,
-  });
-async function claimLease(
-  ctx: TestSetup,
-  taskId: TaskId,
-  now = Date.now() + 1_000_000,
-) {
-  const res = await claim(ctx, taskId, now);
-  expect(res.claimed).toBe(true);
-  if (!res.claimed) throw new Error("Moderation task was not claimed");
-  return res.leaseUntil;
-}
-const applyRes = (
-  ctx: TestSetup,
-  taskId: TaskId,
-  flagged: boolean,
-  categories: string,
-  leaseUntil: number,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.applyModerationTaskResult, {
-    taskId,
-    flagged,
-    categories,
-    leaseUntil,
-  });
-const recFail = (
-  ctx: TestSetup,
-  taskId: TaskId,
-  error: string,
-  leaseUntil: number,
-) =>
-  ctx.t.mutation(internal.content.moderationQueue.recordModerationFailure, {
-    taskId,
-    error,
-    leaseUntil,
-  });
 const applyTaskResult = async (
   ctx: TestSetup,
   taskId: TaskId,
   flagged: boolean,
   categories = "",
-) => applyRes(ctx, taskId, flagged, categories, await claimLease(ctx, taskId));
+) => {
+  const task = await ctx.t.run((c) => c.db.get("moderationTasks", taskId));
+  if (task?.status !== "pending") return { applied: false };
+  const target = await ctx.t.run((c) =>
+    loadModerationTargetState(
+      c,
+      task.targetType,
+      task.targetId,
+      task.organizationId,
+    ),
+  );
+  const applied =
+    target.exists &&
+    target.moderationTaskId === taskId &&
+    target.moderationStatus === "pending";
+  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+    workId: "test-work" as never,
+    context: { taskId },
+    result: {
+      kind: "success",
+      returnValue: { kind: "verdict", flagged, categories },
+    },
+  });
+  return { applied };
+};
 const applyClean = async (ctx: TestSetup, taskId: TaskId) =>
   expect(await applyTaskResult(ctx, taskId, false)).toEqual({ applied: true });
-const recordFailure = async (ctx: TestSetup, taskId: TaskId, error: string) =>
-  recFail(ctx, taskId, error, await claimLease(ctx, taskId));
+async function recordFailure(ctx: TestSetup, taskId: TaskId, error: string) {
+  const res = await ctx.t.mutation(
+    internal.content.moderationQueue.recordModerationAttemptFailure,
+    { taskId, error },
+  );
+  const task = await ctx.t.run((c) => c.db.get("moderationTasks", taskId));
+  if (!task) return { attempts: res.attempts, status: "failed" };
+  if (task.status === "pending" && res.attempts >= 3) {
+    await ctx.t.mutation(
+      internal.content.moderationQueue.onModerationComplete,
+      {
+        workId: "test-work" as never,
+        context: { taskId },
+        result: { kind: "failed", error },
+      },
+    );
+    return { attempts: res.attempts, status: "failed" };
+  }
+  return { attempts: res.attempts, status: task.status };
+}
 async function failThree(ctx: TestSetup, taskId: TaskId, prefix = "fail") {
   await recordFailure(ctx, taskId, `${prefix} 1`);
   await recordFailure(ctx, taskId, `${prefix} 2`);
@@ -688,7 +725,7 @@ describe("Phase 7 queued server-side text moderation", () => {
     });
   });
 
-  test("failure retries increment attempts with backoff and terminal failure marks target failed with audit", async () => {
+  test("failure retries increment attempts and terminal failure marks target failed with audit", async () => {
     await withQueueOrg("Failure Moderation Lab", async (ctx, org) => {
       const resId = await makeRes(ctx, org, {
         name: "Retry Resource",
@@ -704,16 +741,6 @@ describe("Phase 7 queued server-side text moderation", () => {
         _id: task._id,
         status: "pending",
       });
-      expect(
-        (
-          await ctx.t.query(
-            internal.content.moderationQueue.getDueModerationTasks,
-            { now: Date.now() + 1000 },
-          )
-        ).map((r) => r._id),
-      ).toContain(task._id);
-
-      const t1 = Date.now();
       expect(await recordFailure(ctx, task._id, "first failure")).toEqual({
         attempts: 1,
         status: "pending",
@@ -725,9 +752,6 @@ describe("Phase 7 queued server-side text moderation", () => {
         lastError: "first failure",
       });
       expect(after1?.leaseUntil).toBeUndefined();
-      expect(after1?.nextAttemptAt).toBeGreaterThanOrEqual(t1 + 30_000);
-
-      const t2 = Date.now();
       expect(await recordFailure(ctx, task._id, "second failure")).toEqual({
         attempts: 2,
         status: "pending",
@@ -739,9 +763,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         lastError: "second failure",
       });
       expect(after2?.leaseUntil).toBeUndefined();
-      expect(after2?.nextAttemptAt).toBeGreaterThanOrEqual(t2 + 120_000);
-
-      expect(await recordFailure(ctx, task._id, "e".repeat(600))).toEqual({
+      expect(await recordFailure(ctx, task._id, `${"e".repeat(608)}`)).toEqual({
         attempts: 3,
         status: "failed",
       });
@@ -753,20 +775,10 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       expect(after3?.lastError).toHaveLength(500);
       expect(after3?.leaseUntil).toBeUndefined();
-
-      expect(await recFail(ctx, task._id, "ignored", 0)).toEqual({
+      expect(await recordFailure(ctx, task._id, "ignored")).toEqual({
         attempts: 3,
         status: "failed",
       });
-      expect(
-        (
-          await ctx.t.query(
-            internal.content.moderationQueue.getDueModerationTasks,
-            { now: Date.now() + 1_000_000 },
-          )
-        ).map((r) => r._id),
-      ).not.toContain(task._id);
-
       const target = await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "failed",
         moderationTaskId: task._id,
@@ -805,13 +817,10 @@ describe("Phase 7 queued server-side text moderation", () => {
       expect(await getPub(ctx, "unmoderated-workshop")).toBeNull();
 
       const task = reqRow(tasks[0], "task");
-      await patchDue(ctx, task._id);
-      expect(
-        await ctx.t.action(
-          internal.content.moderationQueue.processDueModerationTasks,
-          { now: Date.now() + 1000 },
-        ),
-      ).toEqual({ processed: 0, skipped: 0, errors: 1 });
+      expect(await runModerationAttempt(ctx, task._id)).toEqual({
+        kind: "failed",
+        error: "OPENAI_API_KEY is not configured",
+      });
       expect(await getTask(ctx, task._id)).toMatchObject({
         status: "pending",
         attempts: 1,
@@ -1059,46 +1068,34 @@ describe("Phase 7 queued server-side text moderation", () => {
     });
   });
 
-  test("lease claim prevents duplicate execution and stale leases are rejected", async () => {
-    await withQueueOrg("Lease Moderation Lab", async (ctx, org) => {
+  test("non-pending tasks return stale from the worker without calling the provider", async () => {
+    await withQueueOrg("Stale Task Moderation Lab", async (ctx, org) => {
       const resId = await makeRes(ctx, org, {
-        name: "Lease Resource",
-        description: "lease test",
+        name: "Stale Task Resource",
+        description: "stale test",
       });
-      const task = await firstTask(ctx, "catalogResource", resId, "lease task");
-      const now = Date.now() + 10_000;
-      const first = await claim(ctx, task._id, now);
-      expect(first.claimed).toBe(true);
-      if (!first.claimed) throw new Error("first claim failed");
-      expect(first.leaseUntil).toBe(now + 60_000);
-      expect(first.task.leaseUntil).toBe(first.leaseUntil);
-
-      expect((await claim(ctx, task._id, now + 1000)).claimed).toBe(false);
-      expect((await claim(ctx, task._id, first.leaseUntil - 1)).claimed).toBe(
-        false,
+      const task = await firstTask(ctx, "catalogResource", resId, "stale task");
+      await ctx.t.run((c) =>
+        c.db.patch("moderationTasks", task._id, {
+          status: "superseded",
+          texts: [],
+        }),
       );
-
-      const reclaimed = await claim(ctx, task._id, first.leaseUntil);
-      expect(reclaimed.claimed).toBe(true);
-      if (!reclaimed.claimed) throw new Error("reclaim failed");
-
-      await expect(
-        applyRes(ctx, task._id, false, "", first.leaseUntil),
-      ).rejects.toThrow(/stale/);
-      await expect(
-        recFail(ctx, task._id, "stale failure", first.leaseUntil),
-      ).rejects.toThrow(/stale/);
-      expect(
-        await applyRes(ctx, task._id, false, "", reclaimed.leaseUntil),
-      ).toEqual({ applied: true });
-      const taskAfter = await getTask(ctx, task._id);
-      expect(taskAfter).toMatchObject({
-        status: "clean",
-        texts: [],
-        attempts: 0,
+      expect(await runModerationAttempt(ctx, task._id)).toEqual({
+        kind: "success",
+        returnValue: { kind: "stale" },
       });
-      expect(taskAfter?.leaseUntil).toBeUndefined();
-      expect(taskAfter?.lastError).toBeUndefined();
+      expect(openaiMock.create).not.toHaveBeenCalled();
+      expect(await getTask(ctx, task._id)).toMatchObject({
+        status: "superseded",
+        texts: [],
+      });
+      expect(
+        await ctx.t.run((c) => c.db.get("catalogResources", resId)),
+      ).toMatchObject({
+        moderationStatus: "pending",
+        moderationTaskId: task._id,
+      });
     });
   });
 
@@ -1918,27 +1915,30 @@ describe("Phase 7 queued server-side text moderation", () => {
     });
   });
 
-  test("retryTargetModeration rejects active leases, accepts expired leases, and enforces its rate-limit bucket", async () => {
-    await withQueueOrg("Lease Retry Lab", async (ctx, org) => {
+  test("retryTargetModeration supersedes a pending task and enforces its rate-limit bucket", async () => {
+    await withQueueOrg("Retry Supersede Lab", async (ctx, org) => {
       const resId = await makeRes(ctx, org, {
-        name: "Lease Retry Resource",
-        description: "lease",
+        name: "Pending Retry Resource",
+        description: "pending retry",
       });
-      const task = await firstTask(ctx, "catalogResource", resId, "lease task");
-      await claimLease(ctx, task._id);
-
-      await expect(
-        retryMod(ctx.tMaker, org, "catalogResource", resId),
-      ).rejects.toThrow(/leased/i);
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", task._id, { leaseUntil: Date.now() - 1 }),
+      const oldTask = await firstTask(
+        ctx,
+        "catalogResource",
+        resId,
+        "pending retry task",
       );
-      expect(await retryMod(ctx.tMaker, org, "catalogResource", resId)).toEqual(
-        { taskId: task._id },
-      );
-      const revived = await getTask(ctx, task._id);
-      expect(revived).toMatchObject({ status: "pending", attempts: 0 });
-      expect(revived?.leaseUntil).toBeUndefined();
+      const retried = await retryMod(ctx.tMaker, org, "catalogResource", resId);
+      expect(retried.taskId).toBeTruthy();
+      expect(retried.taskId).not.toBe(oldTask._id);
+      expect(await getTask(ctx, oldTask._id)).toMatchObject({
+        status: "superseded",
+        texts: [],
+      });
+      const newTaskId = retried.taskId ?? oldTask._id;
+      expect(await getTask(ctx, newTaskId)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+      });
     });
 
     await withQueueOrg("Retry Rate Limit Lab", async (ctx, org) => {
@@ -1947,13 +1947,81 @@ describe("Phase 7 queued server-side text moderation", () => {
         description: "limit",
       });
       const task = await firstTask(ctx, "catalogResource", resId, "rate task");
-      for (let i = 0; i < 5; i++)
-        expect(
-          await retryMod(ctx.tMaker, org, "catalogResource", resId),
-        ).toEqual({ taskId: task._id });
+      let firstRetriedId = task._id;
+      for (let i = 0; i < 5; i++) {
+        const result = await retryMod(
+          ctx.tMaker,
+          org,
+          "catalogResource",
+          resId,
+        );
+        expect(result.taskId).toBeTruthy();
+        if (i === 0 && result.taskId) firstRetriedId = result.taskId;
+      }
+      expect(firstRetriedId).toBeTruthy();
       await expect(
         retryMod(ctx.tMaker, org, "catalogResource", resId),
       ).rejects.toThrow(/RateLimited|rate limit/i);
+    });
+  });
+
+  test("booking clean completion wakes moderation-deferred outbox events", async () => {
+    await withQueueOrg("Wake Booking Lab", async (ctx, org) => {
+      const bookingId = await ctx.t.run((c) =>
+        c.db.insert("bookings", {
+          organizationId: org,
+          kind: "service_job",
+          participantProfileId: ctx.harleyId,
+          title: "Wake Booking",
+          description: "fixture",
+          notes: "",
+          status: "pending",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+          moderationStatus: "pending",
+        }),
+      );
+      const eventId = await ctx.t.run((c) =>
+        c.db.insert("domainEvents", {
+          organizationId: org,
+          aggregateType: "booking",
+          aggregateId: bookingId,
+          eventType: "booking.created",
+          payload: "{}",
+          consumedAt: 0,
+          attempts: 1,
+          nextAttemptAt: Date.now() + 60_000,
+          lastError:
+            "Booking moderation pending: deferring booking-derived effects until moderation resolves",
+          lane: "effect",
+          sequence: 1,
+        }),
+      );
+      const taskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "booking",
+        targetId: bookingId,
+        texts: ["Wake Booking"],
+      });
+      await ctx.t.run((c) =>
+        c.db.patch("bookings", bookingId, { moderationTaskId: taskId }),
+      );
+      await applyClean(ctx, taskId);
+      const event = await ctx.t.run((c) => c.db.get("domainEvents", eventId));
+      expect(event).toMatchObject({
+        consumedAt: 0,
+        attempts: 0,
+        nextAttemptAt: 0,
+        lane: "effect",
+      });
+      expect(event?.lastError).toBeUndefined();
+      const scheduled = await ctx.t.run((c) =>
+        c.db.system.query("_scheduled_functions").collect(),
+      );
+      expect(
+        scheduled.some((j) => String(j.name).includes("processDomainEvents")),
+      ).toBe(true);
     });
   });
 });

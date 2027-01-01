@@ -1,10 +1,9 @@
-// OpenAI moderation adapter: request shape, timeout/abort, transient-only
-// retries with backoff, response validation, and normalized verdicts.
+// OpenAI moderation helper over the stock SDK: one request, no SDK retries,
+// fail-closed response validation, and secret-free normalized errors.
 import OpenAI from "openai";
 import {
   aggregateModerationResults,
   assertModerationResultsComplete,
-  type ModerationAggregation,
 } from "../../../shared/media";
 import { isRecord } from "../../../shared/primitives";
 import { MODERATION_CATEGORY_LABELS } from "../../constants";
@@ -12,20 +11,11 @@ import { getOpenAiConfig } from "../config";
 import {
   classifyProviderError,
   isTransientHttpStatus,
-  isTransientProviderError,
-  PermanentProviderError,
-  ProviderError,
-  TransientProviderError,
+  statusCodeFromUnknown,
 } from "./errors";
-import { resolveProviderTimeoutMs, withAbortableTimeout } from "./timeout";
 
 export const OPENAI_MODERATION_MODEL = "omni-moderation-latest";
-export const OPENAI_MODERATION_ENDPOINT =
-  "https://api.openai.com/v1/moderations";
 export const DEFAULT_OPENAI_MODERATION_TIMEOUT_MS = 10_000;
-export const DEFAULT_OPENAI_MODERATION_MAX_ATTEMPTS = 3;
-export const DEFAULT_OPENAI_MODERATION_RETRY_BASE_MS = 500;
-export const DEFAULT_OPENAI_MODERATION_RETRY_MAX_MS = 5_000;
 
 export type ModerationInput =
   | { type: "text"; text: string }
@@ -40,238 +30,109 @@ export interface ModerationResult extends ModerationVerdict {
   results: ModerationVerdict[];
 }
 
-export interface OpenAiModerationClient {
-  moderations: {
-    create(
-      params: { model: string; input: ModerationInput[] },
-      options?: { signal?: AbortSignal },
-    ): Promise<unknown>;
-  };
+export class ModerationRequestError extends Error {
+  readonly retryable: boolean;
+  readonly status: number | undefined;
+
+  constructor(
+    message: string,
+    options: { retryable: boolean; status?: number },
+  ) {
+    super(message);
+    this.name = "ModerationRequestError";
+    this.retryable = options.retryable;
+    this.status = options.status;
+  }
 }
 
-let cachedOpenAiClient: OpenAI | null = null;
-let cachedOpenAiClientKey: string | undefined;
-let cachedOpenAiClientTimeoutMs: number | undefined;
+export function isPermanentModerationError(error: unknown): boolean {
+  return error instanceof ModerationRequestError && !error.retryable;
+}
 
-/** Cached SDK client keyed by API key + timeout; rebuilds on rotation. */
-export function getOpenAiClient(apiKey: string, timeoutMs?: number): OpenAI {
-  const resolvedTimeoutMs =
-    timeoutMs === undefined
-      ? undefined
-      : resolveProviderTimeoutMs(
-          timeoutMs,
-          DEFAULT_OPENAI_MODERATION_TIMEOUT_MS,
-        );
+let cachedClient: OpenAI | null = null;
+let cachedClientKey: string | undefined;
+let cachedClientTimeoutMs: number | undefined;
+
+function getClient(apiKey: string, timeoutMs: number): OpenAI {
   if (
-    cachedOpenAiClient === null ||
-    cachedOpenAiClientKey !== apiKey ||
-    cachedOpenAiClientTimeoutMs !== resolvedTimeoutMs
+    cachedClient === null ||
+    cachedClientKey !== apiKey ||
+    cachedClientTimeoutMs !== timeoutMs
   ) {
-    cachedOpenAiClient = new OpenAI({
+    cachedClient = new OpenAI({
       apiKey,
-      ...(resolvedTimeoutMs !== undefined
-        ? { timeout: resolvedTimeoutMs }
-        : {}),
+      timeout: timeoutMs,
+      maxRetries: 0,
     });
-    cachedOpenAiClientKey = apiKey;
-    cachedOpenAiClientTimeoutMs = resolvedTimeoutMs;
+    cachedClientKey = apiKey;
+    cachedClientTimeoutMs = timeoutMs;
   }
-  return cachedOpenAiClient;
+  return cachedClient;
 }
 
-type FetchLike = (
-  input: string | URL | Request,
-  init?: RequestInit,
-) => Promise<Response>;
-
-interface OpenAiModerationOptions {
-  apiKey?: string;
-  client?: OpenAiModerationClient;
-  fetchImpl?: FetchLike;
-  model?: string;
-  endpoint?: string;
-  timeoutMs?: number;
-  maxAttempts?: number;
-  retryBaseDelayMs?: number;
-  retryMaxDelayMs?: number;
-  sleep?: (delayMs: number) => Promise<void>;
-  categoryLabels?: Record<string, string>;
+function permanent(message: string): ModerationRequestError {
+  return new ModerationRequestError(message, { retryable: false });
 }
 
-interface ResolvedOpenAiModerationConfig {
-  apiKey: string | undefined;
-  client: OpenAiModerationClient | undefined;
-  fetchImpl: FetchLike | undefined;
-  model: string;
-  endpoint: string;
-  timeoutMs: number;
-  maxAttempts: number;
-  retryBaseDelayMs: number;
-  retryMaxDelayMs: number;
-  sleep: (delayMs: number) => Promise<void>;
-  categoryLabels: Record<string, string>;
-}
-
-function defaultSleep(delayMs: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, delayMs));
-}
-
-function defaultFetch(): FetchLike {
-  if (typeof fetch !== "function") {
-    throw new PermanentProviderError("fetch is not available", {
-      provider: "openai",
+function normalizeProviderError(error: unknown): ModerationRequestError {
+  if (error instanceof ModerationRequestError) return error;
+  const status = statusCodeFromUnknown(error);
+  if (status !== undefined) {
+    return new ModerationRequestError(
+      `OpenAI moderation request failed with status ${status}`,
+      { retryable: isTransientHttpStatus(status), status },
+    );
+  }
+  const name = error instanceof Error ? error.name : "";
+  const message = error instanceof Error ? error.message : "";
+  if (
+    name.includes("Timeout") ||
+    /\btimed?\s*out\b|\btimeout\b/i.test(message)
+  ) {
+    return new ModerationRequestError("OpenAI moderation request timed out", {
+      retryable: true,
     });
   }
-  return (input, init) => fetch(input, init);
-}
-
-function validateCategoryLabels(value: unknown): Record<string, string> {
-  if (!isRecord(value)) {
-    throw new Error("categoryLabels must be a non-null object");
-  }
-  const labels: Record<string, string> = {};
-  for (const [key, label] of Object.entries(value)) {
-    if (typeof label !== "string") {
-      throw new Error(`categoryLabels.${key} must be a string`);
-    }
-    labels[key] = label;
-  }
-  return labels;
-}
-
-function nonNegativeNumberOption(
-  value: number | undefined,
-  fallback: number,
-  name: string,
-): number {
-  const resolved = value ?? fallback;
-  if (
-    typeof resolved !== "number" ||
-    !Number.isFinite(resolved) ||
-    resolved < 0
-  ) {
-    throw new Error(`${name} must be a non-negative finite number`);
-  }
-  return resolved;
-}
-
-function resolveOptions(
-  options: OpenAiModerationOptions,
-): ResolvedOpenAiModerationConfig {
-  const maxAttempts =
-    options.maxAttempts ?? DEFAULT_OPENAI_MODERATION_MAX_ATTEMPTS;
-  if (
-    typeof maxAttempts !== "number" ||
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts < 1
-  ) {
-    throw new Error("maxAttempts must be a positive safe integer");
-  }
-  const model = options.model ?? OPENAI_MODERATION_MODEL;
-  if (typeof model !== "string" || model.trim().length === 0) {
-    throw new Error("model must be a non-empty string");
-  }
-  const endpoint = options.endpoint ?? OPENAI_MODERATION_ENDPOINT;
-  if (typeof endpoint !== "string" || endpoint.trim().length === 0) {
-    throw new Error("endpoint must be a non-empty string");
-  }
-  const trimmedApiKey = options.apiKey?.trim();
-  const apiKey =
-    options.apiKey !== undefined
-      ? trimmedApiKey && trimmedApiKey.length > 0
-        ? trimmedApiKey
-        : undefined
-      : getOpenAiConfig().apiKey;
-  return {
-    apiKey,
-    client: options.client,
-    fetchImpl:
-      options.client === undefined
-        ? (options.fetchImpl ?? defaultFetch())
-        : undefined,
-    model,
-    endpoint,
-    timeoutMs: resolveProviderTimeoutMs(
-      options.timeoutMs,
-      DEFAULT_OPENAI_MODERATION_TIMEOUT_MS,
-    ),
-    maxAttempts,
-    retryBaseDelayMs: nonNegativeNumberOption(
-      options.retryBaseDelayMs,
-      DEFAULT_OPENAI_MODERATION_RETRY_BASE_MS,
-      "retryBaseDelayMs",
-    ),
-    retryMaxDelayMs: nonNegativeNumberOption(
-      options.retryMaxDelayMs,
-      DEFAULT_OPENAI_MODERATION_RETRY_MAX_MS,
-      "retryMaxDelayMs",
-    ),
-    sleep: options.sleep ?? defaultSleep,
-    categoryLabels: validateCategoryLabels(
-      options.categoryLabels === undefined
-        ? MODERATION_CATEGORY_LABELS
-        : options.categoryLabels,
-    ),
-  };
+  const classified = classifyProviderError("openai", error, {
+    fallbackKind: "transient",
+  });
+  return new ModerationRequestError("OpenAI moderation request failed", {
+    retryable: classified.kind === "transient",
+    ...(classified.status !== undefined ? { status: classified.status } : {}),
+  });
 }
 
 function validateInputs(
   inputs: ReadonlyArray<ModerationInput>,
 ): ModerationInput[] {
   if (!Array.isArray(inputs) || inputs.length === 0) {
-    throw new PermanentProviderError(
-      "OpenAI moderation requires at least one input",
-      { provider: "openai" },
-    );
+    throw permanent("OpenAI moderation requires at least one input");
   }
-  const normalized: ModerationInput[] = [];
-  for (let index = 0; index < inputs.length; index += 1) {
-    const input: unknown = inputs[index];
-    if (typeof input !== "object" || input === null) {
-      throw new PermanentProviderError(
-        `Moderation input ${index} is malformed`,
-        { provider: "openai" },
-      );
+  return inputs.map((input, index) => {
+    if (!isRecord(input)) {
+      throw permanent(`Moderation input ${index} is malformed`);
     }
-    const candidate = input as {
-      type?: unknown;
-      text?: unknown;
-      image_url?: unknown;
-    };
-    if (candidate.type === "text") {
-      if (typeof candidate.text !== "string") {
-        throw new PermanentProviderError(
-          `Moderation input ${index} is malformed: text must be a string`,
-          { provider: "openai" },
-        );
+    if (input.type === "text") {
+      if (typeof input.text !== "string") {
+        throw permanent(`Moderation input ${index} is malformed`);
       }
-      normalized.push({ type: "text", text: candidate.text });
-      continue;
+      return { type: "text", text: input.text };
     }
-    if (candidate.type === "image_url") {
-      const imageUrl = candidate.image_url;
+    if (input.type === "image_url") {
+      const imageUrl = input.image_url;
       if (
         !isRecord(imageUrl) ||
         typeof imageUrl.url !== "string" ||
         imageUrl.url.length === 0
       ) {
-        throw new PermanentProviderError(
-          `Moderation input ${index} is malformed: image_url.url must be a non-empty string`,
-          { provider: "openai" },
-        );
+        throw permanent(`Moderation input ${index} is malformed`);
       }
-      normalized.push({
-        type: "image_url",
-        image_url: { url: imageUrl.url },
-      });
-      continue;
+      return { type: "image_url", image_url: { url: imageUrl.url } };
     }
-    throw new PermanentProviderError(
-      `Moderation input ${index} is malformed: unsupported type ${String(candidate.type)}`,
-      { provider: "openai" },
+    throw permanent(
+      `Moderation input ${index} is malformed: unsupported type ${String(input.type)}`,
     );
-  }
-  return normalized;
+  });
 }
 
 /** Validate provider payload (fail-closed) and normalize verdicts/labels. */
@@ -280,229 +141,60 @@ export function parseModerationResponse(
   expectedCount: number,
   categoryLabels: Record<string, string> = MODERATION_CATEGORY_LABELS,
 ): ModerationResult {
-  const labels = validateCategoryLabels(categoryLabels);
   const results =
     isRecord(response) && "results" in response ? response.results : undefined;
   try {
     assertModerationResultsComplete(results, expectedCount);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new PermanentProviderError(message, {
-      provider: "openai",
-      cause: error,
-    });
+    throw permanent(message);
   }
-  const normalizedResults: ModerationVerdict[] = results.map((result) => {
+  const normalized: ModerationVerdict[] = results.map((result) => {
     const categories = Object.entries(result.categories ?? {})
       .filter(([, value]) => value)
-      .map(([key]) => labels[key] ?? key);
+      .map(([key]) => categoryLabels[key] ?? key);
     return {
-      // assertModerationResultsComplete rejected false-flagged active categories.
       flagged: result.flagged,
       categories: [...new Set(categories)].sort(),
     };
   });
-  const aggregated: ModerationAggregation =
-    aggregateModerationResults(normalizedResults);
-  return {
-    flagged: aggregated.flagged,
-    categories: aggregated.categories,
-    results: normalizedResults,
-  };
+  const aggregated = aggregateModerationResults(normalized);
+  return { ...aggregated, results: normalized };
 }
 
-interface ModerationRequest {
-  model: string;
-  input: ModerationInput[];
-}
-
-/** Classify and sanitize injected client/fetch errors (discard raw bodies). */
-function sanitizeOpenAiClientError(error: unknown): ProviderError {
-  const classified = classifyProviderError("openai", error, {
-    fallbackKind: "transient",
-  });
-  const message =
-    classified.status !== undefined
-      ? `OpenAI moderation request failed with status ${classified.status}`
-      : "OpenAI moderation request failed";
-  const options = {
-    provider: "openai",
-    ...(classified.status !== undefined ? { status: classified.status } : {}),
-    ...(classified.code !== undefined ? { code: classified.code } : {}),
-  };
-  return classified.kind === "transient"
-    ? new TransientProviderError(message, options)
-    : new PermanentProviderError(message, options);
-}
-
-async function invokeOpenAiModeration(
-  request: ModerationRequest,
-  config: ResolvedOpenAiModerationConfig,
-): Promise<ModerationResult> {
-  const timeoutMessage = `OpenAI moderation request timed out after ${config.timeoutMs}ms`;
-  if (config.client !== undefined) {
-    const client = config.client;
-    let response: unknown;
-    try {
-      response = await withAbortableTimeout({
-        provider: "openai",
-        timeoutMs: config.timeoutMs,
-        message: timeoutMessage,
-        operation: (signal) => client.moderations.create(request, { signal }),
-      });
-    } catch (error) {
-      // Preserve only our own timeout error; sanitize everything else.
-      if (error instanceof ProviderError && error.code === "timeout") {
-        throw error;
-      }
-      throw sanitizeOpenAiClientError(error);
-    }
-    return parseModerationResponse(
-      response,
-      request.input.length,
-      config.categoryLabels,
-    );
-  }
-
-  const fetchImpl = config.fetchImpl;
-  if (fetchImpl === undefined) {
-    throw new PermanentProviderError("fetch is not available", {
-      provider: "openai",
-    });
-  }
-  if (config.apiKey === undefined) {
-    throw new PermanentProviderError("OPENAI_API_KEY is not configured", {
-      provider: "openai",
-    });
-  }
-  const apiKey = config.apiKey;
-  try {
-    // Deadline stays active across fetch + body consumption.
-    return await withAbortableTimeout({
-      provider: "openai",
-      timeoutMs: config.timeoutMs,
-      message: timeoutMessage,
-      operation: async (signal) => {
-        let response: Response;
-        try {
-          response = await fetchImpl(config.endpoint, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(request),
-            signal,
-          });
-        } catch (error) {
-          throw sanitizeOpenAiClientError(error);
-        }
-        if (!response.ok) {
-          try {
-            if (typeof response.text === "function") {
-              await response.text();
-            }
-          } catch {
-            // Status drives classification; body detail is ignored.
-          }
-          const message = `OpenAI moderation request failed with status ${response.status}`;
-          if (isTransientHttpStatus(response.status)) {
-            throw new TransientProviderError(message, {
-              provider: "openai",
-              status: response.status,
-            });
-          }
-          throw new PermanentProviderError(message, {
-            provider: "openai",
-            status: response.status,
-          });
-        }
-        let payload: unknown;
-        try {
-          payload = await response.json();
-        } catch {
-          // Omit cause: JSON parse errors can echo a body prefix.
-          throw new PermanentProviderError(
-            "OpenAI moderation response is malformed: invalid JSON",
-            { provider: "openai" },
-          );
-        }
-        return parseModerationResponse(
-          payload,
-          request.input.length,
-          config.categoryLabels,
-        );
-      },
-    });
-  } catch (error) {
-    if (error instanceof ProviderError) throw error;
-    throw sanitizeOpenAiClientError(error);
-  }
-}
-
-/** Run moderation with timeout, transient retries/backoff, and validation. */
 export async function moderateInputs(
   inputs: ReadonlyArray<ModerationInput>,
-  options: OpenAiModerationOptions = {},
+  options: { apiKey?: string; timeoutMs?: number } = {},
 ): Promise<ModerationResult> {
   const normalizedInputs = validateInputs(inputs);
-  const config = resolveOptions(options);
-  if (config.client === undefined && config.apiKey === undefined) {
-    throw new PermanentProviderError("OPENAI_API_KEY is not configured", {
-      provider: "openai",
+  const apiKey = (options.apiKey ?? getOpenAiConfig().apiKey)?.trim();
+  if (!apiKey) {
+    throw permanent("OPENAI_API_KEY is not configured");
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_OPENAI_MODERATION_TIMEOUT_MS;
+  try {
+    const response = await getClient(apiKey, timeoutMs).moderations.create({
+      model: OPENAI_MODERATION_MODEL,
+      input: normalizedInputs,
     });
+    return parseModerationResponse(response, normalizedInputs.length);
+  } catch (error) {
+    throw normalizeProviderError(error);
   }
-  const request: ModerationRequest = {
-    model: config.model,
-    input: normalizedInputs,
-  };
-  let lastError: ProviderError | undefined;
-  for (let attempt = 0; attempt < config.maxAttempts; attempt += 1) {
-    try {
-      return await invokeOpenAiModeration(request, config);
-    } catch (error) {
-      const providerError =
-        error instanceof ProviderError
-          ? error
-          : sanitizeOpenAiClientError(error);
-      lastError = providerError;
-      if (
-        !isTransientProviderError(providerError) ||
-        attempt + 1 >= config.maxAttempts
-      ) {
-        throw providerError;
-      }
-      const delayMs = Math.min(
-        config.retryMaxDelayMs,
-        config.retryBaseDelayMs * 2 ** attempt,
-      );
-      if (delayMs > 0) await config.sleep(delayMs);
-    }
-  }
-  throw (
-    lastError ??
-    new TransientProviderError("OpenAI moderation request failed", {
-      provider: "openai",
-    })
-  );
 }
 
-/** Filter blank texts; skip provider entirely when nothing remains. */
+/** Filter blank texts; skip the provider entirely when nothing remains. */
 export async function moderateTexts(
   texts: ReadonlyArray<string>,
-  options: OpenAiModerationOptions = {},
+  options: { apiKey?: string; timeoutMs?: number } = {},
 ): Promise<ModerationResult> {
   if (!Array.isArray(texts)) {
-    throw new PermanentProviderError("texts must be an array", {
-      provider: "openai",
-    });
+    throw permanent("texts must be an array");
   }
   const inputs: ModerationInput[] = [];
   for (const text of texts) {
     if (typeof text !== "string") {
-      throw new PermanentProviderError("moderation texts must be strings", {
-        provider: "openai",
-      });
+      throw permanent("moderation texts must be strings");
     }
     if (text.trim().length > 0) inputs.push({ type: "text", text });
   }

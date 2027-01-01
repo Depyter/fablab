@@ -5,13 +5,13 @@ import {
   blobExists,
   createOrg,
   getFile,
-  type InsertModerationTaskArgs,
   insertFile,
   insertModerationTask,
   moderationResponse,
   storeBlob,
 } from "./fixtures";
-import { flushScheduledFunctions, setupUsers } from "./helper";
+import { setupUsers } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -20,6 +20,7 @@ vi.mock("openai", () => ({
     moderations = { create: openaiMock.create };
   },
 }));
+
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type OrgId = Id<"organizations">;
 type FileId = Id<"fileRecords">;
@@ -52,33 +53,12 @@ const retry = (ctx: Ctx, org: OrgId, fileId: FileId) =>
   });
 const task = (ctx: Ctx, taskId: TaskId) =>
   ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
-const taskRow = (ctx: Ctx, taskId: TaskId) =>
-  ctx.t.run((c) => c.db.get("moderationTasks", taskId));
 const fileRow = (ctx: Ctx, fileId: FileId) => getFile(ctx.t, fileId);
 const expectFile = async (
   ctx: Ctx,
   fileId: FileId,
   expected: Record<string, unknown>,
 ) => expect(await fileRow(ctx, fileId)).toMatchObject(expected);
-type FileTaskExtra = Partial<
-  Omit<
-    InsertModerationTaskArgs,
-    "organizationId" | "targetType" | "targetId" | "texts"
-  >
->;
-const fileTask = (
-  ctx: Ctx,
-  org: OrgId,
-  fileId: FileId,
-  extra: FileTaskExtra = {},
-) =>
-  insertModerationTask(ctx.t, {
-    organizationId: org,
-    targetType: "fileRecord",
-    targetId: fileId,
-    texts: [],
-    ...extra,
-  });
 async function tasksForTarget(
   ctx: Ctx,
   fileId: FileId,
@@ -93,40 +73,17 @@ async function tasksForTarget(
   );
   return rows.sort((a, b) => a._creationTime - b._creationTime);
 }
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
 function firstOrThrow<T>(items: Array<T>, label: string): T {
   const item = items[0];
   if (!item) throw new Error(label);
   return item;
 }
-async function scheduledFileWorkerArgs(ctx: Ctx) {
-  return await ctx.t.run(async (c) => {
-    const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-    const jobs = await c.db.system.query("_scheduled_functions").collect();
-    return jobs
-      .filter((j) => String(j.name).includes("moderateFileRecord"))
-      .map((j) => {
-        const args = "args" in j && Array.isArray(j.args) ? j.args : [];
-        const raw = args[0];
-        const r = typeof raw === "object" && raw !== null ? raw : {};
-        const rec = r as Record<string, unknown>;
-        return { fileId: str(rec.fileId), taskId: str(rec.taskId) };
-      });
-  });
-}
-type RetryFileExtra = { moderationCategories?: string; moderatedAt?: number };
 async function insertRetryFile(
   ctx: Ctx,
   org: OrgId,
   originalName: string,
   moderationStatus: "failed" | "pending" | "skipped",
-  extra: RetryFileExtra = {},
+  extra: { moderationCategories?: string; moderatedAt?: number } = {},
 ) {
   const storageId = await storeBlob(ctx.t);
   const fileId = await insertFile(ctx.t, {
@@ -146,7 +103,12 @@ async function insertRetryFile(
   });
   return { storageId, fileId };
 }
-async function expectSuperseded(ctx: Ctx, fileId: FileId, oldTaskId: TaskId) {
+async function expectSuperseded(
+  ctx: Ctx,
+  fileId: FileId,
+  oldTaskId: TaskId,
+  status: "failed" | "pending" = "failed",
+) {
   const tasks = await tasksForTarget(ctx, fileId);
   expect(tasks).toHaveLength(2);
   const oldTask = tasks.find((t) => t._id === oldTaskId);
@@ -154,20 +116,23 @@ async function expectSuperseded(ctx: Ctx, fileId: FileId, oldTaskId: TaskId) {
   if (!newTask) throw new Error("missing retry task");
   expect(oldTask).toMatchObject({ status: "superseded", texts: [] });
   expect(oldTask?.leaseUntil).toBeUndefined();
+  expect(oldTask?.status).not.toBe(status);
   return { oldTask, newTask };
 }
 async function finishClean(ctx: Ctx, fileId: FileId, taskId: TaskId) {
   openaiMock.create.mockResolvedValue(CLEAN_RESPONSE);
-  await flushScheduledFunctions(ctx.t);
+  await runModerationTask(ctx, taskId);
   await expectFile(ctx, fileId, {
     moderationStatus: "clean",
     moderationTaskId: taskId,
   });
 }
+
 describe("retryFileModeration durable task state machine", () => {
   beforeEach(() => {
     openaiMock.create.mockReset();
   });
+
   durableTest(
     "retry supersedes old failed task, creates durable pointer/task, and worker completes it",
     "Retry Durable Org",
@@ -182,7 +147,11 @@ describe("retryFileModeration durable task state machine", () => {
           moderatedAt: Date.now() - 1_000,
         },
       );
-      const oldTaskId = await fileTask(ctx, org, fileId, {
+      const oldTaskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "fileRecord",
+        targetId: fileId,
+        texts: [],
         status: "failed",
         attempts: 3,
         nextAttemptAt: 0,
@@ -217,9 +186,6 @@ describe("retryFileModeration durable task state machine", () => {
       });
       expect(record?.moderatedAt).toBeUndefined();
       expect(record?.moderationCategories).toBeUndefined();
-      const workerArgs = await scheduledFileWorkerArgs(ctx);
-      expect(workerArgs).toHaveLength(1);
-      expect(workerArgs[0]).toEqual({ fileId, taskId: newTask._id });
       await finishClean(ctx, fileId, newTask._id);
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
       expect(await task(ctx, newTask._id)).toMatchObject({
@@ -232,97 +198,88 @@ describe("retryFileModeration durable task state machine", () => {
       });
     },
   );
+
   durableTest(
-    "retry rejects an active task lease, then supersedes the pending task once the lease expires",
-    "Retry Lease Org",
+    "retry supersedes a pending task and stale old-task work cannot apply",
+    "Retry Pending Org",
     async (ctx, org) => {
       const { fileId } = await insertRetryFile(
         ctx,
         org,
-        "leased.png",
+        "pending-supersede.png",
         "pending",
       );
-      const taskId = await fileTask(ctx, org, fileId, {
+      const oldTaskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "fileRecord",
+        targetId: fileId,
+        texts: [],
+        status: "pending",
         attempts: 0,
         nextAttemptAt: 0,
       });
       await ctx.t.run((c) =>
-        c.db.patch("fileRecords", fileId, { moderationTaskId: taskId }),
-      );
-      const claim = await ctx.t.mutation(
-        internal.content.moderationQueue.claimModerationTask,
-        { taskId, now: Date.now(), leaseMs: 60_000 },
-      );
-      expect(claim.claimed).toBe(true);
-      await expect(retry(ctx, org, fileId)).rejects.toThrow(
-        /currently leased/i,
-      );
-      await expectFile(ctx, fileId, {
-        moderationStatus: "pending",
-        moderationTaskId: taskId,
-      });
-      const rejectedTasks = await tasksForTarget(ctx, fileId);
-      expect(rejectedTasks).toHaveLength(1);
-      expect(rejectedTasks[0]).toMatchObject({ status: "pending" });
-      await ctx.t.run((c) =>
-        c.db.patch("moderationTasks", taskId, { leaseUntil: Date.now() - 1 }),
+        c.db.patch("fileRecords", fileId, { moderationTaskId: oldTaskId }),
       );
       await expect(retry(ctx, org, fileId)).resolves.toEqual({
         fileId,
         scheduled: true,
       });
-      const { newTask } = await expectSuperseded(ctx, fileId, taskId);
+      const { newTask } = await expectSuperseded(
+        ctx,
+        fileId,
+        oldTaskId,
+        "pending",
+      );
       expect(newTask).toMatchObject({ status: "pending", attempts: 0 });
       await expectFile(ctx, fileId, {
         moderationStatus: "pending",
         moderationTaskId: newTask._id,
       });
-      await ctx.t.action(internal.filesGateway.files.moderateFileRecord, {
-        fileId,
-        taskId,
+      await expect(runModerationTask(ctx, oldTaskId)).resolves.toMatchObject({
+        kind: "success",
+        returnValue: { kind: "stale" },
       });
       expect(openaiMock.create).not.toHaveBeenCalled();
-      expect(await taskRow(ctx, taskId)).toMatchObject({
+      expect(await task(ctx, oldTaskId)).toMatchObject({
         status: "superseded",
       });
-      expect(await taskRow(ctx, newTask._id)).toMatchObject({
+      expect(await task(ctx, newTask._id)).toMatchObject({
         status: "pending",
       });
       await finishClean(ctx, fileId, newTask._id);
     },
   );
+
   durableTest(
-    "stale legacy retry without taskId cannot overwrite a durable retry task",
-    "Retry Legacy Race Org",
+    "an old in-flight task completion cannot overwrite the newer retry task",
+    "Retry Race Org",
     async (ctx, org) => {
       const { fileId, storageId } = await insertRetryFile(
         ctx,
         org,
-        "legacy-race.png",
+        "race.png",
         "pending",
       );
-      const gate = deferred();
-      const started = deferred();
-      openaiMock.create.mockImplementationOnce(async () => {
-        started.resolve();
-        await gate.promise;
-        return moderationResponse([
-          { flagged: true, categories: { violence: true } },
-          { flagged: true, categories: { violence: true } },
-        ]);
+      const oldTaskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "fileRecord",
+        targetId: fileId,
+        texts: [],
+        status: "pending",
+        attempts: 0,
+        nextAttemptAt: 0,
       });
-      const legacyRun = ctx.t.action(
-        internal.filesGateway.files.moderateFileRecord,
-        { fileId },
+      await ctx.t.run((c) =>
+        c.db.patch("fileRecords", fileId, { moderationTaskId: oldTaskId }),
       );
-      await started.promise;
-      await expect(retry(ctx, org, fileId)).resolves.toEqual({
-        fileId,
-        scheduled: true,
-      });
+      await retry(ctx, org, fileId);
       const tasks = await tasksForTarget(ctx, fileId);
-      expect(tasks).toHaveLength(1);
-      const durableTask = firstOrThrow(tasks, "missing durable retry task");
+      expect(tasks).toHaveLength(2);
+      const durableTask = firstOrThrow(
+        tasks.filter((t) => t._id !== oldTaskId),
+        "missing durable retry task",
+      );
       expect(durableTask).toMatchObject({
         organizationId: org,
         targetType: "fileRecord",
@@ -333,23 +290,39 @@ describe("retryFileModeration durable task state machine", () => {
         moderationStatus: "pending",
         moderationTaskId: durableTask._id,
       });
-      gate.resolve();
-      await legacyRun;
+      openaiMock.create.mockResolvedValue(
+        moderationResponse([
+          { flagged: true, categories: { violence: true } },
+          { flagged: true, categories: { violence: true } },
+        ]),
+      );
+      await runModerationTask(ctx, durableTask._id);
       const record = await fileRow(ctx, fileId);
       expect(record).toMatchObject({
-        moderationStatus: "pending",
+        moderationStatus: "flagged",
         moderationTaskId: durableTask._id,
       });
-      expect(record?.moderatedAt).toBeUndefined();
-      expect(record?.moderationCategories).toBeUndefined();
-      expect(await blobExists(ctx.t, storageId)).toBe(true);
-      expect(await taskRow(ctx, durableTask._id)).toMatchObject({
-        status: "pending",
+      expect(record?.moderatedAt).toBeTypeOf("number");
+      expect(record?.moderationCategories).toContain("violent content");
+      expect(await blobExists(ctx.t, storageId)).toBe(false);
+      expect(await task(ctx, durableTask._id)).toMatchObject({
+        status: "flagged",
+        texts: [],
       });
-      await finishClean(ctx, fileId, durableTask._id);
-      expect(await blobExists(ctx.t, storageId)).toBe(true);
+      await expect(runModerationTask(ctx, oldTaskId)).resolves.toMatchObject({
+        kind: "success",
+        returnValue: { kind: "stale" },
+      });
+      expect(await task(ctx, oldTaskId)).toMatchObject({
+        status: "superseded",
+      });
+      expect(await fileRow(ctx, fileId)).toMatchObject({
+        moderationStatus: "flagged",
+        moderationTaskId: durableTask._id,
+      });
     },
   );
+
   test("retry without a provider key enqueues a durable task whose worker settles skipped", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Retry No Key Org");
@@ -366,7 +339,11 @@ describe("retryFileModeration durable task state machine", () => {
         moderationStatus: "pending",
         moderationTaskId: durableTask._id,
       });
-      await flushScheduledFunctions(ctx.t);
+      const result = await runModerationTask(ctx, durableTask._id);
+      expect(result).toMatchObject({
+        kind: "success",
+        returnValue: { kind: "skipped" },
+      });
       expect(openaiMock.create).not.toHaveBeenCalled();
       expect(await task(ctx, durableTask._id)).toMatchObject({
         status: "skipped",

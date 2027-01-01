@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
@@ -6,10 +6,9 @@ import {
   gatherTargetTexts,
 } from "../convex/content/service/moderationQueue";
 import {
-  getModerationTargetAdapter,
-  getModerationTargetStateMachine,
-  isModerationTargetVisible,
-  MODERATION_TARGET_ADAPTERS,
+  applyModerationTargetState,
+  clearModerationTargetTaskReference,
+  loadModerationTargetState,
   MODERATION_TARGET_TYPES,
 } from "../convex/content/service/moderationTargets";
 import {
@@ -17,17 +16,27 @@ import {
   moderationBypassEnabled,
 } from "../convex/filesGateway/moderationPolicy";
 import {
-  FILE_MODERATION_RETRY_BASE_MS,
-  FILE_MODERATION_RETRY_MAX_MS,
-  fileModerationRetryAt,
   isFileModerationVisible,
   isModerationVisible,
   type ModerationStatus,
 } from "../convex/lib/moderationState";
 import schema from "../convex/schema";
-import { createOrg, insertFile, storeBlob } from "./fixtures";
+import {
+  createOrg,
+  insertFile,
+  moderationResponse,
+  storeBlob,
+} from "./fixtures";
 import { setupUsers } from "./helper";
+import { runModerationAttempt, runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
+
+const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
+vi.mock("openai", () => ({
+  default: class MockOpenAI {
+    moderations = { create: openaiMock.create };
+  },
+}));
 
 const QUEUE_ENV = {
   OPENAI_API_KEY: "test-key",
@@ -35,7 +44,9 @@ const QUEUE_ENV = {
   ALLOW_UNMODERATED_FILES: undefined,
 } as const;
 
-describe("moderation unification: schema, registry, and single visibility gate", () => {
+describe("moderation unification: schema, targets, and single visibility gate", () => {
+  beforeEach(() => openaiMock.create.mockReset());
+
   test("schema adds comms/file target types and optional task pointers", () => {
     const moderationTasks = schema.tables.moderationTasks as unknown as {
       validator: {
@@ -60,7 +71,7 @@ describe("moderation unification: schema, registry, and single visibility gate",
     }
   });
 
-  test("registry exposes all six target adapters with pooled clean-only visibility", async () => {
+  test("all six target types support direct state helpers with clean-only visibility", async () => {
     expect([...MODERATION_TARGET_TYPES]).toEqual([
       "eventType",
       "catalogResource",
@@ -69,55 +80,33 @@ describe("moderation unification: schema, registry, and single visibility gate",
       "commsMessage",
       "fileRecord",
     ]);
-    expect(Object.keys(MODERATION_TARGET_ADAPTERS).sort()).toEqual(
-      [...MODERATION_TARGET_TYPES].sort(),
-    );
-
     await withEnv({ ALLOW_UNMODERATED_FILES: undefined }, () => {
-      for (const targetType of MODERATION_TARGET_TYPES) {
-        const adapter = getModerationTargetAdapter(targetType);
-        expect(adapter.moderationTargetType).toBe(targetType);
-        expect(getModerationTargetStateMachine(targetType)).toBe(adapter);
-        expect(adapter.supportsGenericTextQueue).toBe(
-          targetType !== "fileRecord",
-        );
-        for (const method of [
-          "loadState",
-          "gatherTexts",
-          "applyState",
-          "clearTaskReference",
-          "visibilityGate",
-        ] as const) {
-          expect(typeof adapter[method]).toBe("function");
-        }
-        expect(adapter.visibilityGate("clean")).toBe(true);
-        expect(isModerationTargetVisible(targetType, "clean")).toBe(true);
-        for (const status of [
-          undefined,
-          "pending",
-          "flagged",
-          "failed",
-          "skipped",
-        ]) {
-          expect(adapter.visibilityGate(status)).toBe(false);
-          expect(isModerationTargetVisible(targetType, status)).toBe(false);
-        }
+      expect(isModerationVisible("clean")).toBe(true);
+      for (const status of [
+        undefined,
+        "pending",
+        "flagged",
+        "failed",
+        "skipped",
+      ]) {
+        expect(isModerationVisible(status)).toBe(false);
+        expect(isFileModerationVisible(status)).toBe(false);
       }
     });
-
     expect(moderationBypassEnabled()).toBe(false);
-    expect(isFileModerationVisible("skipped")).toBe(false);
-    expect(isModerationVisible("skipped")).toBe(false);
-    expect(isModerationVisible(undefined)).toBe(false);
     await withEnv({ ALLOW_UNMODERATED_FILES: "true" }, () => {
       expect(moderationBypassEnabled()).toBe(true);
-      expect(isModerationTargetVisible("fileRecord", "skipped")).toBe(true);
-      expect(
-        getModerationTargetAdapter("fileRecord").visibilityGate("skipped"),
-      ).toBe(true);
-      expect(isModerationTargetVisible("fileRecord", "clean")).toBe(true);
+      expect(isFileModerationVisible("skipped", { allowSkipped: true })).toBe(
+        true,
+      );
+      expect(isFileModerationVisible("skipped")).toBe(false);
+      expect(isFileModerationVisible("clean", { allowSkipped: true })).toBe(
+        true,
+      );
       for (const hidden of [undefined, "pending", "flagged", "failed"]) {
-        expect(isModerationTargetVisible("fileRecord", hidden)).toBe(false);
+        expect(isFileModerationVisible(hidden, { allowSkipped: true })).toBe(
+          false,
+        );
       }
     });
   });
@@ -156,7 +145,9 @@ describe("moderation unification: schema, registry, and single visibility gate",
 });
 
 describe("moderation unification: commsMessage generic queue integration", () => {
-  test("queue owns pending/clean pointers, leases, failure retry, DTO hiding, and cleanup", async () => {
+  beforeEach(() => openaiMock.create.mockReset());
+
+  test("queue owns pending/clean pointers, retry, DTO hiding, and cleanup", async () => {
     await withEnv(QUEUE_ENV, async () => {
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Unified Comms Org");
@@ -191,19 +182,6 @@ describe("moderation unification: commsMessage generic queue integration", () =>
         });
       const getMsg = (id: Id<"commsMessages">) =>
         ctx.t.run((c) => c.db.get("commsMessages", id));
-      const claimTask = async (taskId: Id<"moderationTasks">, now: number) => {
-        const claim = await ctx.t.mutation(
-          internal.content.moderationQueue.claimModerationTask,
-          { taskId, now, leaseMs: 60_000 },
-        );
-        if (!claim.claimed) throw new Error("expected claim");
-        return claim.leaseUntil;
-      };
-      const applyClean = (taskId: Id<"moderationTasks">, leaseUntil: number) =>
-        ctx.t.mutation(
-          internal.content.moderationQueue.applyModerationTaskResult,
-          { taskId, flagged: false, categories: "", leaseUntil },
-        );
 
       const legacyId = await insertMsg("legacy hidden");
       const cleanId = await insertMsg("clean visible", "clean");
@@ -243,27 +221,19 @@ describe("moderation unification: commsMessage generic queue integration", () =>
         moderationTaskId: taskId,
       });
       expect(
-        await ctx.t.run((c) => gatherTargetTexts(c, "commsMessage", messageId)),
+        await ctx.t.run((c) =>
+          gatherTargetTexts(c, "commsMessage", messageId, organizationId),
+        ),
       ).toEqual(["queue text"]);
       expect((await listMsgs()).find((m) => m._id === messageId)).toMatchObject(
         { content: "", moderationStatus: "pending" },
       );
 
-      const claimNow = Date.now() + 1_000_000;
-      const leaseUntil = await claimTask(taskId, claimNow);
-      expect(leaseUntil).toBe(claimNow + 60_000);
-      expect(
-        (
-          await ctx.t.mutation(
-            internal.content.moderationQueue.claimModerationTask,
-            { taskId, now: claimNow + 1_000, leaseMs: 60_000 },
-          )
-        ).claimed,
-      ).toBe(false);
-      await expect(applyClean(taskId, leaseUntil - 1)).rejects.toThrow(/stale/);
-      await expect(applyClean(taskId, leaseUntil)).resolves.toEqual({
-        applied: true,
-      });
+      openaiMock.create.mockResolvedValue(
+        moderationResponse([{ flagged: false }]),
+      );
+      const cleanResult = await runModerationTask(ctx, taskId);
+      expect(cleanResult.kind).toBe("success");
       expect(await getMsg(messageId)).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: taskId,
@@ -282,19 +252,30 @@ describe("moderation unification: commsMessage generic queue integration", () =>
         }),
       );
       if (!retryTaskId) throw new Error("expected retry task");
-      for (const [idx, offset, label, status] of [
-        [1, 1_000_000, "first failure", "pending"],
-        [2, 3_000_000, "second failure", "pending"],
-        [3, 10_000_000, "third failure", "failed"],
-      ] as const) {
-        const lease = await claimTask(retryTaskId, Date.now() + offset);
+      openaiMock.create.mockRejectedValue(
+        Object.assign(new Error("provider busy"), { status: 503 }),
+      );
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const result = await runModerationAttempt(ctx, retryTaskId);
+        expect(result).toEqual({
+          kind: "failed",
+          error: "OpenAI moderation request failed with status 503",
+        });
         expect(
-          await ctx.t.mutation(
-            internal.content.moderationQueue.recordModerationFailure,
-            { taskId: retryTaskId, error: label, leaseUntil: lease },
+          await ctx.t.query(
+            internal.content.moderationQueue.getModerationTask,
+            { taskId: retryTaskId },
           ),
-        ).toEqual({ attempts: idx, status });
+        ).toMatchObject({
+          status: "pending",
+          attempts: attempt + 1,
+        });
       }
+      const failed = await runModerationTask(ctx, retryTaskId);
+      expect(failed).toMatchObject({
+        kind: "failed",
+        error: "OpenAI moderation request failed with status 503",
+      });
       expect(await getMsg(retryMsgId)).toMatchObject({
         moderationStatus: "failed",
         moderationTaskId: retryTaskId,
@@ -324,10 +305,10 @@ describe("moderation unification: commsMessage generic queue integration", () =>
         moderationStatus: "pending",
         moderationTaskId: retryTaskId,
       });
-      await applyClean(
-        retryTaskId,
-        await claimTask(retryTaskId, Date.now() + 20_000_000),
+      openaiMock.create.mockResolvedValue(
+        moderationResponse([{ flagged: false }]),
       );
+      await runModerationTask(ctx, retryTaskId);
       expect(await getMsg(retryMsgId)).toMatchObject({
         moderationStatus: "clean",
         moderationTaskId: retryTaskId,
@@ -335,8 +316,9 @@ describe("moderation unification: commsMessage generic queue integration", () =>
 
       expect(
         await ctx.t.run((c) =>
-          getModerationTargetAdapter("commsMessage").clearTaskReference(
+          clearModerationTargetTaskReference(
             c,
+            "commsMessage",
             retryMsgId,
             retryTaskId,
           ),
@@ -345,8 +327,9 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       expect((await getMsg(retryMsgId))?.moderationTaskId).toBeUndefined();
       expect(
         await ctx.t.run((c) =>
-          getModerationTargetAdapter("commsMessage").clearTaskReference(
+          clearModerationTargetTaskReference(
             c,
+            "commsMessage",
             retryMsgId,
             retryTaskId,
           ),
@@ -356,7 +339,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
   });
 });
 
-describe("moderation unification: fileRecord fail-closed adapter and shared pipeline", () => {
+describe("moderation unification: fileRecord fail-closed target and shared pipeline", () => {
   test("generic text queue/retry are rejected while state and pointer hooks work", async () => {
     await withEnv(QUEUE_ENV, async () => {
       const ctx = await setupUsers();
@@ -374,9 +357,8 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
         });
 
       const fileId = await insertFileRec("pending");
-      const adapter = getModerationTargetAdapter("fileRecord");
       const loaded = await ctx.t.run((c) =>
-        adapter.loadState(c, fileId, organizationId),
+        loadModerationTargetState(c, "fileRecord", fileId, organizationId),
       );
       expect(loaded).toMatchObject({
         exists: true,
@@ -398,7 +380,9 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
         /do not support generic text moderation/,
       );
       await expect(
-        ctx.t.run((c) => gatherTargetTexts(c, "fileRecord", fileId)),
+        ctx.t.run((c) =>
+          gatherTargetTexts(c, "fileRecord", fileId, organizationId),
+        ),
       ).rejects.toThrow(/do not support generic text moderation/);
       await withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, async () => {
         await expect(enqueueFile()).rejects.toThrow(
@@ -441,8 +425,9 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
       );
       expect(
         await ctx.t.run((c) =>
-          adapter.applyState(
+          applyModerationTargetState(
             c,
+            "fileRecord",
             fileId,
             {
               moderationStatus: "clean",
@@ -460,14 +445,18 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
         isFileEligible({ status: "pending", moderationStatus: "clean" }),
       ).toBe(true);
       expect(
-        await ctx.t.run((c) => adapter.clearTaskReference(c, fileId, taskId)),
+        await ctx.t.run((c) =>
+          clearModerationTargetTaskReference(c, "fileRecord", fileId, taskId),
+        ),
       ).toBe(true);
       expect(
         (await ctx.t.run((c) => c.db.get("fileRecords", fileId)))
           ?.moderationTaskId,
       ).toBeUndefined();
       expect(
-        await ctx.t.run((c) => adapter.clearTaskReference(c, fileId, taskId)),
+        await ctx.t.run((c) =>
+          clearModerationTargetTaskReference(c, "fileRecord", fileId, taskId),
+        ),
       ).toBe(false);
 
       const skippedId = await insertFileRec("skipped");
@@ -481,27 +470,21 @@ describe("moderation unification: fileRecord fail-closed adapter and shared pipe
         expect(
           isFileEligible({ status: "claimed", moderationStatus: "skipped" }),
         ).toBe(true);
-        expect(adapter.visibilityGate("skipped")).toBe(true);
+        expect(isFileModerationVisible("skipped", { allowSkipped: true })).toBe(
+          true,
+        );
       });
       for (const status of ["failed", "pending", "flagged"] as const) {
         expect(
           isFileEligible({ status: "claimed", moderationStatus: status }),
         ).toBe(false);
-        expect(adapter.visibilityGate(status)).toBe(false);
+        expect(isFileModerationVisible(status, { allowSkipped: true })).toBe(
+          false,
+        );
       }
       expect(
         isFileEligible({ status: "flagged", moderationStatus: "clean" }),
       ).toBe(false);
-
-      expect(fileModerationRetryAt(10_000, 0) - 10_000).toBe(
-        FILE_MODERATION_RETRY_BASE_MS,
-      );
-      expect(fileModerationRetryAt(10_000, 1) - 10_000).toBe(60_000);
-      expect(fileModerationRetryAt(10_000, 100) - 10_000).toBe(
-        FILE_MODERATION_RETRY_MAX_MS,
-      );
-      expect(() => fileModerationRetryAt(-1, 0)).toThrow(/now/);
-      expect(() => fileModerationRetryAt(1, -1)).toThrow(/attempt/);
     });
   });
 });

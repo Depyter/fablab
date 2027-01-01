@@ -84,6 +84,10 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
 
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId: tracked.fileId,
+      status: "pending",
+    });
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId: tracked.fileId,
       status: "clean",
     });
 
@@ -466,12 +470,20 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         organizationId: orgId,
         bookingId,
       });
-    const flagFile = (fileId: Id<"fileRecords">) =>
-      ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    const flagFile = async (fileId: Id<"fileRecords">) => {
+      await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
         fileId,
-        status: "flagged",
-        categories: "violence",
+        status: "pending",
       });
+      return await ctx.t.mutation(
+        internal.filesGateway.files.setFileModeration,
+        {
+          fileId,
+          status: "flagged",
+          categories: "violence",
+        },
+      );
+    };
     const detailsOf = (bookingId: Id<"bookings">) =>
       ctx.tHarley.query(api.bookings.queries.getBookingDetails, {
         organizationId: orgId,

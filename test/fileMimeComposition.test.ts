@@ -12,6 +12,7 @@ import {
   storeBlob,
 } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -406,7 +407,18 @@ describe("allowed MIME upload -> durable moderation integration", () => {
             });
           }
 
-          await flushScheduledFunctions(ctx.t);
+          for (const item of tracked) {
+            const task = await ctx.t.run((c) =>
+              c.db
+                .query("moderationTasks")
+                .withIndex("by_target_status", (q) =>
+                  q.eq("targetType", "fileRecord").eq("targetId", item.fileId),
+                )
+                .first(),
+            );
+            if (!task) throw new Error("missing file moderation task");
+            await runModerationTask(ctx, task._id);
+          }
           expect(openaiMock.create).toHaveBeenCalledTimes(chunk.length);
           for (const { entry: item, fileId, storageId } of tracked) {
             const record = await getFile(ctx, fileId);

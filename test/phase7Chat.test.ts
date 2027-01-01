@@ -565,6 +565,10 @@ describe("Phase 7.2 comms chat gaps", () => {
 
     await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
       messageId: m4.messageId,
+      status: "pending",
+    });
+    await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
+      messageId: m4.messageId,
       status: "flagged",
       category: "violence",
     });
@@ -640,6 +644,10 @@ describe("Phase 7.2 comms chat gaps", () => {
       }),
     ).rejects.toThrow(/not-a-room-member/);
 
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId: f1.fileId,
+      status: "pending",
+    });
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId: f1.fileId,
       status: "flagged",

@@ -106,7 +106,6 @@ const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Set([
 
 const DEAD_TABLE_INDEX_EXEMPTIONS = new Set([
   "auditEvents.by_org",
-  "domainEvents.by_aggregate",
   "eventSeries.by_org_status",
   "stockMovements.by_org",
 ]);

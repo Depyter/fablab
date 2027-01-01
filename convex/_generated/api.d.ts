@@ -63,6 +63,7 @@ import type * as content_service_moderation from "../content/service/moderation.
 import type * as content_service_moderationPurge from "../content/service/moderationPurge.js";
 import type * as content_service_moderationQueue from "../content/service/moderationQueue.js";
 import type * as content_service_moderationTargets from "../content/service/moderationTargets.js";
+import type * as content_service_moderationWorkpool from "../content/service/moderationWorkpool.js";
 import type * as crons from "../crons.js";
 import type * as events_eventTypes from "../events/eventTypes.js";
 import type * as events_feedback from "../events/feedback.js";
@@ -210,6 +211,7 @@ declare const fullApi: ApiFromModules<{
   "content/service/moderationPurge": typeof content_service_moderationPurge;
   "content/service/moderationQueue": typeof content_service_moderationQueue;
   "content/service/moderationTargets": typeof content_service_moderationTargets;
+  "content/service/moderationWorkpool": typeof content_service_moderationWorkpool;
   crons: typeof crons;
   "events/eventTypes": typeof events_eventTypes;
   "events/feedback": typeof events_feedback;
@@ -327,4 +329,5 @@ export declare const components: {
   presence: import("@convex-dev/presence/_generated/component.js").ComponentApi<"presence">;
   rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;
   resend: import("@convex-dev/resend/_generated/component.js").ComponentApi<"resend">;
+  moderationWorkpool: import("@convex-dev/workpool/_generated/component.js").ComponentApi<"moderationWorkpool">;
 };

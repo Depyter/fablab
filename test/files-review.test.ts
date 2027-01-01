@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { MAX_FILE_SIZE_BYTES } from "../convex/constants";
+import { enqueueFileModerationTask } from "../convex/content/service";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaims,
@@ -27,6 +28,7 @@ import {
   storeBlob,
 } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { runModerationAttempt, runModerationTask } from "./moderationHelper";
 import { withEnv } from "./testEnv";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
@@ -49,13 +51,30 @@ const insertReviewFile = (ctx: Ctx, args: InsertFileArgs) =>
     ...args,
   });
 
-const moderateFile = (ctx: Ctx, fileId: Id<"fileRecords">, attempt?: number) =>
-  withEnv({ OPENAI_API_KEY: "test-key" }, () =>
-    ctx.t.action(
-      internal.filesGateway.files.moderateFileRecord,
-      attempt === undefined ? { fileId } : { fileId, attempt },
-    ),
+const startFileModeration = async (
+  ctx: Ctx,
+  fileId: Id<"fileRecords">,
+): Promise<Id<"moderationTasks">> => {
+  const record = await getFile(ctx.t, fileId);
+  if (!record) throw new Error("missing file record");
+  return await ctx.t.run((c) =>
+    enqueueFileModerationTask(c, {
+      fileId,
+      ...(record.organizationId !== undefined
+        ? { organizationId: record.organizationId }
+        : {}),
+    }),
   );
+};
+const moderateFile = async (ctx: Ctx, fileId: Id<"fileRecords">) => {
+  const record = await getFile(ctx.t, fileId);
+  if (!record) throw new Error("missing file record");
+  const taskId =
+    record.moderationTaskId ?? (await startFileModeration(ctx, fileId));
+  return await withEnv({ OPENAI_API_KEY: "test-key" }, () =>
+    runModerationTask(ctx, taskId),
+  );
+};
 
 const expectNoRecordsForStorage = async (ctx: Ctx, storageId: Id<"_storage">) =>
   expect(
@@ -541,101 +560,101 @@ describe("files gateway moderation action", () => {
     ]);
   });
 
-  test("transient provider failure schedules durable retries and exhaustion marks failed with audit", async () => {
-    const ctx = await setupUsers();
-    const org = await createOrg(ctx, "Retry Files Org");
-    const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-    const fileId = await insertReviewFile(ctx, {
-      storageId,
-      uploadedBy: ctx.makerId,
-      organizationId: org,
-      originalName: "retry.png",
-      mimeType: "image/png",
-    });
-    openaiMock.create.mockRejectedValue(new Error("provider 503"));
-
-    const before = Date.now();
-    await moderateFile(ctx, fileId, 0);
-    expect(await getFile(ctx, fileId)).toMatchObject({
-      moderationStatus: "pending",
-    });
-    const jobs = await ctx.t.run((c) =>
-      c.db.system.query("_scheduled_functions").collect(),
-    );
-    const retryJob = jobs.find((j) =>
-      String(j.name).includes("moderateFileRecord"),
-    );
-    expect(retryJob).toBeTruthy();
-    expect(retryJob?.scheduledTime).toBeGreaterThanOrEqual(before + 29_000);
-
-    await moderateFile(ctx, fileId, 1);
-    expect(await getFile(ctx, fileId)).toMatchObject({
-      moderationStatus: "pending",
-    });
-    await moderateFile(ctx, fileId, 2);
-
-    const exhausted = await getFile(ctx, fileId);
-    expect(exhausted).toMatchObject({
-      moderationStatus: "failed",
-      moderationCategories: "moderation-unavailable",
-      status: "pending",
-    });
-    expect(exhausted?.moderatedAt).toBeTypeOf("number");
-    expect(await blobExists(ctx, storageId)).toBe(true);
-    expect(
-      (await auditActions(ctx, org)).find(
-        (r) => r.action === "files.moderationFailed" && r.targetId === fileId,
-      ),
-    ).toBeDefined();
-  });
-
-  test("storage failures schedule retry and partial/malformed provider responses never mark clean", async () => {
-    const ctx = await setupUsers();
-    const missingStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
-    await ctx.t.run((c) => c.storage.delete(missingStorage));
-    const storageFailureId = await insertReviewFile(ctx, {
-      storageId: missingStorage,
-      uploadedBy: ctx.makerId,
-      originalName: "missing.png",
-      mimeType: "image/png",
-    });
-
-    await moderateFile(ctx, storageFailureId, 0);
-    expect(await getFile(ctx, storageFailureId)).toMatchObject({
-      moderationStatus: "pending",
-    });
-    const jobs = await ctx.t.run((c) =>
-      c.db.system.query("_scheduled_functions").collect(),
-    );
-    expect(
-      jobs.some((j) => String(j.name).includes("moderateFileRecord")),
-    ).toBe(true);
-
-    const makePng = async (name: string) =>
-      insertReviewFile(ctx, {
-        storageId: await storeBlob(ctx, PNG_BYTES, "image/png"),
+  test("transient provider failures increment attempts and exhaustion marks failed with audit", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await withEnv({ OPENAI_API_KEY: "test-key" }, async () => {
+      const ctx = await setupUsers();
+      const org = await createOrg(ctx, "Retry Files Org");
+      const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
+      const fileId = await insertReviewFile(ctx, {
+        storageId,
         uploadedBy: ctx.makerId,
-        originalName: name,
+        organizationId: org,
+        originalName: "retry.png",
         mimeType: "image/png",
       });
-    const emptyResponseId = await makePng("empty-response.png");
-    const malformedResponseId = await makePng("malformed-response.png");
-
-    openaiMock.create.mockResolvedValueOnce({ results: [] });
-    await moderateFile(ctx, emptyResponseId, 2);
-    openaiMock.create.mockResolvedValueOnce({
-      results: [
-        { flagged: false, categories: {} },
-        { flagged: "no", categories: {} },
-      ],
+      openaiMock.create.mockRejectedValue(
+        Object.assign(new Error("provider busy"), { status: 503 }),
+      );
+      const taskId = await startFileModeration(ctx, fileId);
+      for (const idx of [1, 2]) {
+        const result = await runModerationAttempt(ctx, taskId);
+        expect(result).toEqual({
+          kind: "failed",
+          error: "OpenAI moderation request failed with status 503",
+        });
+        expect(await getFile(ctx.t, fileId)).toMatchObject({
+          moderationStatus: "pending",
+        });
+        expect(
+          await ctx.t.query(
+            internal.content.moderationQueue.getModerationTask,
+            { taskId },
+          ),
+        ).toMatchObject({ status: "pending", attempts: idx });
+      }
+      await runModerationTask(ctx, taskId);
+      const exhausted = await getFile(ctx.t, fileId);
+      expect(exhausted).toMatchObject({
+        moderationStatus: "failed",
+        moderationCategories: "moderation-unavailable",
+        status: "pending",
+      });
+      expect(exhausted?.moderatedAt).toBeTypeOf("number");
+      expect(await blobExists(ctx, storageId)).toBe(true);
+      expect(
+        (await auditActions(ctx, org)).find(
+          (r) => r.action === "files.moderationFailed" && r.targetId === fileId,
+        ),
+      ).toBeDefined();
     });
-    await moderateFile(ctx, malformedResponseId, 2);
+  });
 
-    for (const id of [emptyResponseId, malformedResponseId]) {
-      const rec = await getFile(ctx, id);
-      expect(rec).toMatchObject({ moderationStatus: "failed" });
-      expect(rec?.moderationStatus).not.toBe("clean");
-    }
+  test("storage failures retry and partial/malformed provider responses never mark clean", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await withEnv({ OPENAI_API_KEY: "test-key" }, async () => {
+      const ctx = await setupUsers();
+      const missingStorage = await storeBlob(ctx, PNG_BYTES, "image/png");
+      await ctx.t.run((c) => c.storage.delete(missingStorage));
+      const storageFailureId = await insertReviewFile(ctx, {
+        storageId: missingStorage,
+        uploadedBy: ctx.makerId,
+        originalName: "missing.png",
+        mimeType: "image/png",
+      });
+      const storageTaskId = await startFileModeration(ctx, storageFailureId);
+      const storageResult = await runModerationAttempt(ctx, storageTaskId);
+      expect(storageResult.kind).toBe("failed");
+      expect(await getFile(ctx.t, storageFailureId)).toMatchObject({
+        moderationStatus: "pending",
+      });
+
+      const makePng = async (name: string) =>
+        insertReviewFile(ctx, {
+          storageId: await storeBlob(ctx, PNG_BYTES, "image/png"),
+          uploadedBy: ctx.makerId,
+          originalName: name,
+          mimeType: "image/png",
+        });
+      const emptyResponseId = await makePng("empty-response.png");
+      const malformedResponseId = await makePng("malformed-response.png");
+
+      openaiMock.create.mockResolvedValueOnce({ results: [] });
+      await moderateFile(ctx, emptyResponseId);
+      openaiMock.create.mockResolvedValueOnce({
+        results: [
+          { flagged: false, categories: {} },
+          { flagged: "no", categories: {} },
+        ],
+      });
+      await moderateFile(ctx, malformedResponseId);
+
+      for (const id of [emptyResponseId, malformedResponseId]) {
+        const rec = await getFile(ctx.t, id);
+        expect(rec).toMatchObject({ moderationStatus: "failed" });
+        expect(rec?.moderationStatus).not.toBe("clean");
+      }
+    });
   });
 
   test("purgeOrphanedFiles sweeps stale failed rows, deleting unclaimed blobs only", async () => {

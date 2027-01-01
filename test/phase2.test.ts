@@ -426,6 +426,10 @@ describe("Phase 2 files gateway", () => {
 
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId,
+      status: "pending",
+    });
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId,
       status: "clean",
     });
 
@@ -454,6 +458,10 @@ describe("Phase 2 files gateway", () => {
     });
     expect(typeof url).toBe("string");
 
+    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      fileId,
+      status: "pending",
+    });
     await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
       fileId,
       status: "flagged",
