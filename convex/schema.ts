@@ -704,17 +704,6 @@ export default defineSchema({
     lastReadAt: v.number(),
   }).index("by_thread_user", ["threadId", "userProfileId"]),
 
-  commsPresence: defineTable({
-    organizationId: v.id("organizations"),
-    conversationId: v.id("commsConversations"),
-    userProfileId: v.id("userProfile"),
-    lastSeenAt: v.number(),
-    expiresAt: v.number(),
-  })
-    .index("by_conversation_user", ["conversationId", "userProfileId"])
-    .index("by_conversation_expiresAt", ["conversationId", "expiresAt"])
-    .index("by_expiresAt", ["expiresAt"]),
-
   notificationTemplates: defineTable({
     organizationId: v.id("organizations"),
     key: v.string(),

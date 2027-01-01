@@ -1,83 +1,62 @@
-// Comms presence service: owns commsPresence business rules for heartbeat,
-// listing, expiry, and purge.
+// Comms presence service: delegates room/session presence to @convex-dev/presence
+// while keeping org/conversation authorization and member DTO projection here.
+import { Presence } from "@convex-dev/presence";
 import { ConvexError } from "convex/values";
-import { internal } from "../../_generated/api";
-import type { Doc, Id } from "../../_generated/dataModel";
+import { components } from "../../_generated/api";
+import type { Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { type Actor, requireOrganization } from "../../lib/authz";
-import {
-  assertEpochMs,
-  compareStrings,
-  resolveScanLimit,
-} from "../../lib/invariants";
+import { compareStrings } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
   findConversationMember,
   isActiveOrgMemberProfile,
-  loadConversationMemberRows,
   mapSequential,
   requireConversationForActor,
 } from "./access";
 
-const MAX_PRESENCE_MEMBERS = 500;
-const DEFAULT_PURGE_LIMIT = 1000;
-const MAX_PURGE_LIMIT = 2000;
-const DEFAULT_HEARTBEAT_TTL_SECONDS = 60;
-const MIN_HEARTBEAT_TTL_SECONDS = 5;
-const MAX_HEARTBEAT_TTL_SECONDS = 600;
+const presence = new Presence<string, Id<"userProfile">>(components.presence);
 
-type WriteCtx = { db: MutationCtx["db"] } & {
-  scheduler?: Pick<MutationCtx["scheduler"], "runAt" | "runAfter">;
-};
-type HeartbeatCtx = WriteCtx & { actor: Actor };
-type ListCtx = {
-  db: QueryCtx["db"];
-  storage: QueryCtx["storage"];
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 25_000;
+const MIN_HEARTBEAT_INTERVAL_MS = 5_000;
+const MAX_HEARTBEAT_INTERVAL_MS = 120_000;
+const MAX_TOKEN_LENGTH = 128;
+const MAX_PRESENCE_MEMBERS = 500;
+
+type HeartbeatCtx = Pick<MutationCtx, "db" | "runQuery" | "runMutation"> & {
   actor: Actor;
 };
+type DisconnectCtx = Pick<MutationCtx, "runQuery" | "runMutation">;
+type ListCtx = Pick<QueryCtx, "db" | "storage" | "runQuery"> & {
+  actor: Actor;
+};
+type ComponentMutationCtx = Pick<MutationCtx, "runQuery" | "runMutation">;
 
-async function schedulePresenceExpiry(
-  ctx: WriteCtx,
-  args: { presenceId: Id<"commsPresence">; expectedExpiresAt: number },
-): Promise<void> {
-  const expectedExpiresAt = assertEpochMs(
-    args.expectedExpiresAt,
-    "expectedExpiresAt",
-  );
-  if (!ctx.scheduler) return;
-  await ctx.scheduler.runAt(
-    expectedExpiresAt,
-    internal.comms.presence.expirePresence,
-    { presenceId: args.presenceId, expectedExpiresAt },
-  );
+export function presenceRoomId(
+  organizationId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+): string {
+  return `${organizationId}:${conversationId}`;
 }
 
-async function purgeExpiredPresenceRows(
-  ctx: WriteCtx,
-  now: number,
-  limit: number,
-): Promise<number> {
-  let removed = 0;
-  while (removed < limit) {
-    const take = Math.min(100, limit - removed);
-    const rows = await ctx.db
-      .query("commsPresence")
-      .withIndex("by_expiresAt", (q) => q.lte("expiresAt", now))
-      .order("asc")
-      .take(take);
-    for (const row of rows) {
-      await ctx.db.delete("commsPresence", row._id);
-    }
-    removed += rows.length;
-    if (rows.length < take) break;
+function assertNonEmptyToken(value: string, field: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_TOKEN_LENGTH) {
+    throw new ConvexError(
+      `${field} must be a non-empty string of at most ${MAX_TOKEN_LENGTH} characters`,
+    );
   }
-  return removed;
+  return trimmed;
 }
 
 export async function heartbeatPresence(
   ctx: HeartbeatCtx,
-  args: { conversationId: Id<"commsConversations">; ttlSeconds?: number },
-): Promise<{ expiresAt: number }> {
+  args: {
+    conversationId: Id<"commsConversations">;
+    sessionId?: string;
+    intervalMs?: number;
+  },
+): Promise<{ sessionToken: string }> {
   const org = requireOrganization(ctx.actor);
   const conversation = await requireConversationForActor(
     ctx,
@@ -87,81 +66,38 @@ export async function heartbeatPresence(
   if (conversation.archived) {
     throw new ConvexError("Conversation is archived");
   }
-  const ttl = args.ttlSeconds ?? DEFAULT_HEARTBEAT_TTL_SECONDS;
+  const intervalMs = args.intervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   if (
-    !Number.isSafeInteger(ttl) ||
-    ttl < MIN_HEARTBEAT_TTL_SECONDS ||
-    ttl > MAX_HEARTBEAT_TTL_SECONDS
+    !Number.isSafeInteger(intervalMs) ||
+    intervalMs < MIN_HEARTBEAT_INTERVAL_MS ||
+    intervalMs > MAX_HEARTBEAT_INTERVAL_MS
   ) {
-    throw new ConvexError("ttlSeconds must be an integer in [5, 600]");
+    throw new ConvexError(
+      `intervalMs must be an integer in [${MIN_HEARTBEAT_INTERVAL_MS}, ${MAX_HEARTBEAT_INTERVAL_MS}]`,
+    );
   }
-  const now = Date.now();
-  const expiresAt = now + ttl * 1000;
-  const existing = await ctx.db
-    .query("commsPresence")
-    .withIndex("by_conversation_user", (q) =>
-      q
-        .eq("conversationId", conversation._id)
-        .eq("userProfileId", ctx.actor.profile._id),
-    )
-    .first();
-  let presenceId: Id<"commsPresence">;
-  if (existing) {
-    await ctx.db.patch("commsPresence", existing._id, {
-      lastSeenAt: now,
-      expiresAt,
-    });
-    presenceId = existing._id;
-  } else {
-    presenceId = await ctx.db.insert("commsPresence", {
-      organizationId: org._id,
-      conversationId: conversation._id,
-      userProfileId: ctx.actor.profile._id,
-      lastSeenAt: now,
-      expiresAt,
-    });
-  }
-  await schedulePresenceExpiry(ctx, {
-    presenceId,
-    expectedExpiresAt: expiresAt,
-  });
-  return { expiresAt };
-}
-
-async function resolveActivePresenceForMember(
-  ctx: ListCtx,
-  args: {
-    conversationId: Id<"commsConversations">;
-    organizationId: Id<"organizations">;
-    userProfileId: Id<"userProfile">;
-    now: number;
-  },
-): Promise<Doc<"commsPresence"> | null> {
-  const rows = await ctx.db
-    .query("commsPresence")
-    .withIndex("by_conversation_user", (q) =>
-      q
-        .eq("conversationId", args.conversationId)
-        .eq("userProfileId", args.userProfileId),
-    )
-    .order("desc")
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      q.and(
-        q.eq(q.field("organizationId"), args.organizationId),
-        q.gt(q.field("expiresAt"), args.now),
-      ),
-    )
-    .take(1);
-  return rows[0] ?? null;
-}
-
-function sortPresenceEntries<T extends { userProfileId: string }>(
-  entries: T[],
-): T[] {
-  return entries.sort((a, b) =>
-    compareStrings(a.userProfileId, b.userProfileId),
+  const roomId = presenceRoomId(org._id, conversation._id);
+  const clientSession =
+    args.sessionId !== undefined
+      ? assertNonEmptyToken(args.sessionId, "sessionId")
+      : "default";
+  const sessionId = `${roomId}:${ctx.actor.profile._id}:${clientSession}`;
+  const { sessionToken } = await presence.heartbeat(
+    ctx,
+    roomId,
+    ctx.actor.profile._id,
+    sessionId,
+    intervalMs,
   );
+  return { sessionToken };
+}
+
+export async function disconnectPresence(
+  ctx: DisconnectCtx,
+  args: { sessionToken: string },
+): Promise<null> {
+  const sessionToken = assertNonEmptyToken(args.sessionToken, "sessionToken");
+  return await presence.disconnect(ctx, sessionToken);
 }
 
 export async function listPresenceForConversation(
@@ -174,129 +110,54 @@ export async function listPresenceForConversation(
     args.conversationId,
     org._id,
   );
-  const now = Date.now();
-  const activeRows = await ctx.db
-    .query("commsPresence")
-    .withIndex("by_conversation_expiresAt", (q) =>
-      q.eq("conversationId", conversation._id).gt("expiresAt", now),
-    )
-    .take(MAX_PRESENCE_MEMBERS + 1);
-  if (activeRows.length === 0) return [];
-
-  if (activeRows.length <= MAX_PRESENCE_MEMBERS) {
-    const winners = new Map<Id<"userProfile">, Doc<"commsPresence">>();
-    for (const row of activeRows) {
-      if (row.organizationId !== org._id) continue;
-      const current = winners.get(row.userProfileId);
-      if (
-        !current ||
-        row._creationTime > current._creationTime ||
-        (row._creationTime === current._creationTime && row._id > current._id)
-      ) {
-        winners.set(row.userProfileId, row);
-      }
-    }
-    return sortPresenceEntries(
-      await mapSequential([...winners], async ([userProfileId, presence]) => {
-        const member = await findConversationMember(
-          ctx,
-          conversation._id,
-          userProfileId,
-        );
-        if (!member) return null;
-        const profile = await isActiveOrgMemberProfile(
-          ctx,
-          org._id,
-          userProfileId,
-        );
-        if (!profile) return null;
-        return {
-          userProfileId,
-          name: profile.name,
-          profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
-          lastSeenAt: presence.lastSeenAt,
-          expiresAt: presence.expiresAt,
-        };
-      }),
+  const online = await presence.listRoom(
+    ctx,
+    presenceRoomId(org._id, conversation._id),
+    true,
+    MAX_PRESENCE_MEMBERS,
+  );
+  const entries = await mapSequential(online, async (entry) => {
+    const userProfileId = ctx.db.normalizeId("userProfile", entry.userId);
+    if (!userProfileId) return null;
+    const member = await findConversationMember(
+      ctx,
+      conversation._id,
+      userProfileId,
     );
-  }
-
-  const memberRows = await loadConversationMemberRows(ctx, conversation._id);
-  const memberProfileIds = new Set<Id<"userProfile">>();
-  for (const row of memberRows) {
-    memberProfileIds.add(row.userProfileId);
-  }
-  return sortPresenceEntries(
-    await mapSequential([...memberProfileIds], async (userProfileId) => {
-      const profile = await isActiveOrgMemberProfile(
-        ctx,
-        org._id,
-        userProfileId,
-      );
-      if (!profile) return null;
-      const presence = await resolveActivePresenceForMember(ctx, {
-        conversationId: conversation._id,
-        organizationId: org._id,
-        userProfileId,
-        now,
-      });
-      if (!presence) return null;
-      return {
-        userProfileId,
-        name: profile.name,
-        profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
-        lastSeenAt: presence.lastSeenAt,
-        expiresAt: presence.expiresAt,
-      };
-    }),
-  );
-}
-
-export async function expirePresence(
-  ctx: WriteCtx,
-  args: { presenceId: Id<"commsPresence">; expectedExpiresAt: number },
-): Promise<{ removed: boolean }> {
-  const expectedExpiresAt = assertEpochMs(
-    args.expectedExpiresAt,
-    "expectedExpiresAt",
-  );
-  const row = await ctx.db.get("commsPresence", args.presenceId);
-  if (!row || row.expiresAt !== expectedExpiresAt) {
-    return { removed: false };
-  }
-  if (row.expiresAt > Date.now()) {
-    await schedulePresenceExpiry(ctx, {
-      presenceId: row._id,
-      expectedExpiresAt: row.expiresAt,
-    });
-    return { removed: false };
-  }
-  await ctx.db.delete("commsPresence", row._id);
-  return { removed: true };
-}
-
-export async function purgeExpiredPresence(
-  ctx: WriteCtx,
-  args: { limit?: number; now?: number },
-): Promise<{ removed: number }> {
-  const limit = resolveScanLimit(args.limit, MAX_PURGE_LIMIT, {
-    defaultLimit: DEFAULT_PURGE_LIMIT,
+    if (!member) return null;
+    const profile = await isActiveOrgMemberProfile(ctx, org._id, userProfileId);
+    if (!profile) return null;
+    return {
+      userProfileId,
+      name: profile.name,
+      profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
+    };
   });
-  const now = assertEpochMs(args.now ?? Date.now(), "now");
-  const removed = await purgeExpiredPresenceRows(ctx, now, limit);
-  if (removed >= limit && ctx.scheduler) {
-    const remaining = await ctx.db
-      .query("commsPresence")
-      .withIndex("by_expiresAt", (q) => q.lte("expiresAt", now))
-      .order("asc")
-      .first();
-    if (remaining !== null) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.comms.presence.purgeExpiredPresence,
-        { limit, now },
-      );
-    }
-  }
-  return { removed };
+  return entries.sort((a, b) =>
+    compareStrings(a.userProfileId, b.userProfileId),
+  );
+}
+
+export async function removeMemberPresence(
+  ctx: ComponentMutationCtx,
+  organizationId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  userProfileId: Id<"userProfile">,
+): Promise<void> {
+  await presence.removeRoomUser(
+    ctx,
+    presenceRoomId(organizationId, conversationId),
+    userProfileId,
+  );
+}
+
+export async function removeConversationPresence(
+  ctx: ComponentMutationCtx,
+  organizationId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+): Promise<void> {
+  await presence.removeRoom(
+    ctx,
+    presenceRoomId(organizationId, conversationId),
+  );
 }

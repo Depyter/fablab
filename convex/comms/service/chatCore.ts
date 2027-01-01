@@ -21,6 +21,7 @@ import { displayLegacyRoleFor } from "../../lib/displayRole";
 import { compareStrings, resolveScanLimit } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
+  type ActorPresenceWriteCtx,
   type ActorReadCtx,
   type ActorReadStorageCtx,
   type ActorWriteCtx,
@@ -40,6 +41,7 @@ import {
   requireConversationManagement,
   writeReadCursor,
 } from "./access";
+import { removeMemberPresence } from "./presence";
 
 const MAX_THREADS_PER_CONVERSATION_LIST = 100;
 const MAX_TOTAL_THREADS_PER_LIST = 2000;
@@ -235,7 +237,7 @@ export async function addConversationMemberForActor(
 }
 
 export async function removeConversationMemberForActor(
-  ctx: ActorWriteCtx,
+  ctx: ActorPresenceWriteCtx,
   args: {
     conversationId: Id<"commsConversations">;
     userProfileId: Id<"userProfile">;
@@ -263,6 +265,12 @@ export async function removeConversationMemberForActor(
     throw new ConvexError("Cannot remove the last member of a conversation");
   }
   await ctx.db.delete("commsMembers", existing._id);
+  await removeMemberPresence(
+    ctx,
+    org._id,
+    conversation._id,
+    args.userProfileId,
+  );
   await deleteMemberTraces(ctx, conversation._id, args.userProfileId);
   await writeCommsAudit(
     ctx,

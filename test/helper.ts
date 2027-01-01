@@ -1,3 +1,4 @@
+import presenceComponent from "@convex-dev/presence/test";
 import rateLimiterComponent from "@convex-dev/rate-limiter/test";
 import resendComponent from "@convex-dev/resend/test";
 import { convexTest } from "convex-test";
@@ -77,6 +78,7 @@ export async function setupUsers() {
     modules: convexModules,
     transactionLimits: true,
   });
+  presenceComponent.register(t);
   rateLimiterComponent.register(t);
   resendComponent.register(t);
   t.registerComponent("betterAuth", betterAuthSchema, betterAuthModules);

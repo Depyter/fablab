@@ -30,13 +30,6 @@ crons.daily(
 );
 
 crons.daily(
-  "purge expired comms presence",
-  { hourUTC: 4, minuteUTC: 35 },
-  internal.comms.presence.purgeExpiredPresence,
-  { limit: 500 },
-);
-
-crons.daily(
   "reconcile notification provider statuses",
   { hourUTC: 5, minuteUTC: 5 },
   internal.notify.queue.reconcileProviderStatuses,

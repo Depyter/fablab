@@ -18,8 +18,14 @@ export const MAX_MEMBERS = 500;
 
 export type ReadCtx = { db: QueryCtx["db"] };
 export type WriteCtx = { db: MutationCtx["db"] };
+export type ComponentMutationCtx = Pick<
+  MutationCtx,
+  "runQuery" | "runMutation"
+>;
+export type PresenceWriteCtx = WriteCtx & ComponentMutationCtx;
 export type ActorReadCtx = ReadCtx & { actor: Actor };
 export type ActorWriteCtx = WriteCtx & { actor: Actor };
+export type ActorPresenceWriteCtx = PresenceWriteCtx & { actor: Actor };
 export type ActorReadStorageCtx = Pick<QueryCtx, "db" | "storage"> & {
   actor: Actor;
 };
@@ -273,28 +279,13 @@ export function assertTitle(title: string, field: string): string {
   return trimmed;
 }
 
-/** Delete all presence rows and read cursors for a member in a conversation. */
+/** Delete all read cursors for a member in a conversation. */
 export async function deleteMemberTraces(
   ctx: WriteCtx,
   conversationId: Id<"commsConversations">,
   userProfileId: Id<"userProfile">,
   knownThreadIds?: Array<Id<"commsThreads">>,
 ): Promise<void> {
-  for (;;) {
-    const presenceRows = await ctx.db
-      .query("commsPresence")
-      .withIndex("by_conversation_user", (q) =>
-        q
-          .eq("conversationId", conversationId)
-          .eq("userProfileId", userProfileId),
-      )
-      .take(100);
-    for (const row of presenceRows) {
-      await ctx.db.delete("commsPresence", row._id);
-    }
-    if (presenceRows.length < 100) break;
-  }
-
   const threadIds = new Set<Id<"commsThreads">>(knownThreadIds ?? []);
   let cursor: string | null = null;
   for (;;) {

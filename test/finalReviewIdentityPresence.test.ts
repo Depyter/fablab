@@ -1,15 +1,10 @@
 // Final review regression coverage for identity membership listing/ban
-// invariants, email normalization, cursor time validation, and comms
-// presence starvation/expiry/purge behavior.
+// invariants, email normalization, cursor time validation, and component-backed
+// comms presence authorization/revocation behavior.
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../convex/_generated/server";
-import {
-  expirePresence,
-  listPresenceForConversation,
-  purgeExpiredPresence,
-} from "../convex/comms/service";
+import type { MutationCtx } from "../convex/_generated/server";
 import {
   inviteMember,
   liftExpiredBan,
@@ -23,7 +18,6 @@ import {
   MAX_BAN_EXPIRES_IN_SECONDS,
   requestBanUser as requestBanUserService,
 } from "../convex/identity/service";
-import { loadActor } from "../convex/lib/authz";
 import { MAX_DATE_MS } from "../convex/lib/invariants";
 import {
   decodeTimeIdCursor,
@@ -36,7 +30,7 @@ import {
   insertOrg,
   type TestSetup,
 } from "./fixtures";
-import { flushScheduledFunctions, setupUsers, withFakeClock } from "./helper";
+import { setupUsers, withFakeClock } from "./helper";
 
 type ServiceScheduler = MutationCtx["scheduler"];
 type DbWriter = MutationCtx["db"];
@@ -145,137 +139,8 @@ const memRows = async (
   }
 };
 
-const pres = (
-  db: DbWriter,
-  organizationId: Id<"organizations">,
-  conversationId: Id<"commsConversations">,
-  userProfileId: Id<"userProfile">,
-  lastSeenAt: number,
-  expiresAt: number,
-) =>
-  db.insert("commsPresence", {
-    organizationId,
-    conversationId,
-    userProfileId,
-    lastSeenAt,
-    expiresAt,
-  });
-
-const QUERY_TERMINALS = new Set([
-  "take",
-  "first",
-  "collect",
-  "unique",
-  "paginate",
-]);
-
-interface QueryCall {
-  table: string;
-  terminals: Array<{ method: string; arg: unknown }>;
-}
-
-const thenable = (v: unknown) =>
-  v !== null &&
-  typeof v === "object" &&
-  "then" in v &&
-  typeof (v as { then?: unknown }).then === "function";
-
-function spyDb(db: QueryCtx["db"]): {
-  db: QueryCtx["db"];
-  calls: QueryCall[];
-} {
-  const calls: QueryCall[] = [];
-  const wrapBuilder = <T extends object>(builder: T, call: QueryCall): T =>
-    new Proxy(builder, {
-      get(target, prop, receiver) {
-        const value: unknown = Reflect.get(target, prop, receiver);
-        if (typeof value !== "function") return value;
-        return (...args: unknown[]): unknown => {
-          if (typeof prop === "string" && QUERY_TERMINALS.has(prop)) {
-            call.terminals.push({ method: prop, arg: args[0] });
-          }
-          const result: unknown = (value as (...a: unknown[]) => unknown).apply(
-            target,
-            args,
-          );
-          return result !== null &&
-            typeof result === "object" &&
-            !thenable(result)
-            ? wrapBuilder(result, call)
-            : result;
-        };
-      },
-    });
-
-  const spyDb = new Proxy(db, {
-    get(target, prop, receiver) {
-      const value: unknown = Reflect.get(target, prop, receiver);
-      if (prop === "query" && typeof value === "function") {
-        return (table: unknown): unknown => {
-          const call: QueryCall = { table: String(table), terminals: [] };
-          calls.push(call);
-          return wrapBuilder(
-            (value as (...a: unknown[]) => object).apply(target, [table]),
-            call,
-          );
-        };
-      }
-      return typeof value === "function"
-        ? (value as (...args: unknown[]) => unknown).bind(target)
-        : value;
-    },
-  }) as QueryCtx["db"];
-  return { db: spyDb, calls };
-}
-
-async function seedPurge(
-  ctx: TestSetup,
-  prefix: string,
-  count: number,
-  offsetMs: number,
-) {
-  return await ctx.t.run(async (c) => {
-    const organizationId = await orgRow(
-      c.db,
-      `${prefix} Org`,
-      `${prefix.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-org`,
-    );
-    const conversationId = await c.db.insert("commsConversations", {
-      organizationId,
-      title: `${prefix} Conversation`,
-      kind: "channel",
-      visibility: "private",
-      createdBy: ctx.makerId,
-      archived: false,
-    });
-    const now = Date.now();
-    for (let i = 0; i < count; i += 1) {
-      await pres(
-        c.db,
-        organizationId,
-        conversationId,
-        ctx.makerId,
-        now - offsetMs * 10 + i,
-        now - offsetMs + i,
-      );
-    }
-    const futureId = await pres(
-      c.db,
-      organizationId,
-      conversationId,
-      ctx.makerId,
-      now,
-      now + 60_000,
-    );
-    return { now, futureId, organizationId, conversationId };
-  });
-}
-
 const profDoc = (ctx: TestSetup, id: Id<"userProfile">) =>
   ctx.t.run((c) => c.db.get("userProfile", id));
-
-const presDoc = (ctx: TestSetup, id: Id<"commsPresence">) =>
-  ctx.t.run((c) => c.db.get("commsPresence", id));
 
 describe("final review identity & presence regressions", () => {
   test("listMembers fails closed when 1000 missing-profile memberships hide a later live member, while the page helper advances to it", async () => {
@@ -402,12 +267,11 @@ describe("final review identity & presence regressions", () => {
     expect(staff.map((entry) => entry._id)).toEqual([ctx.makerId]);
   }, 30_000);
 
-  test("listPresence resolves each member's active org presence despite newer expired/cross-org duplicates and excludes offboarded/outsiders", async () => {
+  test("listPresence resolves active org members, excludes suspended/removed users, and blocks outsiders and cross-org callers", async () => {
     const ctx = await setupUsers();
-    const orgId = await createOrg(ctx, "Presence Starvation Org");
-    const otherOrgId = await insertOrg(ctx, "Presence Cross Org");
+    const orgId = await createOrg(ctx, "Presence Authz Org");
     await addMember(ctx, orgId, ctx.harleyId, "member");
-    const { ghostProfileId, outsiderMemberId } = await ctx.t.run(async (c) => {
+    const { ghostProfileId } = await ctx.t.run(async (c) => {
       const ghostId = await prof(
         c.db,
         "presence-ghost-profile",
@@ -422,11 +286,29 @@ describe("final review identity & presence regressions", () => {
         "presence-outsider@example.test",
       );
       await memRows(c.db, orgId, outsiderId, 1);
-      return { ghostProfileId: ghostId, outsiderMemberId: outsiderId };
+      return { ghostProfileId: ghostId };
     });
 
     const convId = await conv(ctx, orgId, [ctx.harleyId, ghostProfileId]);
+    const tGhost = ctx.t.withIdentity({
+      subject: "presence-ghost-profile",
+      name: "Presence Ghost",
+    });
 
+    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: orgId,
+      conversationId: convId,
+    });
+    await ctx.tMaker.mutation(api.comms.presence.heartbeat, {
+      organizationId: orgId,
+      conversationId: convId,
+    });
+    await tGhost.mutation(api.comms.presence.heartbeat, {
+      organizationId: orgId,
+      conversationId: convId,
+    });
+
+    // Suspend ghost after heartbeat: listPresence must immediately hide them.
     await ctx.t.run(async (c) => {
       const ghostMembership = await c.db
         .query("memberships")
@@ -440,32 +322,6 @@ describe("final review identity & presence regressions", () => {
       });
     });
 
-    const now = Date.now();
-    await ctx.t.run(async (c) => {
-      const add = (
-        org: Id<"organizations">,
-        user: Id<"userProfile">,
-        seen: number,
-        expires: number,
-      ) => pres(c.db, org, convId, user, seen, expires);
-      await add(orgId, ctx.harleyId, now - 5_000, now + 60_000);
-      for (let i = 0; i < 50; i += 1) {
-        await add(
-          orgId,
-          ctx.harleyId,
-          now - 10_000 + i,
-          now - 1_000 + (i % 10),
-        );
-      }
-      await add(otherOrgId, ctx.harleyId, now + 10, now + 120_000);
-      await add(orgId, ctx.makerId, now - 2_500, now + 60_000);
-      for (let i = 0; i < 20; i += 1) {
-        await add(orgId, ctx.makerId, now - 9_000 + i, now - 500);
-      }
-      await add(orgId, ghostProfileId, now, now + 60_000);
-      await add(orgId, outsiderMemberId, now, now + 60_000);
-    });
-
     const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
       organizationId: orgId,
       conversationId: convId,
@@ -475,18 +331,11 @@ describe("final review identity & presence regressions", () => {
     );
     expect(listed.find((e) => e.userProfileId === ctx.harleyId)).toMatchObject({
       name: "Harley",
-      lastSeenAt: now - 5_000,
-      expiresAt: now + 60_000,
     });
     expect(listed.find((e) => e.userProfileId === ctx.makerId)).toMatchObject({
       name: "Maker",
-      lastSeenAt: now - 2_500,
-      expiresAt: now + 60_000,
     });
     expect(listed.some((e) => e.userProfileId === ghostProfileId)).toBe(false);
-    expect(listed.some((e) => e.userProfileId === outsiderMemberId)).toBe(
-      false,
-    );
 
     const tOutsider = ctx.t.withIdentity({
       subject: "presence-outsider-member",
@@ -513,252 +362,6 @@ describe("final review identity & presence regressions", () => {
       }),
       /Not a member of this organization/,
     );
-  });
-
-  test("listPresence resolves via O(online) fast path without scanning offline members", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrg(ctx, "Presence Fast Path Org");
-    await addMember(ctx, orgId, ctx.harleyId, "member");
-    const convId = await conv(ctx, orgId, [ctx.harleyId]);
-    const now = Date.now();
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 60; i += 1) {
-        const offlineId = await prof(
-          c.db,
-          `presence-offline-${i}`,
-          `Offline ${i}`,
-          `presence-offline-${i}@example.test`,
-        );
-        await c.db.insert("commsMembers", {
-          organizationId: orgId,
-          conversationId: convId,
-          userProfileId: offlineId,
-        });
-      }
-      const add = (user: Id<"userProfile">, seen: number, expires: number) =>
-        pres(c.db, orgId, convId, user, seen, expires);
-      await add(ctx.harleyId, now - 2_000, now + 60_000);
-      await add(ctx.makerId, now - 1_000, now + 61_000);
-    });
-
-    const { result, calls } = await ctx.tMaker.run(async (c) => {
-      const actor = await loadActor(c, orgId);
-      const spy = spyDb(c.db);
-      const res = await listPresenceForConversation(
-        { db: spy.db, storage: c.storage, actor },
-        { conversationId: convId },
-      );
-      return { result: res, calls: spy.calls };
-    });
-
-    expect(result.map((e) => e.userProfileId)).toEqual(
-      [ctx.harleyId, ctx.makerId].sort(),
-    );
-    const presenceCalls = calls.filter((c) => c.table === "commsPresence");
-    expect(presenceCalls).toHaveLength(1);
-    expect(presenceCalls[0]?.terminals).toEqual([{ method: "take", arg: 501 }]);
-    const memberCalls = calls.filter((c) => c.table === "commsMembers");
-    expect(memberCalls.length).toBeLessThanOrEqual(3);
-    for (const call of memberCalls) {
-      const methods = call.terminals.map((t) => t.method);
-      expect(methods).toContain("first");
-      expect(methods).not.toContain("take");
-    }
-  });
-
-  test("listPresence falls back to bounded member scan when outsiders flood the active window", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrg(ctx, "Presence Flood Org");
-    const otherOrgId = await insertOrg(ctx, "Presence Flood Other Org");
-    await addMember(ctx, orgId, ctx.harleyId, "member");
-    const convId = await conv(ctx, orgId, [ctx.harleyId]);
-    const now = Date.now();
-    await ctx.t.run(async (c) => {
-      const outsiderId = await prof(
-        c.db,
-        "presence-flood-outsider",
-        "Flood Outsider",
-        "presence-flood-outsider@example.test",
-      );
-      const add = (
-        org: Id<"organizations">,
-        user: Id<"userProfile">,
-        seen: number,
-        expires: number,
-      ) => pres(c.db, org, convId, user, seen, expires);
-      for (let i = 0; i < 501; i += 1) {
-        await add(
-          i % 2 === 0 ? otherOrgId : orgId,
-          i % 2 === 0 ? ctx.makerId : outsiderId,
-          now - 5_000 + i,
-          now + 1_000 + i,
-        );
-      }
-      await add(orgId, ctx.harleyId, now - 2_000, now + 60_000);
-      await add(orgId, ctx.makerId, now - 1_000, now + 61_000);
-    });
-
-    const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
-      organizationId: orgId,
-      conversationId: convId,
-    });
-    expect(listed.map((e) => e.userProfileId)).toEqual(
-      [ctx.harleyId, ctx.makerId].sort(),
-    );
-    expect(listed.find((e) => e.userProfileId === ctx.harleyId)).toMatchObject({
-      lastSeenAt: now - 2_000,
-      expiresAt: now + 60_000,
-    });
-    expect(listed.find((e) => e.userProfileId === ctx.makerId)).toMatchObject({
-      lastSeenAt: now - 1_000,
-      expiresAt: now + 61_000,
-    });
-  }, 30_000);
-
-  test("heartbeat schedules expected-expiry deletion and expirePresence protects newer heartbeats", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrg(ctx, "Presence TTL Org");
-    await addMember(ctx, orgId, ctx.harleyId, "member");
-    const convId = await conv(ctx, orgId, [ctx.harleyId]);
-
-    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
-      organizationId: orgId,
-      conversationId: convId,
-      ttlSeconds: 60,
-    });
-    const row = await ctx.t.run((c) =>
-      c.db
-        .query("commsPresence")
-        .withIndex("by_conversation_user", (q) =>
-          q.eq("conversationId", convId).eq("userProfileId", ctx.harleyId),
-        )
-        .first(),
-    );
-    if (!row) throw new Error("expected presence row");
-    expect(Number.isSafeInteger(row.expiresAt)).toBe(true);
-
-    const expireJob = (await jobs(ctx)).find((job) =>
-      job.name.includes("expirePresence"),
-    );
-    expect(expireJob).toBeDefined();
-    if (!expireJob) throw new Error("missing expire job");
-    expect(arg0(expireJob)).toMatchObject({
-      presenceId: row._id,
-      expectedExpiresAt: row.expiresAt,
-    });
-    expect(expireJob.scheduledTime).toBe(row.expiresAt);
-    const schedSpy = spy();
-    const runExpire = (clockMs: number, expectedExpiresAt: number) =>
-      withFakeClock(clockMs, () =>
-        ctx.t.run((c) =>
-          expirePresence(
-            { db: c.db, scheduler: schedSpy.scheduler },
-            { presenceId: row._id, expectedExpiresAt },
-          ),
-        ),
-      );
-
-    expect(
-      (await runExpire(row.expiresAt - 10_000, row.expiresAt)).removed,
-    ).toBe(false);
-    expect(schedSpy.runAt).toHaveLength(1);
-    expect(schedSpy.runAt[0]?.ts).toBe(row.expiresAt);
-    expect(schedSpy.runAt[0]?.args).toMatchObject({
-      presenceId: row._id,
-      expectedExpiresAt: row.expiresAt,
-    });
-    expect(schedSpy.runAfter).toHaveLength(0);
-
-    const newExpiresAt = row.expiresAt + 60_000;
-    await ctx.t.run((c) =>
-      c.db.patch("commsPresence", row._id, { expiresAt: newExpiresAt }),
-    );
-    expect(
-      (await runExpire(row.expiresAt + 1_000, row.expiresAt)).removed,
-    ).toBe(false);
-    expect(schedSpy.runAt).toHaveLength(1);
-    expect(schedSpy.runAfter).toHaveLength(0);
-    expect((await presDoc(ctx, row._id))?.expiresAt).toBe(newExpiresAt);
-
-    expect((await runExpire(newExpiresAt + 1_000, newExpiresAt)).removed).toBe(
-      true,
-    );
-    expect(await presDoc(ctx, row._id)).toBeNull();
-
-    await fail(
-      ctx.t.run((c) =>
-        expirePresence(
-          { db: c.db, scheduler: schedSpy.scheduler },
-          { presenceId: row._id, expectedExpiresAt: 1.5 },
-        ),
-      ),
-      /expectedExpiresAt/,
-    );
-  });
-
-  test("purgeExpiredPresence schedules bounded continuation chunks only while expired rows remain", async () => {
-    const ctx = await setupUsers();
-    const { now, futureId, organizationId, conversationId } = await seedPurge(
-      ctx,
-      "Presence Purge",
-      5,
-      1_000,
-    );
-    const schedSpy = spy();
-    const runPurge = () =>
-      ctx.t.run((c) =>
-        purgeExpiredPresence(
-          { db: c.db, scheduler: schedSpy.scheduler },
-          { limit: 2, now },
-        ),
-      );
-
-    expect((await runPurge()).removed).toBe(2);
-    expect(schedSpy.runAfter).toHaveLength(1);
-    expect(schedSpy.runAfter[0]?.delay).toBe(0);
-    expect(schedSpy.runAfter[0]?.args).toMatchObject({ limit: 2, now });
-
-    expect((await runPurge()).removed).toBe(2);
-    expect(schedSpy.runAfter).toHaveLength(2);
-
-    expect((await runPurge()).removed).toBe(1);
-    expect(schedSpy.runAfter).toHaveLength(2);
-
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 2; i += 1) {
-        await pres(
-          c.db,
-          organizationId,
-          conversationId,
-          ctx.makerId,
-          now - 5_000,
-          now - 500 + i,
-        );
-      }
-    });
-    expect((await runPurge()).removed).toBe(2);
-    expect(schedSpy.runAfter).toHaveLength(2);
-    expect(await presDoc(ctx, futureId)).not.toBeNull();
-  });
-
-  test("scheduled purge drains a multi-chunk backlog to caught up", async () => {
-    const ctx = await setupUsers();
-    const { now, futureId } = await seedPurge(ctx, "Presence Drain", 5, 2_000);
-
-    const first = await ctx.t.mutation(
-      internal.comms.presence.purgeExpiredPresence,
-      { limit: 2, now },
-    );
-    expect(first.removed).toBe(2);
-    await flushScheduledFunctions(ctx.t);
-    const expiredRemaining = await ctx.t.run((c) =>
-      c.db
-        .query("commsPresence")
-        .withIndex("by_expiresAt", (q) => q.lte("expiresAt", now))
-        .collect(),
-    );
-    expect(expiredRemaining).toEqual([]);
-    expect(await presDoc(ctx, futureId)).not.toBeNull();
   });
 
   test("every timed-ban writer schedules a lift for the exact stored expiry and only timed bans schedule", async () => {

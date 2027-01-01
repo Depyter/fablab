@@ -518,16 +518,11 @@ describe("comms-review conversation lifecycle", () => {
     await patchDoc(ctx, "commsConversations", conv, { archived: false });
 
     const now = Date.now();
+    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: org,
+      conversationId: conv,
+    });
     const extraThreadIds = await ctx.t.run(async (c) => {
-      for (let i = 0; i < 60; i++) {
-        await c.db.insert("commsPresence", {
-          organizationId: org,
-          conversationId: conv,
-          userProfileId: harleyId,
-          lastSeenAt: now - 10_000,
-          expiresAt: now + 60_000,
-        });
-      }
       for (let i = 0; i < 12; i++) {
         await c.db.insert("commsReads", {
           organizationId: org,
@@ -564,27 +559,25 @@ describe("comms-review conversation lifecycle", () => {
       conversationId: conv,
       userProfileId: harleyId,
     });
-    const traces = await ctx.t.run(async (c) => ({
-      presence: (
-        await c.db
-          .query("commsPresence")
-          .withIndex("by_conversation_user", (q) =>
-            q.eq("conversationId", conv).eq("userProfileId", harleyId),
-          )
-          .collect()
-      ).length,
-      reads: (
-        await c.db
-          .query("commsReads")
-          .withIndex("by_thread_user", (q) =>
-            q
-              .eq("threadId", extraThreadIds[500] as Id<"commsThreads">)
-              .eq("userProfileId", harleyId),
-          )
-          .collect()
-      ).length,
-    }));
-    expect(traces).toEqual({ presence: 0, reads: 0 });
+    const presenceAfter = await ctx.tMaker.query(
+      api.comms.presence.listPresence,
+      { organizationId: org, conversationId: conv },
+    );
+    expect(presenceAfter).toEqual([]);
+    const remainingReads = await ctx.t.run(
+      async (c) =>
+        (
+          await c.db
+            .query("commsReads")
+            .withIndex("by_thread_user", (q) =>
+              q
+                .eq("threadId", extraThreadIds[500] as Id<"commsThreads">)
+                .eq("userProfileId", harleyId),
+            )
+            .collect()
+        ).length,
+    );
+    expect(remainingReads).toBe(0);
   });
 });
 
@@ -645,80 +638,166 @@ describe("comms-review chat pagination bounds", () => {
   });
 });
 
-describe("comms-review presence listing and purge", () => {
-  test(">200 stale rows do not hide live member; expired rows purge", async () => {
+describe("comms-review presence sessions and disconnect", () => {
+  test("multi-session presence stays online until last tab disconnects and bounds intervalMs", async () => {
     const ctx = await setupUsers();
     const { org, harleyId, conv } = await setupChat(
       ctx,
       "Review Presence Lab",
       "Presence",
     );
-    const now = Date.now();
-    const seedPres = (
-      userId: Id<"userProfile">,
-      count: number,
-      exp: (i: number) => number,
-      seen = now - 10_000,
-    ) =>
-      ctx.t.run(async (c) => {
-        for (let i = 0; i < count; i++) {
-          await c.db.insert("commsPresence", {
-            organizationId: org,
-            conversationId: conv,
-            userProfileId: userId,
-            lastSeenAt: seen,
-            expiresAt: exp(i),
-          });
-        }
-      });
-    await seedPres(harleyId, 249, (i) => now - 1000 + (i % 10));
-    await seedPres(harleyId, 1, () => now + 60_000, now);
 
     const listPresence = () =>
       ctx.tMaker.query(api.comms.presence.listPresence, {
         organizationId: org,
         conversationId: conv,
       });
-    const purge = (ts: number) =>
-      ctx.t.mutation(internal.comms.presence.purgeExpiredPresence, {
-        now: ts,
-        limit: 500,
-      });
 
-    expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
-      harleyId,
-    ]);
-    const purgeNow = now + 1000;
-    expect((await purge(purgeNow)).removed).toBe(249);
-    const remaining = await ctx.t.run((c) =>
-      c.db
-        .query("commsPresence")
-        .withIndex("by_conversation_user", (q) => q.eq("conversationId", conv))
-        .collect(),
-    );
-    expect(remaining).toHaveLength(1);
-    expect(remaining[0]?.userProfileId).toBe(harleyId);
-    expect(remaining[0]?.expiresAt).toBeGreaterThan(purgeNow);
-
-    await seedPres(ctx.makerId, 8, () => Date.now() - 5000);
-    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const tabA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
       organizationId: org,
       conversationId: conv,
+      sessionId: "tab-a",
+      intervalMs: 10_000,
     });
-    expect(
-      (
-        await ctx.t.run((c) =>
-          c.db
-            .query("commsPresence")
-            .withIndex("by_expiresAt", (q) => q.lte("expiresAt", Date.now()))
-            .collect(),
-        )
-      ).length,
-    ).toBe(8);
+    const tabB = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: org,
+      conversationId: conv,
+      sessionId: "tab-b",
+      intervalMs: 10_000,
+    });
     expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
       harleyId,
     ]);
-    expect((await purge(Date.now())).removed).toBe(8);
+
+    await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+      sessionToken: tabA.sessionToken,
+    });
+    expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
+      harleyId,
+    ]);
+
+    await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+      sessionToken: tabB.sessionToken,
+    });
+    expect(await listPresence()).toEqual([]);
+
+    for (const badInterval of [0, 4_999, 120_001, 10_000.5]) {
+      await throws(
+        ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+          organizationId: org,
+          conversationId: conv,
+          intervalMs: badInterval,
+        }),
+        /intervalMs/,
+      );
+    }
+  });
+
+  test("default sessionId is namespaced per room so one user can heartbeat two conversations", async () => {
+    const ctx = await setupUsers();
+    const org = await createOrg(ctx, "Presence Namespace Rooms Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    await addMember(ctx, org, harleyId);
+    const { conversationId: convA } = await ctx.tMaker.mutation(
+      api.comms.chat.createConversation,
+      {
+        organizationId: org,
+        title: "Presence Room A",
+        memberProfileIds: [harleyId],
+      },
+    );
+    const { conversationId: convB } = await ctx.tMaker.mutation(
+      api.comms.chat.createConversation,
+      {
+        organizationId: org,
+        title: "Presence Room B",
+        memberProfileIds: [harleyId],
+      },
+    );
+
+    const beatA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: org,
+      conversationId: convA,
+    });
+    const beatB = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: org,
+      conversationId: convB,
+    });
+    expect(beatA.sessionToken).not.toBe(beatB.sessionToken);
+
+    for (const conversationId of [convA, convB]) {
+      const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
+        organizationId: org,
+        conversationId,
+      });
+      expect(listed.map((entry) => entry.userProfileId)).toEqual([harleyId]);
+    }
+  });
+
+  test("identical client sessionIds across orgs and users do not collide", async () => {
+    const ctx = await setupUsers();
+    const orgA = await createOrg(ctx, "Presence Namespace Org A");
+    const orgB = await createOrg(ctx, "Presence Namespace Org B", ctx.tAera);
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    await addMember(ctx, orgA, harleyId);
+    const { conversationId: convA } = await ctx.tMaker.mutation(
+      api.comms.chat.createConversation,
+      {
+        organizationId: orgA,
+        title: "Presence Cross-Org A",
+        memberProfileIds: [harleyId],
+      },
+    );
+    const { conversationId: convB } = await ctx.tAera.mutation(
+      api.comms.chat.createConversation,
+      {
+        organizationId: orgB,
+        title: "Presence Cross-Org B",
+        memberProfileIds: [ctx.aeraId],
+      },
+    );
+
+    const beatA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+      organizationId: orgA,
+      conversationId: convA,
+      sessionId: "shared-tab",
+    });
+    const beatB = await ctx.tAera.mutation(api.comms.presence.heartbeat, {
+      organizationId: orgB,
+      conversationId: convB,
+      sessionId: "shared-tab",
+    });
+    expect(beatA.sessionToken).not.toBe(beatB.sessionToken);
+
+    const listedA = await ctx.tMaker.query(api.comms.presence.listPresence, {
+      organizationId: orgA,
+      conversationId: convA,
+    });
+    expect(listedA.map((entry) => entry.userProfileId)).toEqual([harleyId]);
+    const listedB = await ctx.tAera.query(api.comms.presence.listPresence, {
+      organizationId: orgB,
+      conversationId: convB,
+    });
+    expect(listedB.map((entry) => entry.userProfileId)).toEqual([ctx.aeraId]);
+  });
+
+  test("disconnect shares the heartbeat rate-limit bucket", async () => {
+    const ctx = await setupUsers();
+    let allowed = 0;
+    let limited = 0;
+    for (let i = 0; i < 25; i += 1) {
+      try {
+        await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+          sessionToken: "unknown-session-token",
+        });
+        allowed += 1;
+      } catch (error) {
+        limited += 1;
+        expect(String(error)).toMatch(/RateLimited|rate|limit/i);
+      }
+    }
+    expect(allowed).toBeGreaterThan(0);
+    expect(limited).toBeGreaterThan(0);
   });
 });
 

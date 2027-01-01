@@ -54,7 +54,6 @@ const CONTEXT_TABLES = {
     "commsThreads",
     "commsMessages",
     "commsReads",
-    "commsPresence",
   ],
   notify: [
     "notificationTemplates",

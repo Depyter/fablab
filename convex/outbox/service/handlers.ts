@@ -29,7 +29,10 @@ const STALE_REACTIVATION_TEMPLATES = [
   "booking.statusChanged",
 ] as const;
 
-type HandlerCtx = Pick<MutationCtx, "db" | "scheduler">;
+type HandlerCtx = Pick<
+  MutationCtx,
+  "db" | "scheduler" | "runQuery" | "runMutation"
+>;
 type HandlerArgs = {
   payload: Record<string, unknown>;
   ctx: HandlerCtx;

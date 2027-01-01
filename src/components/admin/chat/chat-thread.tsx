@@ -41,7 +41,6 @@ import type {
   ThreadStatusDto,
 } from "./types";
 
-const PRESENCE_TTL_SECONDS = 45;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const MESSAGE_PAGE_SIZE = 50;
 const SM_BTN = { type: "button", size: "sm" } as const;
@@ -161,7 +160,10 @@ function ChatThreadView({
   const { profile } = useChatLayout();
   const queryClient = useQueryClient();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sessionId] = useState(() => crypto.randomUUID());
+  const sessionTokenRef = useRef<string | null>(null);
   const heartbeat = useMutation(api.comms.presence.heartbeat);
+  const disconnect = useMutation(api.comms.presence.disconnect);
   const markThreadRead = useMutation(api.comms.chat.markThreadRead);
 
   const { results, status, loadMore } = usePaginatedQuery(
@@ -182,31 +184,51 @@ function ChatThreadView({
   const newestMessageId = results[0]?._id;
   const threadStatus: ThreadStatusDto | null = threadStatusQuery.data ?? null;
 
-  // Presence heartbeat while this thread is open and visible. Best-effort:
-  // archived conversations reject heartbeats and the UI already shows them
-  // as read-only.
+  // Presence heartbeat while this thread is open and visible. Disconnects
+  // immediately on tab hide or unmount; @convex-dev/presence's worker handles
+  // abrupt closes automatically.
   useEffect(() => {
     if (c.archived) return;
     let cancelled = false;
+    const sendDisconnect = () => {
+      const token = sessionTokenRef.current;
+      if (!token) return;
+      sessionTokenRef.current = null;
+      void disconnect({ sessionToken: token }).catch(() => undefined);
+    };
     const beat = () => {
       if (cancelled || document.visibilityState === "hidden") return;
       void heartbeat({
         conversationId: c._id,
-        ttlSeconds: PRESENCE_TTL_SECONDS,
-      }).catch(() => undefined);
+        sessionId,
+        intervalMs: HEARTBEAT_INTERVAL_MS,
+      })
+        .then(({ sessionToken }) => {
+          if (cancelled || document.visibilityState === "hidden") {
+            void disconnect({ sessionToken }).catch(() => undefined);
+            return;
+          }
+          sessionTokenRef.current = sessionToken;
+        })
+        .catch(() => undefined);
     };
     beat();
     const interval = window.setInterval(beat, HEARTBEAT_INTERVAL_MS);
     const onVisibility = () => {
-      if (document.visibilityState === "visible") beat();
+      if (document.visibilityState === "hidden") {
+        sendDisconnect();
+      } else {
+        beat();
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibility);
+      sendDisconnect();
     };
-  }, [c._id, c.archived, heartbeat]);
+  }, [c._id, c.archived, disconnect, heartbeat, sessionId]);
 
   // Mark the thread read as soon as it opens and again whenever live
   // messages arrive while it stays open; the backend keeps the cursor

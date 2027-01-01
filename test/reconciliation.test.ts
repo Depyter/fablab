@@ -1505,7 +1505,7 @@ describe("periodic reconciliation", () => {
     ).toHaveLength(1);
   });
 
-  test("all 6 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
+  test("all 5 crons avoid minute 0, use hourly recovery sweep instead of sub-hourly pollers, and wire expected internal targets", async () => {
     const { default: crons } = await import("../convex/crons");
     expect(crons.isCrons).toBe(true);
     const jobs = crons.crons;
@@ -1514,7 +1514,6 @@ describe("periodic reconciliation", () => {
         "recover due async queues",
         "gateway purge orphaned files",
         "purge expired moderation tasks",
-        "purge expired comms presence",
         "reconcile notification provider statuses",
         "reconcile ledger and caches",
       ].sort(),
@@ -1559,14 +1558,6 @@ describe("periodic reconciliation", () => {
           name: "content/moderationQueue:purgeModerationTasks",
           args: [{ maxAgeMs: 2_592_000_000, limit: 200 }],
           schedule: { type: "daily", hourUTC: 4, minuteUTC: 15 },
-        },
-      ],
-      [
-        "purge expired comms presence",
-        {
-          name: "comms/presence:purgeExpiredPresence",
-          args: [{ limit: 500 }],
-          schedule: { type: "daily", hourUTC: 4, minuteUTC: 35 },
         },
       ],
       [

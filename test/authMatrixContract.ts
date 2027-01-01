@@ -754,6 +754,16 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "Conversation access then creator or staff-tier management via actorIsStaffTier (owner/admin/staff or platform.admin org member); title bounded.",
   ],
   [
+    "api.comms.presence.disconnect",
+    "comms.presence",
+    "disconnect",
+    "authzMutation",
+    "authenticated",
+    true,
+    true,
+    "Authenticated actor disconnects an opaque presence session token via @convex-dev/presence.",
+  ],
+  [
     "api.comms.presence.heartbeat",
     "comms.presence",
     "heartbeat",
@@ -761,7 +771,7 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "member",
     true,
     true,
-    "Conversation access (participant or staff tier); bounded TTL, own presence row only.",
+    "Conversation access (participant or staff tier); bounded interval, own presence session via @convex-dev/presence.",
   ],
   [
     "api.comms.presence.listPresence",

@@ -5,6 +5,7 @@ import { ConvexError } from "convex/values";
 import { zonedDayBounds } from "../../shared/zonedTime";
 import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
+import { removeConversationPresence } from "../comms/service";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,
@@ -103,7 +104,7 @@ async function deleteAndCount<TableName extends TableNames>(
   return count;
 }
 const PROFILE_REF_TABLES =
-  "memberships:userProfileId invitations:invitedBy,acceptedBy auditEvents:actorProfileId registrations:participantProfileId eventFeedback:participantProfileId stockMovements:actorProfileId fileRecords:uploadedBy bookings:participantProfileId,assignedStaffProfileId,createdByProfileId payments:recordedBy paymentIntents:createdBy commsConversations:createdBy commsMembers:userProfileId commsThreads:createdBy commsMessages:senderProfileId commsReads:userProfileId commsPresence:userProfileId commsAnnouncements:sentBy notificationTemplates:updatedBy notificationSettings:updatedBy notifications:recipientProfileId reminders:recipientProfileId notificationPreferences:userProfileId"
+  "memberships:userProfileId invitations:invitedBy,acceptedBy auditEvents:actorProfileId registrations:participantProfileId eventFeedback:participantProfileId stockMovements:actorProfileId fileRecords:uploadedBy bookings:participantProfileId,assignedStaffProfileId,createdByProfileId payments:recordedBy paymentIntents:createdBy commsConversations:createdBy commsMembers:userProfileId commsThreads:createdBy commsMessages:senderProfileId commsReads:userProfileId commsAnnouncements:sentBy notificationTemplates:updatedBy notificationSettings:updatedBy notifications:recipientProfileId reminders:recipientProfileId notificationPreferences:userProfileId"
     .split(" ")
     .map((entry) => {
       const [table, fields] = entry.split(":");
@@ -209,11 +210,10 @@ async function wipeOrganizationData(
       await wipe("commsMessages", "by_thread", "threadId", thread._id);
     }
     await del("commsThreads", threads);
-    await wipe(
-      "commsPresence",
-      "by_conversation_user",
-      "conversationId",
-      conversation._id,
+    await removeConversationPresence(
+      ctx,
+      org,
+      conversation._id as Id<"commsConversations">,
     );
     await wipe(
       "commsMembers",
@@ -1329,19 +1329,6 @@ cancelled|1|-1440
       userProfileId: base.actorId,
       lastReadMessageCount: num(row, 1),
       lastReadAt: base.now + num(row, 2) * MINUTE,
-    });
-  }
-  // profileKey|lastSeenOffsetMs
-  for (const row of parseRows(`
-priya|12000
-maya|28000
-`)) {
-    await ctx.db.insert("commsPresence", {
-      organizationId: base.organizationId,
-      conversationId: requireFixture(convByKey.get("lab"), "lab"),
-      userProfileId: requireFixture(people[cell(row, 0)], cell(row, 0)),
-      lastSeenAt: base.now - num(row, 1),
-      expiresAt: base.now + 12 * HOUR,
     });
   }
   await ctx.db.insert("commsAnnouncements", {

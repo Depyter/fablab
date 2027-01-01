@@ -13,9 +13,11 @@ import {
   deleteMemberTraces,
   isClosedBookingStatus,
   mapSequential,
+  type PresenceWriteCtx,
   type ReadCtx,
   type WriteCtx,
 } from "./access";
+import { removeMemberPresence } from "./presence";
 
 const TERMINAL_BOOKING_STATUSES = new Set([
   "cancelled",
@@ -182,7 +184,7 @@ export async function listConversationLocatorsForEntities(
 }
 
 export async function ensureEntityConversation(
-  ctx: WriteCtx,
+  ctx: PresenceWriteCtx,
   args: {
     organizationId: Id<"organizations">;
     linkedType: string;
@@ -260,6 +262,12 @@ export async function ensureEntityConversation(
   for (const row of existingMembers) {
     if (desiredMembers.has(row.userProfileId)) continue;
     await ctx.db.delete("commsMembers", row._id);
+    await removeMemberPresence(
+      ctx,
+      args.organizationId,
+      conversationId,
+      row.userProfileId,
+    );
     await deleteMemberTraces(ctx, conversationId, row.userProfileId);
   }
   for (const userProfileId of desiredMembers) {

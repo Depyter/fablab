@@ -1122,23 +1122,21 @@ describe("Phase 4 comms + notify", () => {
       conversationId,
       userProfileId: harleyId,
     });
-    const traces = await ctx.t.run(async (c) => ({
-      presence: (
-        await c.db
-          .query("commsPresence")
-          .withIndex("by_conversation_user", (q) =>
-            q.eq("conversationId", conversationId),
-          )
-          .collect()
-      ).length,
-      reads: (
-        await c.db
-          .query("commsReads")
-          .withIndex("by_thread_user", (q) => q.eq("threadId", threadId))
-          .collect()
-      ).filter((r) => r.userProfileId === harleyId).length,
-    }));
-    expect(traces).toEqual({ presence: 0, reads: 0 });
+    expect(
+      (await pres(ctx.tMaker, orgId, conversationId)).some(
+        (p) => p.userProfileId === harleyId,
+      ),
+    ).toBe(false);
+    const remainingReads = await ctx.t.run(
+      async (c) =>
+        (
+          await c.db
+            .query("commsReads")
+            .withIndex("by_thread_user", (q) => q.eq("threadId", threadId))
+            .collect()
+        ).filter((r) => r.userProfileId === harleyId).length,
+    );
+    expect(remainingReads).toBe(0);
 
     await ctx.t.run((c) =>
       c.db.patch("commsConversations", conversationId, { archived: true }),

@@ -770,6 +770,15 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
+    ref: "api.comms.presence.disconnect",
+    access: "authenticated",
+    call: (a) =>
+      a.mutation(api.comms.presence.disconnect, {
+        sessionToken: "auth-matrix-session-token",
+      }),
+    assertAllowed: (r) => expect(r).toBeNull(),
+  },
+  {
     ref: "api.comms.presence.heartbeat",
     access: "member",
     call: (a, fx) =>
@@ -778,7 +787,7 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
         conversationId: fx.conversationId,
       }),
     assertAllowed: (r) =>
-      expect(r).toMatchObject({ expiresAt: expect.any(Number) }),
+      expect(r).toMatchObject({ sessionToken: expect.any(String) }),
   },
   {
     ref: "api.content.moderation.validateTextContent",
