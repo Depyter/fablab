@@ -1,5 +1,7 @@
 // Bookings management domain service: booking detail/list read models, staff
+
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { validateForm } from "../../../shared/forms";
 import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
 import { isRecord } from "../../../shared/primitives";
@@ -29,17 +31,10 @@ import {
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
+  sliceLookaheadPage,
 } from "../../lib/invariants";
 import type { ModerationStatus } from "../../lib/moderationState";
-import {
-  createScopedTimeIdCursorCodec,
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  normalizeCursorId,
-  normalizeCursorIdWithFakeFallback,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 import { writeBookingAudit } from "./bookingAudit";
 import {
   type BookingActorKind,
@@ -55,12 +50,6 @@ export const MAX_BOOKING_CHILD_ROWS = 1000;
 export const MAX_BOOKING_REFERENCE_ROWS = 2000;
 export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
 export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
-const BOOKING_PAGE_CURSOR = createScopedTimeIdCursorCodec<"bookings">(
-  "Invalid booking page cursor",
-);
-const PAYMENT_PAGE_CURSOR = createScopedTimeIdCursorCodec<"payments">(
-  "Invalid payment page cursor",
-);
 function fail(message: string): never {
   throw new ConvexError(message);
 }
@@ -148,81 +137,10 @@ export interface ListBookingDocsByOrgArgs {
   status?: Doc<"bookings">["status"];
   order?: "asc" | "desc";
   limit?: number;
-  cursor?: string;
 }
 export interface ListBookingDocsByOrgResult {
   rows: Array<Doc<"bookings">>;
   truncated: boolean;
-  nextCursor?: string;
-}
-function normalizeCursorIdForTable<TableName extends "bookings" | "payments">(
-  ctx: DbCtx,
-  table: TableName,
-  rawId: string,
-  message: string,
-): Id<TableName> {
-  return normalizeCursorId(
-    rawId,
-    message,
-    typeof ctx.db.normalizeId === "function"
-      ? (id) => ctx.db.normalizeId(table, id)
-      : undefined,
-  );
-}
-function decodeBookingPageCursor(
-  ctx: DbCtx,
-  raw: string,
-  expectedStatus?: Doc<"bookings">["status"],
-): {
-  status: Doc<"bookings">["status"];
-  creationTime: number;
-  id: Id<"bookings">;
-} {
-  const message = "Invalid booking page cursor";
-  const record = decodeJsonCursorObject(raw, message);
-  if (!Object.hasOwn(record, "scope")) {
-    const keys = Object.keys(record);
-    const status = record.status;
-    if (
-      keys.length < 3 ||
-      keys.length > 4 ||
-      keys.some(
-        (key) =>
-          key !== "status" &&
-          key !== "creationTime" &&
-          key !== "creationTimeFraction" &&
-          key !== "id",
-      ) ||
-      !isBookingStatus(status) ||
-      (expectedStatus !== undefined && status !== expectedStatus)
-    ) {
-      fail(message);
-    }
-    const rawId = record.id;
-    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-    return {
-      status,
-      creationTime: decodeLegacyCursorTimeFields(record, message),
-      id: normalizeCursorIdForTable(ctx, "bookings", rawId, message),
-    };
-  }
-  const status = record.scope;
-  if (
-    !isBookingStatus(status) ||
-    (expectedStatus !== undefined && status !== expectedStatus)
-  ) {
-    fail(message);
-  }
-  return {
-    status,
-    ...BOOKING_PAGE_CURSOR.decodeScoped(raw, status, {
-      normalizeId: (id) =>
-        normalizeCursorIdForTable(ctx, "bookings", id, message),
-    }),
-  };
-}
-function encodeBookingPageCursor(booking: Doc<"bookings">): string {
-  return BOOKING_PAGE_CURSOR.encode(booking, booking.status);
 }
 export async function listBookingDocsByOrg(
   ctx: DbCtx,
@@ -230,79 +148,21 @@ export async function listBookingDocsByOrg(
 ): Promise<ListBookingDocsByOrgResult> {
   const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
   const order = resolveSortOrder(args.order);
-  const asc = order === "asc";
   const status = args.status;
-  const cursor =
-    args.cursor !== undefined
-      ? decodeBookingPageCursor(ctx, args.cursor, args.status)
-      : null;
-  let raw: Array<Doc<"bookings">>;
-  if (status !== undefined || cursor === null) {
-    raw = await ctx.db
-      .query("bookings")
-      .withIndex("by_org_status", (q) => {
-        const base = q.eq("organizationId", args.organizationId);
-        if (status !== undefined) {
-          const withStatus = base.eq("status", status);
-          if (cursor === null) return withStatus;
-          return asc
-            ? withStatus.gte("_creationTime", cursor.creationTime)
-            : withStatus.lte("_creationTime", cursor.creationTime);
-        }
-        return base;
-      })
-      .order(order)
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => {
-        if (cursor === null) return true;
-        const beyond = asc
-          ? q.gt(q.field("status"), cursor.status)
-          : q.lt(q.field("status"), cursor.status);
-        return q.or(
-          beyond,
-          q.and(
-            q.eq(q.field("status"), cursor.status),
-            timeIdTieBreakFilter(q, cursor, order),
-          ),
-        );
-      })
-      .take(limit + 1);
-  } else {
-    // Unfiltered status order walks status buckets lexically: seek the cursor
-    // bucket separately so earlier rows are never rescanned, then remaining
-    // status buckets strictly past the cursor status.
-    const sameStatus = await ctx.db
-      .query("bookings")
-      .withIndex("by_org_status", (q) => {
-        const withStatus = q
-          .eq("organizationId", args.organizationId)
-          .eq("status", cursor.status);
-        return asc
-          ? withStatus.gte("_creationTime", cursor.creationTime)
-          : withStatus.lte("_creationTime", cursor.creationTime);
-      })
-      .order(order)
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) => timeIdTieBreakFilter(q, cursor, order))
-      .take(limit + 1);
-    if (sameStatus.length > limit) {
-      raw = sameStatus;
-    } else {
-      const remaining = limit - sameStatus.length;
-      const laterStatuses = await ctx.db
-        .query("bookings")
-        .withIndex("by_org_status", (q) => {
-          const base = q.eq("organizationId", args.organizationId);
-          return asc
-            ? base.gt("status", cursor.status)
-            : base.lt("status", cursor.status);
-        })
-        .order(order)
-        .take(remaining + 1);
-      raw = [...sameStatus, ...laterStatuses];
-    }
-  }
-  return toLookaheadRowsPage(raw, limit, encodeBookingPageCursor);
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("bookings")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId).eq("status", status),
+          )
+      : ctx.db
+          .query("bookings")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId),
+          );
+  const raw = await indexed.order(order).take(limit + 1);
+  return sliceLookaheadPage(raw, limit);
 }
 export interface ListBookingDocsByOccurrenceArgs {
   occurrenceId: Id<"occurrences">;
@@ -320,7 +180,7 @@ export async function listBookingDocsByOccurrence(
     .withIndex("by_occurrence", (q) => q.eq("occurrenceId", args.occurrenceId))
     .order(resolveSortOrder(args.order))
     .take(limit + 1);
-  const { rows, truncated } = toLookaheadRowsPage(raw, limit);
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
   return {
     rows:
       args.organizationId === undefined
@@ -330,133 +190,6 @@ export async function listBookingDocsByOccurrence(
   };
 }
 export const listBookingsByOccurrence = listBookingDocsByOccurrence;
-export interface ListPaymentDocsPageByBookingArgs {
-  organizationId: Id<"organizations">;
-  bookingId: Id<"bookings">;
-  limit?: number;
-  cursor?: string;
-  order?: "asc" | "desc";
-}
-export interface ListPaymentDocsPageByBookingResult {
-  rows: Array<Doc<"payments">>;
-  truncated: boolean;
-  nextCursor?: string;
-}
-async function normalizePaymentCursorId(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  rawId: string,
-  message: string,
-): Promise<Id<"payments">> {
-  const normalizeId =
-    typeof ctx.db.normalizeId === "function"
-      ? (id: string) => ctx.db.normalizeId("payments", id)
-      : undefined;
-  // Fake dbs in unit tests may omit `normalizeId`; require the cursor row to
-  // exist via `get`/query so forged IDs still fail closed.
-  const lookup =
-    normalizeId === undefined && typeof ctx.db.query === "function"
-      ? async (id: Id<"payments">): Promise<unknown> => {
-          if (typeof ctx.db.get === "function") {
-            return await ctx.db.get("payments", id);
-          }
-          try {
-            const rows = await ctx.db
-              .query("payments")
-              .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
-              // eslint-disable-next-line @convex-dev/no-filter-in-query
-              .filter((q) => q.eq(q.field("_id"), id))
-              .take(1);
-            return rows[0] ?? null;
-          } catch {
-            return null;
-          }
-        }
-      : undefined;
-  return await normalizeCursorIdWithFakeFallback(rawId, message, {
-    ...(normalizeId !== undefined ? { normalizeId } : {}),
-    ...(lookup !== undefined ? { lookup } : {}),
-  });
-}
-async function decodePaymentPageCursor(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  raw: string,
-  order: "asc" | "desc",
-) {
-  const message = "Invalid payment page cursor";
-  const record = decodeJsonCursorObject(raw, message);
-  if (!Object.hasOwn(record, "scope")) {
-    const keys = Object.keys(record);
-    const recordOrder = record.order;
-    if (
-      keys.length < 3 ||
-      keys.length > 4 ||
-      keys.some(
-        (key) =>
-          key !== "order" &&
-          key !== "creationTime" &&
-          key !== "creationTimeFraction" &&
-          key !== "id",
-      ) ||
-      (recordOrder !== "asc" && recordOrder !== "desc") ||
-      recordOrder !== order
-    ) {
-      fail(message);
-    }
-    const rawId = record.id;
-    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-    return {
-      creationTime: decodeLegacyCursorTimeFields(record, message),
-      id: await normalizePaymentCursorId(ctx, bookingId, rawId, message),
-    };
-  }
-  const cursor = PAYMENT_PAGE_CURSOR.decodeScoped(raw, order);
-  return {
-    creationTime: cursor.creationTime,
-    id: await normalizePaymentCursorId(ctx, bookingId, cursor.id, message),
-  };
-}
-function encodePaymentPageCursor(
-  payment: Doc<"payments">,
-  order: "asc" | "desc",
-): string {
-  return PAYMENT_PAGE_CURSOR.encode(payment, order);
-}
-export async function listPaymentDocsPageByBooking(
-  ctx: DbCtx,
-  args: ListPaymentDocsPageByBookingArgs,
-): Promise<ListPaymentDocsPageByBookingResult> {
-  const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
-  const order = resolveSortOrder(args.order);
-  const asc = order === "asc";
-  const cursor =
-    args.cursor !== undefined
-      ? await decodePaymentPageCursor(ctx, args.bookingId, args.cursor, order)
-      : null;
-  const raw = await ctx.db
-    .query("payments")
-    .withIndex("by_booking", (q) => {
-      const base = q.eq("bookingId", args.bookingId);
-      if (cursor === null) return base;
-      return asc
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base.lte("_creationTime", cursor.creationTime);
-    })
-    .order(order)
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, order),
-    )
-    .take(limit + 1);
-  const page = toLookaheadRowsPage(raw, limit, (payment) =>
-    encodePaymentPageCursor(payment, order),
-  );
-  return {
-    ...page,
-    rows: page.rows.filter((p) => p.organizationId === args.organizationId),
-  };
-}
 export interface ApplyBookingModerationStateArgs {
   bookingId: Id<"bookings">;
   moderationStatus: ModerationStatus;
@@ -782,45 +515,24 @@ export async function listBookings(
       .map((booking) => buildBookingSummaryDto(booking, false));
   }
   const status = args.status;
-  const collected: Array<Doc<"bookings">> = [];
-  let scanned = 0;
-  let cursor: { creationTime: number; id: Id<"bookings"> } | null = null;
-  while (collected.length < MAX_BOOKING_LIST_PAGE_SIZE) {
-    if (scanned >= MAX_PARTICIPANT_BOOKING_SCAN) {
-      fail("Too many participant bookings to filter by status");
-    }
-    const batch: Array<Doc<"bookings">> = await ctx.db
-      .query("bookings")
-      .withIndex("by_org_participant", (q) => {
-        const base = q
-          .eq("organizationId", args.organizationId)
-          .eq("participantProfileId", args.viewerProfileId);
-        return cursor === null
-          ? base
-          : base.lte("_creationTime", cursor.creationTime);
-      })
-      .order("desc")
-      // eslint-disable-next-line @convex-dev/no-filter-in-query
-      .filter((q) =>
-        cursor === null ? true : timeIdTieBreakFilter(q, cursor, "desc"),
-      )
-      .take(MAX_BOOKING_LIST_PAGE_SIZE);
-    if (batch.length === 0) break;
-    scanned += batch.length;
-    for (const booking of batch) {
-      if (
-        booking.status === status &&
-        collected.length < MAX_BOOKING_LIST_PAGE_SIZE
-      ) {
-        collected.push(booking);
-      }
-    }
-    const last = batch[batch.length - 1];
-    if (last === undefined) break;
-    cursor = { creationTime: last._creationTime, id: last._id };
-    if (batch.length < MAX_BOOKING_LIST_PAGE_SIZE) break;
+  const page = await stream(ctx.db, schema)
+    .query("bookings")
+    .withIndex("by_org_participant", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("participantProfileId", args.viewerProfileId),
+    )
+    .order("desc")
+    .filterWith((booking) => Promise.resolve(booking.status === status))
+    .paginate({
+      numItems: MAX_BOOKING_LIST_PAGE_SIZE,
+      cursor: null,
+      maximumRowsRead: MAX_PARTICIPANT_BOOKING_SCAN,
+    });
+  if (!page.isDone && page.page.length < MAX_BOOKING_LIST_PAGE_SIZE) {
+    fail("Too many participant bookings to filter by status");
   }
-  return [...collected]
+  return [...page.page]
     .sort(compareByCreationDesc)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }

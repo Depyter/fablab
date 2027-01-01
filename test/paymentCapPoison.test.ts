@@ -1,18 +1,14 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../convex/_generated/server";
-import {
-  listPaymentDocsPageByBooking,
-  MAX_BOOKING_CHILD_ROWS,
-} from "../convex/bookings/service/bookingsManage";
+import type { MutationCtx } from "../convex/_generated/server";
+import { MAX_BOOKING_CHILD_ROWS } from "../convex/bookings/service/bookingsManage";
 import { transitionBooking } from "../convex/bookings/service/lifecycle";
 import { updateBookingLinePricing } from "../convex/bookings/service/lines";
 import {
   assertReferenceNotReservedByIntent,
   listOpenPaymentIntentsForOrg,
   listPaymentIntentDocsByBooking,
-  listPaymentIntentDocsPageByBooking,
   reservedIntentCents,
 } from "../convex/bookings/service/paymentIntents";
 import {
@@ -30,7 +26,6 @@ import {
   confirmPayment,
   listPaymentDocsByOrg,
   listPaymentsByBooking,
-  listPaymentsForBookingPage,
   markBookingPaid,
   recordPayment,
   refundPayment,
@@ -269,42 +264,20 @@ describe("payment aggregate cap poison resistance", () => {
     );
     expect(boundedPayments).toHaveLength(MAX_BOOKING_CHILD_ROWS);
 
-    const pagedPayments = await ctx.t.run(async (c) => {
+    const detailsCheck = await ctx.t.run(async (c) => {
       const booking = await c.db.get("bookings", bookingId);
       if (!booking) throw new Error("booking missing");
-      const page1 = await listPaymentsForBookingPage(c, {
-        organizationId,
-        booking,
-      });
-      const page2 = page1.nextCursor
-        ? await listPaymentsForBookingPage(c, {
-            organizationId,
-            booking,
-            cursor: page1.nextCursor,
-          })
-        : null;
-      const details = await getBookingDetailsForViewer(c, {
+      return await getBookingDetailsForViewer(c, {
         organizationId,
         booking,
         viewerProfileId: actorProfileId,
         viewerIsStaff: true,
       });
-      return { page1, page2, details };
     });
-    expect(pagedPayments.page1.items).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(pagedPayments.page1.truncated).toBe(true);
-    expect(pagedPayments.page2?.items).toHaveLength(2);
-    expect(pagedPayments.page2?.truncated).toBe(false);
-    expect(
-      new Set([
-        ...pagedPayments.page1.items.map((p) => p._id),
-        ...(pagedPayments.page2?.items.map((p) => p._id) ?? []),
-      ]).size,
-    ).toBe(POISON_ROWS + 1);
-    expect(pagedPayments.details.payments).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(pagedPayments.details.truncated).toBe(true);
-    expect(pagedPayments.details.truncation.payments).toBe(true);
-    expect(pagedPayments.details.receipt?.paymentId).toBe(seed.recordedId);
+    expect(detailsCheck.payments).toHaveLength(MAX_BOOKING_CHILD_ROWS);
+    expect(detailsCheck.truncated).toBe(true);
+    expect(detailsCheck.truncation.payments).toBe(true);
+    expect(detailsCheck.receipt?.paymentId).toBe(seed.recordedId);
 
     await expect(
       ctx.t.run((c) =>
@@ -721,62 +694,18 @@ describe("payment aggregate cap poison resistance", () => {
     });
     expect(seed.expectedCommittedCents).toBe(2000);
 
-    const boundedCheck = await ctx.t.run(async (c) => {
-      const paymentsFirst = await listPaymentsByBooking(c, {
+    const boundedCheck = await ctx.t.run(async (c) => ({
+      paymentsFirst: await listPaymentsByBooking(c, {
         organizationId,
         bookingId,
-      });
-      const paymentPage1 = await listPaymentDocsPageByBooking(c, {
+      }),
+      intentsFirst: await listPaymentIntentDocsByBooking(c, {
         organizationId,
         bookingId,
-        limit: MAX_BOOKING_CHILD_ROWS,
-      });
-      const paymentPage2 = paymentPage1.nextCursor
-        ? await listPaymentDocsPageByBooking(c, {
-            organizationId,
-            bookingId,
-            limit: MAX_BOOKING_CHILD_ROWS,
-            cursor: paymentPage1.nextCursor,
-          })
-        : null;
-      const intentsFirst = await listPaymentIntentDocsByBooking(c, {
-        organizationId,
-        bookingId,
-      });
-      const intentPage1 = await listPaymentIntentDocsPageByBooking(c, {
-        organizationId,
-        bookingId,
-      });
-      const intentPage2 = intentPage1.nextCursor
-        ? await listPaymentIntentDocsPageByBooking(c, {
-            organizationId,
-            bookingId,
-            cursor: intentPage1.nextCursor,
-          })
-        : null;
-      return {
-        paymentsFirst,
-        paymentPage1,
-        paymentPage2,
-        intentsFirst,
-        intentPage1,
-        intentPage2,
-      };
-    });
+      }),
+    }));
     expect(boundedCheck.paymentsFirst).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(boundedCheck.paymentPage1.truncated).toBe(true);
-    expect(boundedCheck.paymentPage2?.rows).toHaveLength(2);
-    expect(boundedCheck.paymentPage2?.truncated).toBe(false);
     expect(boundedCheck.intentsFirst).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(boundedCheck.intentPage1.truncated).toBe(true);
-    expect(boundedCheck.intentPage2?.rows).toHaveLength(3);
-    expect(boundedCheck.intentPage2?.truncated).toBe(false);
-    expect(
-      new Set([
-        ...boundedCheck.intentPage1.rows.map((i) => i._id),
-        ...(boundedCheck.intentPage2?.rows.map((i) => i._id) ?? []),
-      ]).size,
-    ).toBe(POISON_ROWS + 2);
     expect(
       await ctx.t.run(async (c) => ({
         committed: await sumCommittedPaymentsByBooking(c, {
@@ -808,354 +737,4 @@ describe("payment aggregate cap poison resistance", () => {
     expect(bookingDoc?.totalCents).toBe(5000);
     expect(bookingDoc?.totalPaidCents).toBe(0);
   }, 60_000);
-
-  test("payment & paymentIntent page helpers reject malformed/mismatched cursors and invalid limits, and advance cursor past skipped rows", async () => {
-    const ctx = await setupUsers();
-    const { organizationId, bookingId } = await insertOrgAndBooking(ctx, {
-      slug: "payment-cursor-validation",
-      totalCents: 10_000,
-      title: "Cursor validation booking",
-    });
-    const now = Date.now();
-    const seeded = await ctx.t.run(async (c) => {
-      for (let i = 0; i < 3; i += 1) {
-        await insertPayment(c, {
-          organizationId,
-          bookingId,
-          amountCents: 100,
-          mode: "cash",
-          reference: `cursor-pay-${i}`,
-          status: "recorded",
-          recordedBy: ctx.harleyId,
-        });
-      }
-      const addIntents = async (
-        count: number,
-        status: Doc<"paymentIntents">["status"],
-      ) => {
-        let last!: Id<"paymentIntents">;
-        for (let i = 0; i < count; i += 1) {
-          last = await insertIntent(c, {
-            organizationId,
-            bookingId,
-            amountCents: 100,
-            status,
-            createdBy: ctx.harleyId,
-            expiresAt: now + 60_000,
-          });
-        }
-        return last;
-      };
-      const open1 = await addIntents(1, "requiresAction");
-      await addIntents(8, "cancelled");
-      const open2 = await addIntents(1, "requiresAction");
-      await addIntents(5, "cancelled");
-      return { open1, open2 };
-    });
-
-    const runPayPage = (
-      opts: Partial<Parameters<typeof listPaymentDocsPageByBooking>[1]>,
-    ) =>
-      ctx.t.run((c) =>
-        listPaymentDocsPageByBooking(c, { organizationId, bookingId, ...opts }),
-      );
-    const runIntentPage = (
-      opts: Partial<Parameters<typeof listPaymentIntentDocsPageByBooking>[1]>,
-    ) =>
-      ctx.t.run((c) =>
-        listPaymentIntentDocsPageByBooking(c, {
-          organizationId,
-          bookingId,
-          ...opts,
-        }),
-      );
-
-    const payAsc = await runPayPage({ order: "asc", limit: 1 });
-    expect(payAsc.nextCursor).toBeDefined();
-    await expect(
-      runPayPage({ order: "desc", limit: 1, cursor: payAsc.nextCursor }),
-    ).rejects.toThrow(/Invalid payment page cursor/);
-
-    const intentAscFiltered = await runIntentPage({
-      order: "asc",
-      status: "requiresAction",
-      limit: 1,
-    });
-    expect(intentAscFiltered.items.map((i) => i._id)).toEqual([seeded.open1]);
-    expect(intentAscFiltered.hasMore).toBe(true);
-    expect(intentAscFiltered.nextCursor).toBeDefined();
-
-    for (const opts of [
-      { order: "desc" as const, status: "requiresAction" as const },
-      { order: "asc" as const, status: "cancelled" as const },
-      { order: "asc" as const },
-    ]) {
-      await expect(
-        runIntentPage({
-          limit: 1,
-          cursor: intentAscFiltered.nextCursor,
-          ...opts,
-        }),
-      ).rejects.toThrow(/Invalid payment intent page cursor/);
-    }
-
-    const intentAscFilteredP2 = await runIntentPage({
-      order: "asc",
-      status: "requiresAction",
-      limit: 1,
-      cursor: intentAscFiltered.nextCursor,
-    });
-    expect(intentAscFilteredP2.items.map((i) => i._id)).toEqual([seeded.open2]);
-    expect(intentAscFilteredP2.hasMore).toBe(false);
-    expect(intentAscFilteredP2.truncated).toBe(false);
-    expect(intentAscFilteredP2.nextCursor).toBeUndefined();
-
-    for (const cursor of [
-      "not-json",
-      "null",
-      "[]",
-      "{}",
-      JSON.stringify({ order: "asc", creationTime: 1, id: "" }),
-      JSON.stringify({ order: "asc", status: null, creationTime: 1, id: "" }),
-    ]) {
-      await expect(runPayPage({ cursor })).rejects.toThrow(
-        /Invalid payment page cursor/,
-      );
-      await expect(runIntentPage({ cursor })).rejects.toThrow(
-        /Invalid payment intent page cursor/,
-      );
-    }
-    for (const limit of [0, -1, 1.5, 5001]) {
-      await expect(runPayPage({ limit })).rejects.toThrow(
-        /limit must be an integer/,
-      );
-    }
-    for (const limit of [0, -1, 1.5, MAX_BOOKING_CHILD_ROWS + 1]) {
-      await expect(runIntentPage({ limit })).rejects.toThrow(
-        /limit must be an integer/,
-      );
-    }
-  });
-
-  test("equal-timestamp tie-breaking traverses listPaymentDocsPageByBooking and listPaymentIntentDocsPageByBooking with zero skips/duplicates", async () => {
-    type Op = "eq" | "gt" | "gte" | "lt" | "lte";
-    type Val = string | number;
-    type FVal = { kind: "field"; name: string } | Val | boolean;
-    type FExpr =
-      | { kind: "compare"; op: Op; left: FVal; right: FVal }
-      | { kind: "and" | "or"; expressions: Array<FExpr> };
-
-    const cmpVals = (a: unknown, b: unknown): number => {
-      if (a === b) return 0;
-      if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1;
-      const sa = String(a);
-      const sb = String(b);
-      return sa < sb ? -1 : sa > sb ? 1 : 0;
-    };
-    const matchOp = (op: Op, c: number) =>
-      ({ eq: c === 0, gt: c > 0, gte: c >= 0, lt: c < 0, lte: c <= 0 })[op];
-    const evalExpr = (
-      doc: Record<string, unknown>,
-      expr: FExpr | boolean,
-    ): boolean => {
-      if (typeof expr === "boolean") return expr;
-      if (expr.kind !== "compare") {
-        const fn = (e: FExpr) => evalExpr(doc, e);
-        return expr.kind === "and"
-          ? expr.expressions.every(fn)
-          : expr.expressions.some(fn);
-      }
-      const val = (v: FVal) => (typeof v === "object" ? doc[v.name] : v);
-      return matchOp(expr.op, cmpVals(val(expr.left), val(expr.right)));
-    };
-
-    const orgId = "org_pay_tie" as Id<"organizations">;
-    const bookingId = "book_pay_tie" as Id<"bookings">;
-    const userId = "user_pay_tie" as Id<"userProfile">;
-    const payments: Array<Doc<"payments">> = [
-      "pay_004",
-      "pay_001",
-      "pay_005",
-      "pay_002",
-      "pay_003",
-    ].map((id) => ({
-      _id: id as Id<"payments">,
-      _creationTime: 777,
-      organizationId: orgId,
-      bookingId,
-      kind: "payment",
-      amountCents: 100,
-      mode: "cash",
-      reference: `ref-${id}`,
-      status: "recorded",
-      proofFileIds: [],
-      recordedBy: userId,
-    }));
-    const intents: Array<Doc<"paymentIntents">> = [
-      "pi_003",
-      "pi_005",
-      "pi_001",
-      "pi_004",
-      "pi_002",
-    ].map((id) => ({
-      _id: id as Id<"paymentIntents">,
-      _creationTime: 888,
-      organizationId: orgId,
-      bookingId,
-      provider: "manual",
-      amountCents: 100,
-      status: "requiresAction",
-      createdBy: userId,
-      expiresAt: 9_999_999,
-    }));
-    const tables: Record<string, ReadonlyArray<Record<string, unknown>>> = {
-      payments,
-      paymentIntents: intents,
-    };
-    const cmp =
-      (op: Op) =>
-      (left: FVal, right: FVal): FExpr => ({
-        kind: "compare",
-        op,
-        left,
-        right,
-      });
-
-    const fakeCtx = {
-      db: {
-        query(table: string) {
-          return {
-            withIndex(_indexName: string, rangeFn: (q: unknown) => unknown) {
-              const filters: Array<{ op: Op; field: string; value: Val }> = [];
-              const addRange = (op: Op) => (field: string, value: Val) => {
-                filters.push({ op, field, value });
-                return rb;
-              };
-              const rb = {
-                eq: addRange("eq"),
-                gt: addRange("gt"),
-                gte: addRange("gte"),
-                lt: addRange("lt"),
-                lte: addRange("lte"),
-              };
-              rangeFn(rb);
-              const fb = {
-                field: (name: string): FVal => ({ kind: "field", name }),
-                eq: cmp("eq"),
-                gt: cmp("gt"),
-                gte: cmp("gte"),
-                lt: cmp("lt"),
-                lte: cmp("lte"),
-                and: (...expressions: Array<FExpr>): FExpr => ({
-                  kind: "and",
-                  expressions,
-                }),
-                or: (...expressions: Array<FExpr>): FExpr => ({
-                  kind: "or",
-                  expressions,
-                }),
-              };
-              const makeQ = (
-                order: "asc" | "desc",
-                pred: ((doc: Record<string, unknown>) => boolean) | null,
-              ) => ({
-                order: (dir: "asc" | "desc") => makeQ(dir, pred),
-                filter: (fn: (q: typeof fb) => FExpr | boolean) => {
-                  const expr = fn(fb);
-                  return makeQ(order, (doc) => evalExpr(doc, expr));
-                },
-                async take(count: number) {
-                  const dir = order === "asc" ? 1 : -1;
-                  const docs = (tables[table] ?? [])
-                    .filter((doc) =>
-                      filters.every((f) =>
-                        matchOp(f.op, cmpVals(doc[f.field], f.value)),
-                      ),
-                    )
-                    .sort((a, b) => {
-                      for (const field of [
-                        "bookingId",
-                        "_creationTime",
-                        "_id",
-                      ]) {
-                        const c = cmpVals(a[field], b[field]);
-                        if (c !== 0) return c * dir;
-                      }
-                      return 0;
-                    });
-                  const out: Array<Record<string, unknown>> = [];
-                  for (const doc of docs) {
-                    if (pred === null || pred(doc)) {
-                      out.push(doc);
-                      if (out.length >= count) break;
-                    }
-                  }
-                  return out;
-                },
-              });
-              return makeQ("asc", null);
-            },
-          };
-        },
-      },
-    } as unknown as Pick<QueryCtx, "db">;
-
-    const drain = async <T extends { _id: string }>(
-      fetchPage: (cursor?: string) => Promise<{
-        items: T[];
-        hasMore: boolean;
-        nextCursor?: string;
-      }>,
-    ) => {
-      const ids: string[] = [];
-      for (let cursor: string | undefined; ; ) {
-        const page = await fetchPage(cursor);
-        ids.push(...page.items.map((r) => r._id));
-        if (!page.hasMore) {
-          expect(page.nextCursor).toBeUndefined();
-          return ids;
-        }
-        cursor = page.nextCursor;
-      }
-    };
-
-    for (const order of ["asc", "desc"] as const) {
-      const expectedPay = [1, 2, 3, 4, 5].map((n) => `pay_00${n}`);
-      const expectedPi = [1, 2, 3, 4, 5].map((n) => `pi_00${n}`);
-      if (order === "desc") {
-        expectedPay.reverse();
-        expectedPi.reverse();
-      }
-      for (const limit of [1, 2]) {
-        expect(
-          await drain(async (cursor) => {
-            const p = await listPaymentDocsPageByBooking(fakeCtx, {
-              organizationId: orgId,
-              bookingId,
-              order,
-              limit,
-              cursor,
-            });
-            return {
-              items: p.rows,
-              hasMore: p.truncated,
-              nextCursor: p.nextCursor,
-            };
-          }),
-        ).toEqual(expectedPay);
-        expect(
-          await drain((cursor) =>
-            listPaymentIntentDocsPageByBooking(fakeCtx, {
-              organizationId: orgId,
-              bookingId,
-              order,
-              status: "requiresAction",
-              limit,
-              cursor,
-            }),
-          ),
-        ).toEqual(expectedPi);
-      }
-    }
-  });
 });

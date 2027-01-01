@@ -1,5 +1,7 @@
 // Provider payments domain service: owns paymentIntents table access and
+
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { assertCents } from "../../../shared/money";
 import {
   assertPaymentAmountWithinRemaining,
@@ -16,15 +18,8 @@ import {
   requirePolicy,
 } from "../../lib/authz";
 import { resolveScanLimit, resolveSortOrder } from "../../lib/invariants";
-import {
-  collectFilteredKeysetPage,
-  createScopedTimeIdCursorCodec,
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  normalizeCursorIdWithFakeFallback,
-  timeIdTieBreakFilter,
-} from "../../lib/pagination";
 import { truncateUtf16Safe } from "../../lib/text";
+import schema from "../../schema";
 import { writeBookingAudit } from "./bookingAudit";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
 import {
@@ -74,16 +69,8 @@ export interface ListPaymentIntentDocsByBookingArgs {
   order?: "asc" | "desc";
   limit?: number;
 }
-export interface ListPaymentIntentDocsPageByBookingArgs
-  extends ListPaymentIntentDocsByBookingArgs {
-  cursor?: string;
-}
-export interface ListPaymentIntentDocsPageByBookingResult {
-  rows: Array<Doc<"paymentIntents">>;
-  items: Array<Doc<"paymentIntents">>;
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
+function fail(message: string): never {
+  throw new ConvexError(message);
 }
 export async function getPaymentIntentById(
   ctx: DbCtx,
@@ -98,192 +85,29 @@ export async function getPaymentIntentById(
   }
   return intent;
 }
-const PAYMENT_INTENT_LOOKAHEAD_BATCH = 64;
-const PAYMENT_INTENT_PROBE_LIMIT = 32;
-const PAYMENT_INTENT_PAGE_CURSOR =
-  createScopedTimeIdCursorCodec<"paymentIntents">(
-    "Invalid payment intent page cursor",
-  );
-function fail(message: string): never {
-  throw new ConvexError(message);
-}
-function paymentIntentCursorScope(
-  order: "asc" | "desc",
-  status: Doc<"paymentIntents">["status"] | undefined,
-): string {
-  return `${order}:${status ?? ""}`;
-}
-async function normalizePaymentIntentCursorId(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  rawId: string,
-  message: string,
-): Promise<Id<"paymentIntents">> {
-  const normalizeId =
-    typeof ctx.db.normalizeId === "function"
-      ? (id: string) => ctx.db.normalizeId("paymentIntents", id)
-      : undefined;
-  // Fake dbs in unit tests may omit `normalizeId`; require the cursor row to
-  // exist via `get`/query so forged IDs still fail closed.
-  const lookup =
-    normalizeId === undefined && typeof ctx.db.query === "function"
-      ? async (id: Id<"paymentIntents">): Promise<unknown> => {
-          if (typeof ctx.db.get === "function") {
-            return await ctx.db.get("paymentIntents", id);
-          }
-          try {
-            const rows = await ctx.db
-              .query("paymentIntents")
-              .withIndex("by_booking", (q) => q.eq("bookingId", bookingId))
-              // eslint-disable-next-line @convex-dev/no-filter-in-query
-              .filter((q) => q.eq(q.field("_id"), id))
-              .take(1);
-            return rows[0] ?? null;
-          } catch {
-            return null;
-          }
-        }
-      : undefined;
-  return await normalizeCursorIdWithFakeFallback(rawId, message, {
-    ...(normalizeId !== undefined ? { normalizeId } : {}),
-    ...(lookup !== undefined ? { lookup } : {}),
-  });
-}
-async function decodePaymentIntentPageCursor(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  raw: string,
-  order: "asc" | "desc",
-  status: Doc<"paymentIntents">["status"] | undefined,
-): Promise<{ creationTime: number; id: Id<"paymentIntents"> }> {
-  const message = "Invalid payment intent page cursor";
-  const record = decodeJsonCursorObject(raw, message);
-  if (!Object.hasOwn(record, "scope")) {
-    const expectedCursorStatus = status ?? null;
-    const keys = Object.keys(record);
-    const recordOrder = record.order;
-    if (
-      keys.length < 4 ||
-      keys.length > 5 ||
-      keys.some(
-        (key) =>
-          key !== "order" &&
-          key !== "status" &&
-          key !== "creationTime" &&
-          key !== "creationTimeFraction" &&
-          key !== "id",
-      ) ||
-      (recordOrder !== "asc" && recordOrder !== "desc") ||
-      recordOrder !== order ||
-      record.status !== expectedCursorStatus
-    ) {
-      fail(message);
-    }
-    const rawId = record.id;
-    if (typeof rawId !== "string" || rawId.length === 0) fail(message);
-    return {
-      creationTime: decodeLegacyCursorTimeFields(record, message),
-      id: await normalizePaymentIntentCursorId(ctx, bookingId, rawId, message),
-    };
-  }
-  const cursor = PAYMENT_INTENT_PAGE_CURSOR.decodeScoped(
-    raw,
-    paymentIntentCursorScope(order, status),
-  );
-  return {
-    creationTime: cursor.creationTime,
-    id: await normalizePaymentIntentCursorId(
-      ctx,
-      bookingId,
-      cursor.id,
-      message,
-    ),
-  };
-}
-function encodePaymentIntentPageCursor(
-  intent: Doc<"paymentIntents">,
-  order: "asc" | "desc",
-  status: Doc<"paymentIntents">["status"] | undefined,
-): string {
-  return PAYMENT_INTENT_PAGE_CURSOR.encode(
-    intent,
-    paymentIntentCursorScope(order, status),
-  );
-}
-async function queryPaymentIntentBatchByBooking(
-  ctx: DbCtx,
-  bookingId: Id<"bookings">,
-  order: "asc" | "desc",
-  cursor: { creationTime: number; id: Id<"paymentIntents"> } | null,
-  batchSize: number,
-): Promise<Array<Doc<"paymentIntents">>> {
-  const asc = order === "asc";
-  return await ctx.db
-    .query("paymentIntents")
-    .withIndex("by_booking", (q) => {
-      const base = q.eq("bookingId", bookingId);
-      if (cursor === null) return base;
-      return asc
-        ? base.gte("_creationTime", cursor.creationTime)
-        : base.lte("_creationTime", cursor.creationTime);
-    })
-    .order(order)
-    // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) =>
-      cursor === null ? true : timeIdTieBreakFilter(q, cursor, order),
-    )
-    .take(batchSize);
-}
-export async function listPaymentIntentDocsPageByBooking(
-  ctx: DbCtx,
-  args: ListPaymentIntentDocsPageByBookingArgs,
-): Promise<ListPaymentIntentDocsPageByBookingResult> {
-  const order = resolveSortOrder(args.order);
-  const limit = resolveScanLimit(args.limit, MAX_BOOKING_CHILD_ROWS);
-  const initialCursor =
-    args.cursor !== undefined
-      ? await decodePaymentIntentPageCursor(
-          ctx,
-          args.bookingId,
-          args.cursor,
-          order,
-          args.status,
-        )
-      : null;
-  const page = await collectFilteredKeysetPage<
-    Doc<"paymentIntents">,
-    Doc<"paymentIntents">,
-    { creationTime: number; id: Id<"paymentIntents"> }
-  >({
-    initialCursor,
-    limit,
-    maxScan: MAX_BOOKING_CHILD_ROWS,
-    batchSize: PAYMENT_INTENT_LOOKAHEAD_BATCH,
-    probeLimit: PAYMENT_INTENT_PROBE_LIMIT,
-    fetchBatch: (cursor, take) =>
-      queryPaymentIntentBatchByBooking(
-        ctx,
-        args.bookingId,
-        order,
-        cursor,
-        take,
-      ),
-    predicate: (intent) =>
-      intent.organizationId === args.organizationId &&
-      (args.status === undefined || intent.status === args.status),
-    map: (intent) => intent,
-    toCursor: (row) => ({ creationTime: row._creationTime, id: row._id }),
-    encodeCursor: (intent) =>
-      encodePaymentIntentPageCursor(intent, order, args.status),
-  });
-  return { ...page, rows: page.items };
-}
 export async function listPaymentIntentDocsByBooking(
   ctx: DbCtx,
   args: ListPaymentIntentDocsByBookingArgs,
 ): Promise<Array<Doc<"paymentIntents">>> {
-  const page = await listPaymentIntentDocsPageByBooking(ctx, args);
-  return page.rows;
+  const limit = resolveScanLimit(args.limit, MAX_BOOKING_CHILD_ROWS);
+  const order = resolveSortOrder(args.order);
+  const status = args.status;
+  const page = await stream(ctx.db, schema)
+    .query("paymentIntents")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .order(order)
+    .filterWith((intent) =>
+      Promise.resolve(
+        intent.organizationId === args.organizationId &&
+          (status === undefined || intent.status === status),
+      ),
+    )
+    .paginate({
+      numItems: limit,
+      cursor: null,
+      maximumRowsRead: MAX_BOOKING_CHILD_ROWS,
+    });
+  return page.page;
 }
 export async function listIntentsByBooking(
   ctx: DbCtx,

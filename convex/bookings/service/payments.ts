@@ -1,5 +1,7 @@
 // Payments domain service: owns payments table access and business rules
+
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { assertCents, currencyExponent } from "../../../shared/money";
 import { assertPaymentAmountWithinRemaining } from "../../../shared/paymentProvider";
 import { evaluateTransition } from "../../../shared/workflowEngine";
@@ -14,9 +16,9 @@ import {
 import { getOrganizationById } from "../../identity/service";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
+import schema from "../../schema";
 import { writeBookingAudit } from "./bookingAudit";
 import {
-  listPaymentDocsPageByBooking,
   loadBooking,
   MAX_BOOKING_CHILD_ROWS,
   MAX_BOOKING_REFERENCE_ROWS,
@@ -124,13 +126,19 @@ export async function listPaymentsByBooking(
     limit?: number;
   },
 ): Promise<Array<Doc<"payments">>> {
-  const page = await listPaymentDocsPageByBooking(ctx, {
-    organizationId: args.organizationId,
-    bookingId: args.bookingId,
-    order: "asc",
-    limit: resolveBookingPaymentLimit(args.limit),
-  });
-  return page.rows;
+  const page = await stream(ctx.db, schema)
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .order("asc")
+    .filterWith((payment) =>
+      Promise.resolve(payment.organizationId === args.organizationId),
+    )
+    .paginate({
+      numItems: resolveBookingPaymentLimit(args.limit),
+      cursor: null,
+      maximumRowsRead: MAX_BOOKING_CHILD_ROWS,
+    });
+  return page.page;
 }
 export async function listPaymentDocsByBooking(
   ctx: DbCtx,
@@ -1288,34 +1296,6 @@ export async function refundPayment(
   });
   return { refundId, totalPaidCents, deduplicated: false };
 }
-export async function listPaymentsForBookingPage(
-  ctx: ReadStorageCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    booking: Doc<"bookings">;
-    limit?: number;
-    cursor?: string;
-    order?: "asc" | "desc";
-  },
-) {
-  const page = await listPaymentDocsPageByBooking(ctx, {
-    organizationId: args.organizationId,
-    bookingId: args.booking._id,
-    limit: resolveBookingPaymentLimit(args.limit),
-    cursor: args.cursor,
-    order: args.order ?? "asc",
-  });
-  const items: Array<PaymentDto> = [];
-  for (const payment of page.rows) {
-    items.push(await buildPaymentDto(ctx, payment));
-  }
-  return {
-    items,
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
 export async function listPaymentsForBooking(
   ctx: ReadStorageCtx,
   args: {
@@ -1324,6 +1304,14 @@ export async function listPaymentsForBooking(
     limit?: number;
   },
 ) {
-  const page = await listPaymentsForBookingPage(ctx, args);
-  return page.items;
+  const payments = await listPaymentsByBooking(ctx, {
+    organizationId: args.organizationId,
+    bookingId: args.booking._id,
+    limit: args.limit,
+  });
+  const items: Array<PaymentDto> = [];
+  for (const payment of payments) {
+    items.push(await buildPaymentDto(ctx, payment));
+  }
+  return items;
 }
