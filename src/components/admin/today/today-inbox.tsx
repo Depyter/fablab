@@ -16,7 +16,6 @@ import { EmptyState, ErrorState } from "@/components/admin/shared/states";
 import { useAdminAction } from "@/components/admin/shared/use-admin-action";
 import {
   DecisionRow,
-  ExpiringHoldRow,
   MoneyToVerifyRow,
   PendingApprovalRow,
 } from "@/components/admin/today/today-rows";
@@ -26,7 +25,7 @@ import { approvalBlockedReason } from "@/components/admin/today/today-utils";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
-type FilterKey = "all" | "bookings" | "payments" | "approvals" | "holds";
+type FilterKey = "all" | "bookings" | "payments" | "approvals";
 const SKELETON_ROWS = ["a", "b", "c"] as const;
 export function TodayInbox() {
   const inboxQuery = useQuery(convexQuery(api.admin.inbox.getStaffInbox, {}));
@@ -189,21 +188,6 @@ export function TodayInbox() {
               "Registration approved",
             )
           }
-        />
-      )),
-    },
-    {
-      key: "holds" as const,
-      singular: "hold expiring soon",
-      plural: "holds expiring soon",
-      chip: "Holds",
-      zeroCopy: "No payment holds are expiring soon.",
-      rows: data.expiringIntents.map((row) => (
-        <ExpiringHoldRow
-          key={row.intentId}
-          row={row}
-          now={now}
-          onOpen={setPeekBookingId}
         />
       )),
     },

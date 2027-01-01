@@ -17,7 +17,6 @@ import {
   requirePolicy,
 } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import { displayLegacyRoleFor } from "../../lib/displayRole";
 import { compareStrings, resolveScanLimit } from "../../lib/invariants";
 import { getSafeProfilePicUrl } from "../../lib/profileHelpers";
 import {
@@ -103,7 +102,6 @@ async function toMemberDto(
     _id: profile._id,
     userProfileId: profile._id,
     name: profile.name,
-    role: displayLegacyRoleFor(orgRole, profile.privileges),
     orgRole,
     profilePicUrl: await getSafeProfilePicUrl(ctx, profile.profilePic),
     ...(showEmails ? { email: profile.email } : {}),

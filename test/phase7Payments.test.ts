@@ -132,7 +132,7 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       actor: TestActor,
       bookingId: Id<"bookings">,
       receiptString: string,
-      paymentMode: "cash" | "gcash" | "bank transfer" | "others",
+      paymentMode: PayMode,
       proof: string,
       proofFileIds?: Id<"fileRecords">[],
     ) =>
@@ -191,18 +191,7 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       m.mutation(api.bookings.bookings.updateBookingStatus, {
         organizationId: orgId,
         bookingId,
-        status: "Approved",
-      }),
-    intent: (
-      bookingId: Id<"bookings">,
-      amountCents: number,
-      provider: "stub" | "manual" = "stub",
-    ) =>
-      h.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        organizationId: orgId,
-        bookingId,
-        amountCents,
-        provider,
+        status: "approved",
       }),
     getB: (id: Id<"bookings">) => ctx.t.run((c) => c.db.get("bookings", id)),
     getP: (id: Id<"payments">) => ctx.t.run((c) => c.db.get("payments", id)),
@@ -364,7 +353,7 @@ describe("Phase 7.2 payment gaps", () => {
       e.m,
       bookingId,
       "RCPT-1",
-      "bank transfer",
+      "bank",
       "cash receipt note",
       [proofFile.fileId],
     );
@@ -391,7 +380,7 @@ describe("Phase 7.2 payment gaps", () => {
     expect(details.receipt).toMatchObject({
       paymentId: marked.paymentId,
       receiptString: "RCPT-1",
-      paymentMode: "bank transfer",
+      paymentMode: "bank",
       proof: "cash receipt note",
       proofNote: "cash receipt note",
       amountCents: 10_000,
@@ -410,7 +399,7 @@ describe("Phase 7.2 payment gaps", () => {
     expect(details.receipt?.proofFiles[0]).not.toHaveProperty("storageId");
 
     expect(
-      await e.paid(e.m, bookingId, "RCPT-2", "others", "amended receipt note"),
+      await e.paid(e.m, bookingId, "RCPT-2", "other", "amended receipt note"),
     ).toMatchObject({
       paymentId: marked.paymentId,
       totalPaidCents: 10_000,
@@ -834,7 +823,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("cancelled occurrence rejects payment recording, confirm and intents; expired intents cannot settle", async () => {
+  test("cancelled occurrence rejects payment recording and confirm", async () => {
     const ctx = await setupUsers();
     const { orgId } = await setupPayOrg(ctx, "Occurrence Payment Lab");
     const e = payEnv(ctx, orgId);
@@ -876,62 +865,6 @@ describe("Phase 7.2 payments review regression fixes", () => {
       e.pay(e.m, b1.bookingId, 1000, "cash", "AFTER-CANCEL-1"),
       /occurrence is cancelled/,
     );
-
-    const occ2 = await makeOcc(1);
-    const b2 = await e.book(e.h, eventTypeId, "Intent before cancel", {
-      occurrenceId: occ2.occurrenceId,
-      startsAt: start + DAY_MS,
-    });
-    await e.m.mutation(api.events.occurrences.cancelOccurrence, {
-      organizationId: orgId,
-      occurrenceId: occ2.occurrenceId,
-    });
-    await rejects(e.intent(b2.bookingId, 3000), /occurrence is cancelled/);
-
-    const intentB = await e.book(e.h, eventTypeId, "Expired intent", {
-      startsAt: start + 2 * DAY_MS,
-    });
-    await e.approve(intentB.bookingId);
-    const intent = await e.intent(intentB.bookingId, 5000);
-    await ctx.t.run((c) =>
-      c.db.patch("paymentIntents", intent.intentId, {
-        expiresAt: Date.now() - 1000,
-      }),
-    );
-    await rejects(
-      ctx.t.mutation(internal.bookings.paymentIntents.settlePaymentIntent, {
-        intentId: intent.intentId,
-      }),
-      /expired/,
-    );
-    expect(await e.paymentsOf(intentB.bookingId)).toEqual([]);
-    expect(
-      (await ctx.t.run((c) => c.db.get("paymentIntents", intent.intentId)))
-        ?.status,
-    ).toBe("requiresAction");
-    expect(
-      (
-        await e.h.mutation(api.bookings.paymentIntents.cancelPaymentIntent, {
-          organizationId: orgId,
-          intentId: intent.intentId,
-        })
-      ).status,
-    ).toBe("cancelled");
-
-    const intent2 = await e.intent(intentB.bookingId, 5000, "manual");
-    await ctx.t.run((c) =>
-      c.db.patch("paymentIntents", intent2.intentId, {
-        expiresAt: Date.now() - 1000,
-      }),
-    );
-    expect(
-      (
-        await ctx.t.mutation(
-          internal.bookings.paymentIntents.failPaymentIntent,
-          { intentId: intent2.intentId, reason: "Expired" },
-        )
-      ).status,
-    ).toBe("failed");
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -1137,48 +1070,6 @@ describe("Phase 7.2 payments review regression fixes", () => {
       lines,
     });
     expect(b2.bookingId).toBeTypeOf("string");
-    await flushScheduledFunctions(ctx.t);
-  });
-
-  test("staff recordPayment and amendPaymentMetadata cannot squat an open paymentIntent reserved externalRef", async () => {
-    const ctx = await setupUsers();
-    const { orgId, dana } = await setupPayOrg(ctx, "Intent Ref Guard Lab");
-    const e = payEnv(ctx, orgId);
-    const { eventTypeId } = await setupFlatEvent(
-      ctx,
-      orgId,
-      "Intent Guard Event",
-      "intent-guard-event",
-    );
-    const { bookingId } = await e.book(
-      e.h,
-      eventTypeId,
-      "Intent Guard Booking",
-    );
-    const intent = await e.intent(bookingId, 4000);
-
-    await rejects(
-      e.pay(dana.t, bookingId, 1000, "cash", intent.externalRef),
-      /reserved payment intent/,
-    );
-    const legit = await e.pay(
-      dana.t,
-      bookingId,
-      1000,
-      "cash",
-      "LEGIT-PARTIAL-1",
-    );
-    await rejects(
-      e.amend(dana.t, legit.paymentId, { reference: intent.externalRef }),
-      /reserved payment intent/,
-    );
-
-    expect(
-      await ctx.t.mutation(
-        internal.bookings.paymentIntents.settlePaymentIntent,
-        { intentId: intent.intentId, actorProfileId: dana.id },
-      ),
-    ).toMatchObject({ status: "succeeded", totalPaidCents: 5000 });
     await flushScheduledFunctions(ctx.t);
   });
 });

@@ -7,7 +7,6 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import {
   listBookingDocsByOrg,
-  listOpenPaymentIntentsForOrg,
   listPaymentDocsByOrg,
 } from "../../bookings/service";
 import {
@@ -124,7 +123,6 @@ export interface OrgAnalyticsSummary {
   feedbackCount: number;
   averageFeedbackRating: number | null;
   notificationsByStatus: Record<Doc<"notifications">["status"], number>;
-  openPaymentIntents: number;
   truncated: boolean;
 }
 
@@ -280,13 +278,6 @@ export async function getOrgAnalyticsSummaryForOrg(
   });
   if (notificationCounts.truncated) truncated = true;
 
-  const openIntents = bounded(
-    await listOpenPaymentIntentsForOrg(ctx, {
-      organizationId,
-      limit: MAX_ANALYTICS_ROWS + 1,
-    }),
-  );
-
   return {
     bookingsByStatus,
     totalBookings: bookings.length,
@@ -298,7 +289,6 @@ export async function getOrgAnalyticsSummaryForOrg(
     feedbackCount: feedbackSummary.count,
     averageFeedbackRating: feedbackSummary.averageRating,
     notificationsByStatus: notificationCounts.counts,
-    openPaymentIntents: openIntents.length,
     truncated,
   };
 }

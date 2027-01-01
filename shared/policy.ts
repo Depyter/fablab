@@ -6,22 +6,6 @@
 import { isOneOf } from "./primitives";
 export const ORG_ROLES = ["owner", "admin", "staff", "member"] as const;
 export type OrgRole = (typeof ORG_ROLES)[number];
-/** Legacy global roles (userProfile.role) mapped into org roles. */
-export type LegacyRole = "admin" | "maker" | "client";
-export function legacyToOrgRole(legacy: LegacyRole): OrgRole {
-  switch (legacy) {
-    case "admin":
-      return "admin";
-    case "maker":
-      return "staff";
-    case "client":
-      return "member";
-    default: {
-      const unknown: never = legacy;
-      throw new Error(`Unknown legacy role: ${String(unknown)}`);
-    }
-  }
-}
 /**
  * Platform privileges (deployment-wide capabilities on the profile).
  * `platform.admin` implies every other privilege.

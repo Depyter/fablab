@@ -31,13 +31,6 @@ const RECORD_MODES = [
   { value: "other", label: "Other" },
 ] as const;
 const RECORD_MODE_VALUES = RECORD_MODES.map((option) => option.value);
-const LEGACY_PAYMENT_MODES = [
-  { value: "cash", label: "Cash" },
-  { value: "gcash", label: "GCash" },
-  { value: "bank transfer", label: "Bank transfer" },
-  { value: "others", label: "Other" },
-] as const;
-const LEGACY_MODE_VALUES = LEGACY_PAYMENT_MODES.map((option) => option.value);
 const INITIAL_FORM = { amount: "", mode: "gcash", reference: "", note: "" };
 type PaymentDialogProps = { bookingId: Id<"bookings">; trigger: ReactNode };
 function PaymentDialog({
@@ -124,7 +117,7 @@ function PaymentDialog({
         markBookingPaid({
           bookingId,
           receiptString: reference,
-          paymentMode: parseSelectValue(form.mode, LEGACY_MODE_VALUES, "gcash"),
+          paymentMode: parseSelectValue(form.mode, RECORD_MODE_VALUES, "gcash"),
           proof: note,
         }),
       {
@@ -171,7 +164,7 @@ function PaymentDialog({
                 id={modeId}
                 value={form.mode}
                 onValueChange={(mode) => updateField("mode", mode)}
-                options={isRecord ? RECORD_MODES : LEGACY_PAYMENT_MODES}
+                options={RECORD_MODES}
                 fallback="gcash"
               />
             </Field>

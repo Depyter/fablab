@@ -37,7 +37,6 @@ export const getCalendarFrame = authzQuery({
       organizationId: org._id,
       organizationTimeZone: org.timeZone,
       viewerOrgRole: ctx.actor.orgRole,
-      viewerPrivileges: ctx.actor.profile.privileges,
       viewerIsStaff: actorIsStaffTier(ctx.actor),
     });
   },

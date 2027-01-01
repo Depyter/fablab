@@ -237,30 +237,6 @@ const pay = (
     reference,
   });
 
-const mkIntent = (
-  a: TestActor,
-  org: OrgId,
-  bookingId: Id<"bookings">,
-  amountCents: number,
-  provider: "stub" | "manual",
-) =>
-  a.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-    organizationId: org,
-    bookingId,
-    amountCents,
-    provider,
-  });
-
-const cancelIntent = (
-  a: TestActor,
-  org: OrgId,
-  intentId: Id<"paymentIntents">,
-) =>
-  a.mutation(api.bookings.paymentIntents.cancelPaymentIntent, {
-    organizationId: org,
-    intentId,
-  });
-
 const regOcc = (a: TestActor, org: OrgId, occurrenceId: Id<"occurrences">) =>
   a.mutation(api.events.registrations.registerForOccurrence, {
     organizationId: org,
@@ -790,7 +766,6 @@ describe("Phase 6 reporting exports", () => {
         deadLetter: 0,
         cancelled: 0,
       },
-      openPaymentIntents: 0,
       truncated: false,
     });
 
@@ -804,7 +779,6 @@ describe("Phase 6 reporting exports", () => {
       activeRegistrations: 0,
       feedbackCount: 0,
       averageFeedbackRating: null,
-      openPaymentIntents: 0,
       truncated: false,
       bookingsByStatus: zeros,
     });
@@ -1289,267 +1263,13 @@ describe("Phase 6 webhooks", () => {
   });
 });
 
-describe("Phase 6 provider payments (payment intents)", () => {
-  test("payment intents: create/cancel/settle/fail, caps incl. reservations, idempotency, audit", async () => {
-    const { ctx, org, eventTypeId } = await setupShopLab(
-      "Intent Lab",
-      "intent-event",
-    );
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    const dana = await createExtraUser(
-      ctx,
-      "4",
-      "Dana",
-      "delivered+dana@resend.dev",
-    );
-    await addMember(ctx, org, dana.id);
-    const mi = (
-      a: TestActor,
-      b: Id<"bookings">,
-      amt: number,
-      p: "stub" | "manual",
-    ) => mkIntent(a, org, b, amt, p);
-    const ci = (a: TestActor, id: Id<"paymentIntents">) =>
-      cancelIntent(a, org, id);
-    const py = (
-      a: TestActor,
-      b: Id<"bookings">,
-      amt: number,
-      m: "cash" | "gcash",
-      ref: string,
-    ) => pay(a, org, b, amt, m, ref);
-    const getP = (id: Id<"payments">) => getDoc(ctx, "payments", id);
-    const getPI = (id: Id<"paymentIntents">) =>
-      getDoc(ctx, "paymentIntents", id);
-
-    const b1 = await bookTicket(
-      ctx.tHarley,
-      org,
-      eventTypeId,
-      "Intent booking",
-    );
-    await approve(ctx, org, b1);
-
-    for (const amt of [0, -1, 1.5]) {
-      await throws(
-        mi(ctx.tHarley, b1, amt, "stub"),
-        /amountCents|positive|integer/,
-      );
-    }
-    await throws(mi(dana.t, b1, 1000, "stub"), /insufficient-role/);
-
-    const iA = await mi(ctx.tHarley, b1, 4000, "stub");
-    expect(iA).toMatchObject({
-      status: "requiresAction",
-      externalRef: `stub:${iA.intentId}`,
-    });
-    const iB = await mi(ctx.tHarley, b1, 6000, "manual");
-    expect(iB.externalRef).toBe(`manual:${iB.intentId}`);
-    await throws(mi(ctx.tHarley, b1, 1, "stub"), /remaining booking balance/);
-
-    await throws(ci(dana.t, iB.intentId), /insufficient-role/);
-    await throws(ci(ctx.tAera, iB.intentId), /Not a member/);
-    expect(await ci(ctx.tHarley, iB.intentId)).toEqual({
-      intentId: iB.intentId,
-      status: "cancelled",
-    });
-    await throws(
-      ci(ctx.tHarley, iB.intentId),
-      /Cannot cancel payment intent in status cancelled/,
-    );
-
-    const iC = await mi(ctx.tMaker, b1, 6000, "manual");
-    expect(iC.status).toBe("requiresAction");
-    expect(iC.externalRef).toBe(`manual:${iC.intentId}`);
-
-    const settle = (intentId: Id<"paymentIntents">) =>
-      ctx.t.mutation(internal.bookings.paymentIntents.settlePaymentIntent, {
-        intentId,
-      });
-
-    const sA = await settle(iA.intentId);
-    expect(sA).toMatchObject({
-      intentId: iA.intentId,
-      status: "succeeded",
-      totalPaidCents: 4000,
-      bookingStatus: "approved",
-      deduplicated: false,
-    });
-    expect(await getP(sA.paymentId)).toMatchObject({
-      organizationId: org,
-      bookingId: b1,
-      kind: "payment",
-      amountCents: 4000,
-      mode: "card",
-      reference: iA.externalRef,
-      status: "recorded",
-      recordedBy: harleyId,
-    });
-    const iARow = await getPI(iA.intentId);
-    expect(iARow).toMatchObject({
-      status: "succeeded",
-      settledPaymentId: sA.paymentId,
-    });
-    expect(iARow?.expiresAt).toBeGreaterThan(Date.now());
-    expect(await settle(iA.intentId)).toMatchObject({
-      status: "succeeded",
-      paymentId: sA.paymentId,
-      totalPaidCents: 4000,
-      deduplicated: true,
-    });
-    expect(
-      await ctx.t.run((c) =>
-        c.db
-          .query("payments")
-          .withIndex("by_booking", (q) => q.eq("bookingId", b1))
-          .collect(),
-      ),
-    ).toHaveLength(1);
-
-    const sC = await settle(iC.intentId);
-    expect(sC).toMatchObject({
-      status: "succeeded",
-      totalPaidCents: 10_000,
-      bookingStatus: "paid",
-    });
-    expect(await getP(sC.paymentId)).toMatchObject({
-      amountCents: 6000,
-      mode: "other",
-      reference: iC.externalRef,
-      status: "recorded",
-    });
-    expect(await getDoc(ctx, "bookings", b1)).toMatchObject({
-      status: "paid",
-      totalPaidCents: 10_000,
-    });
-    await flushScheduledFunctions(ctx.t);
-    const payNotifications = await ctx.t.run((c) =>
-      c.db.query("notifications").collect(),
-    );
-    expect(
-      payNotifications.filter(
-        (n) => n.templateKey === "payment.recorded" && n.aggregateId === b1,
-      ),
-    ).toHaveLength(2);
-
-    await throws(mi(ctx.tHarley, b1, 1, "stub"), /cannot receive payments/);
-
-    const b2 = await bookTicket(
-      ctx.tHarley,
-      org,
-      eventTypeId,
-      "Intent booking 2",
-    );
-    await approve(ctx, org, b2);
-    const { intentId: iD } = await mi(ctx.tHarley, b2, 3000, "manual");
-    const failIntent = (reason?: string) =>
-      ctx.t.mutation(internal.bookings.paymentIntents.failPaymentIntent, {
-        intentId: iD,
-        ...(reason !== undefined ? { reason } : {}),
-      });
-    expect(await failIntent("Card declined")).toEqual({
-      intentId: iD,
-      status: "failed",
-    });
-    expect(await getPI(iD)).toMatchObject({
-      status: "failed",
-      lastError: "Card declined",
-    });
-    await throws(failIntent(), /Cannot fail payment intent in status failed/);
-    await throws(settle(iD), /Cannot settle payment intent in status failed/);
-    await throws(
-      ci(ctx.tHarley, iD),
-      /Cannot cancel payment intent in status failed/,
-    );
-
-    const unverified = await py(ctx.tHarley, b2, 2000, "gcash", "unverified-1");
-    expect(unverified.paymentStatus).toBe("unverified");
-    await throws(
-      mi(ctx.tHarley, b2, 9000, "stub"),
-      /remaining booking balance/,
-    );
-    const { intentId: iE } = await mi(ctx.tHarley, b2, 8000, "stub");
-    await throws(ci(dana.t, iE), /insufficient-role/);
-    expect((await ci(ctx.tMaker, iE)).status).toBe("cancelled");
-    const { intentId: iF } = await mi(ctx.tHarley, b2, 8000, "manual");
-    await throws(
-      py(ctx.tMaker, b2, 1, "cash", "too-much"),
-      /remaining booking balance/,
-    );
-    await ci(ctx.tHarley, iF);
-    expect(await py(ctx.tMaker, b2, 1, "cash", "fits-now")).toMatchObject({
-      totalPaidCents: 1,
-      bookingStatus: "approved",
-      paymentStatus: "recorded",
-    });
-
-    await ctx.t.run((c) =>
-      c.db.insert("paymentIntents", {
-        organizationId: org,
-        bookingId: b2,
-        provider: "stub",
-        amountCents: 10_000,
-        status: "requiresAction",
-        createdBy: harleyId,
-        externalRef: "stub:expired-intent",
-        expiresAt: Date.now() - 1_000,
-      }),
-    );
-    expect(
-      await py(ctx.tMaker, b2, 100, "cash", "after-expired-intent"),
-    ).toMatchObject({
-      paymentStatus: "recorded",
-      bookingStatus: "approved",
-      totalPaidCents: 101,
-    });
-
-    const otherOrg = await createOrg(ctx, "Other Intent Org");
-    await throws(
-      mkIntent(ctx.tMaker, otherOrg, b2, 1, "stub"),
-      /not found in this organization/,
-    );
-
-    const auditRows = await auditActions(ctx.t, org);
-    expect(auditRows.map((a) => a.action)).toEqual(
-      expect.arrayContaining([
-        "paymentIntent.created",
-        "paymentIntent.cancelled",
-        "paymentIntent.settled",
-        "paymentIntent.failed",
-        "payment.recorded",
-      ]),
-    );
-    expect(
-      auditRows.find((a) => a.action === "paymentIntent.settled")?.details,
-    ).toMatch(/provider=(manual|stub)/);
-    expect(
-      auditRows.find((a) => a.action === "paymentIntent.failed")?.details,
-    ).toMatch(/Card declined.*provider=manual/);
-    await flushScheduledFunctions(ctx.t);
-  });
-});
-
 describe("Phase 6 authz wrappers and guards", () => {
   test("all new endpoints reject anonymous, non-member, suspended actors; member blocked from staff endpoints", async () => {
-    const { ctx, org, eventTypeId, occurrence } = await setupShopLab(
+    const { ctx, org, occurrence } = await setupShopLab(
       "Authz Phase 6",
       "authz-event",
     );
     const harleyId = await profileIdBySubject(ctx.t, "1");
-    const bId = await bookTicket(
-      ctx.tHarley,
-      org,
-      eventTypeId,
-      "Authz booking",
-      occurrence,
-    );
-    const { intentId: iId } = await mkIntent(
-      ctx.tHarley,
-      org,
-      bId,
-      1000,
-      "stub",
-    );
     const { endpointId: epId } = await mkHook(
       ctx.tMaker,
       org,
@@ -1571,14 +1291,6 @@ describe("Phase 6 authz wrappers and guards", () => {
     };
     const updArg = { ...epArg, active: false };
     const prefArg = { ...o, remindersOptOut: true, announcementsOptOut: false };
-    const piArg = {
-      ...o,
-      bookingId: bId,
-      amountCents: 1000,
-      provider: "stub" as const,
-    };
-    const ciArg = { ...o, intentId: iId };
-
     const staffCalls = (a: Actor) => [
       () => a.mutation(api.notify.announcements.sendAnnouncement, annArg),
       () => a.query(api.reporting.exports.getOrgAnalyticsSummary, o),
@@ -1598,8 +1310,6 @@ describe("Phase 6 authz wrappers and guards", () => {
           api.notify.preferences.setMyNotificationPreferences,
           prefArg,
         ),
-      () => a.mutation(api.bookings.paymentIntents.createPaymentIntent, piArg),
-      () => a.mutation(api.bookings.paymentIntents.cancelPaymentIntent, ciArg),
     ];
 
     for (const c of [...staffCalls(ctx.t), ...memberCalls(ctx.t)]) {

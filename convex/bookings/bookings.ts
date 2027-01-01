@@ -83,21 +83,14 @@ export const createBooking = authzMutation({
     });
   },
 });
-const legacyBookingStatusArg = v.union(
+const bookingStatusArg = v.union(
   v.literal("pending"),
-  v.literal("Pending"),
   v.literal("approved"),
-  v.literal("Approved"),
   v.literal("rejected"),
-  v.literal("Rejected"),
   v.literal("completed"),
-  v.literal("Completed"),
   v.literal("cancelled"),
-  v.literal("Cancelled"),
   v.literal("paid"),
-  v.literal("Paid"),
   v.literal("claimed"),
-  v.literal("Claimed"),
 );
 export const createBookingFromService = authzMutation({
   rateLimit: "createServiceBooking",
@@ -114,9 +107,7 @@ export const createBookingFromService = authzMutation({
     materialIds: v.optional(v.array(v.id("catalogMaterials"))),
     pricing: v.string(),
     fileIds: v.optional(v.array(v.id("fileRecords"))),
-    formResponses: v.optional(
-      v.union(v.string(), v.record(v.string(), v.any())),
-    ),
+    formResponses: v.optional(v.string()),
     booking: v.object({
       startTime: v.number(),
       endTime: v.number(),
@@ -179,7 +170,7 @@ export const assignStaff = authzMutation({
 export const updateBookingStatus = authzMutation({
   args: {
     bookingId: v.id("bookings"),
-    status: v.optional(legacyBookingStatusArg),
+    status: v.optional(bookingStatusArg),
     makerId: v.optional(v.union(v.id("userProfile"), v.null())),
   },
   handler: async (ctx, args) => {

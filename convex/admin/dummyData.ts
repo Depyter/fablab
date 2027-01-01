@@ -113,7 +113,7 @@ async function deleteAndCount<TableName extends TableNames>(
   return count;
 }
 const PROFILE_REF_TABLES =
-  "memberships:userProfileId invitations:invitedBy,acceptedBy auditEvents:actorProfileId registrations:participantProfileId eventFeedback:participantProfileId stockMovements:actorProfileId fileRecords:uploadedBy bookings:participantProfileId,assignedStaffProfileId,createdByProfileId payments:recordedBy paymentIntents:createdBy commsConversations:createdBy commsMembers:userProfileId commsThreads:createdBy commsMessages:senderProfileId commsReads:userProfileId commsAnnouncements:sentBy notificationTemplates:updatedBy notificationSettings:updatedBy notifications:recipientProfileId reminders:recipientProfileId notificationPreferences:userProfileId"
+  "memberships:userProfileId invitations:invitedBy,acceptedBy auditEvents:actorProfileId registrations:participantProfileId eventFeedback:participantProfileId stockMovements:actorProfileId fileRecords:uploadedBy bookings:participantProfileId,assignedStaffProfileId,createdByProfileId payments:recordedBy commsConversations:createdBy commsMembers:userProfileId commsThreads:createdBy commsMessages:senderProfileId commsReads:userProfileId commsAnnouncements:sentBy notificationTemplates:updatedBy notificationSettings:updatedBy notifications:recipientProfileId reminders:recipientProfileId notificationPreferences:userProfileId"
     .split(" ")
     .map((entry) => {
       const [table, fields] = entry.split(":");
@@ -242,7 +242,6 @@ async function wipeOrganizationData(
   const bookings = await findOrg("bookings", "by_org_status");
   for (const booking of bookings) {
     await wipe("payments", "by_booking", "bookingId", booking._id);
-    await wipe("paymentIntents", "by_booking", "bookingId", booking._id);
   }
   await del("bookings", bookings);
   // Money/platform rows.
@@ -1092,7 +1091,6 @@ Cancelled practice cut|service_job|laser-cutting|jose|-|cancelled|15000|0|-1|110
     requireFixture(bookingIds[i], `booking ${i}`);
   const bPending = bId(1);
   const bEvent = bId(4);
-  let eventPaymentId: Id<"payments"> | undefined;
   // bookingIndex|amount|mode|reference|status|proofKey|recordedBy|proofNote
   for (const row of parseRows(`
 2|100000|cash|DUMMY-CASH-1|recorded|-|actor|-
@@ -1131,25 +1129,6 @@ Cancelled practice cut|service_job|laser-cutting|jose|-|cancelled|15000|0|-1|110
         claimedById: paymentId,
       });
     }
-    if (reference === "DUMMY-EVENT-1") eventPaymentId = paymentId;
-  }
-  for (const row of parseRows(`
-1|50000|requiresAction|maya|9|-
-4|95000|succeeded|jose|-60|DUMMY-EVENT-1
-`)) {
-    const settledRef = cell(row, 5);
-    await ctx.db.insert("paymentIntents", {
-      organizationId: base.organizationId,
-      bookingId: bId(num(row, 0)),
-      provider: "stub",
-      amountCents: num(row, 1),
-      status: cell(row, 2) as "requiresAction" | "succeeded",
-      createdBy: requireFixture(people[cell(row, 3)], cell(row, 3)),
-      expiresAt: base.now + num(row, 4) * MINUTE,
-      ...(settledRef === "-"
-        ? {}
-        : { settledPaymentId: requireFixture(eventPaymentId, settledRef) }),
-    });
   }
   return {
     bookingIds,

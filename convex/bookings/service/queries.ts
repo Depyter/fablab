@@ -105,11 +105,6 @@ async function resolveSafeProfilePicUrl(
 ): Promise<string | null> {
   return await getEligibleStorageUrl(ctx, { storageId });
 }
-function legacyReceiptMode(mode: Doc<"payments">["mode"]): string {
-  if (mode === "bank") return "bank transfer";
-  if (mode === "other") return "others";
-  return mode;
-}
 export async function getBookingConversationForBooking(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
@@ -667,7 +662,7 @@ async function loadBookingPaymentsAndReceipt(
     ? {
         paymentId: latestRecordedPayment._id,
         receiptString: latestRecordedPayment.reference,
-        paymentMode: legacyReceiptMode(latestRecordedPayment.mode),
+        paymentMode: latestRecordedPayment.mode,
         proof: latestRecordedPayment.proofNote,
         proofNote: latestRecordedPayment.proofNote,
         resolvedFiles: latestRecordedPayment.proofFiles,

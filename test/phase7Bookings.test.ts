@@ -169,7 +169,7 @@ async function createBookingEnv(name: string) {
     pricing: string;
     fileIds: Array<Id<"fileRecords">>;
     occurrenceId: Id<"occurrences">;
-    formResponses: Record<string, unknown> | string;
+    formResponses: string;
     date: number;
     clientRequestId: string;
   }>;
@@ -317,15 +317,7 @@ async function createBookingEnv(name: string) {
       actor: TestActor,
       bookingId: Id<"bookings">,
       extra: {
-        status?:
-          | Doc<"bookings">["status"]
-          | "Pending"
-          | "Approved"
-          | "Rejected"
-          | "Completed"
-          | "Cancelled"
-          | "Paid"
-          | "Claimed";
+        status?: Doc<"bookings">["status"];
         makerId?: Id<"userProfile"> | null;
       },
     ) =>
@@ -799,7 +791,7 @@ describe("Phase 7.2 booking creation + service pricing", () => {
 });
 
 describe("Phase 7.2 booking status/details/lines gaps", () => {
-  test("updateBookingStatus assignment/legacy aliases/makerAssigned guard allows other staff + createBooking validation", async () => {
+  test("updateBookingStatus assignment/makerAssigned guard allows other staff + createBooking validation", async () => {
     const b = await createBookingEnv("Status Gap Lab");
     const { ctx, shop, orgId, start } = b;
     const harleyId = await profileIdBySubject(ctx.t, "1");
@@ -810,11 +802,11 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
     expect(first.totalCents).toBe(45_400);
 
     await b.throws(
-      b.status(ctx.tHarley, first.bookingId, { status: "Approved" }),
+      b.status(ctx.tHarley, first.bookingId, { status: "approved" }),
       /Forbidden/,
     );
     await b.throws(
-      b.status(ctx.tMaker, first.bookingId, { status: "Approved" }),
+      b.status(ctx.tMaker, first.bookingId, { status: "approved" }),
       /makerAssigned/,
     );
     await b.throws(
@@ -839,14 +831,14 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
     );
 
     expect(
-      await b.status(ctx.tMaker, first.bookingId, { status: "Approved" }),
+      await b.status(ctx.tMaker, first.bookingId, { status: "approved" }),
     ).toMatchObject({ from: "pending", to: "approved", changed: true });
     const approvedDoc = await b.doc(first.bookingId);
     expect(approvedDoc?.status).toBe("approved");
     expect(approvedDoc?.archivalDeadline).toBeUndefined();
 
     expect(
-      await b.status(ctx.tMaker, first.bookingId, { status: "Pending" }),
+      await b.status(ctx.tMaker, first.bookingId, { status: "pending" }),
     ).toMatchObject({ from: "approved", to: "pending" });
     expect(
       (await b.status(ctx.tMaker, first.bookingId, { makerId: null })).changed,
@@ -1676,7 +1668,10 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       "Form booking",
       start + 2 * HOUR_MS,
       start + 3 * HOUR_MS,
-      { occurrenceId: formOccId, formResponses: { meal: "veg" } },
+      {
+        occurrenceId: formOccId,
+        formResponses: JSON.stringify({ meal: "veg" }),
+      },
     );
     expect(formBooking.registrationStatus).toBe("registered");
     const formDocs = await ctx.t.run(async (c) => ({
@@ -1766,7 +1761,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     await b.pay(job.bookingId, job.totalCents, "prepay-complete-1");
     await b.assign(job.bookingId);
     expect(
-      (await b.status(ctx.tMaker, job.bookingId, { status: "Approved" })).to,
+      (await b.status(ctx.tMaker, job.bookingId, { status: "approved" })).to,
     ).toBe("approved");
     expect((await b.go(ctx.tMaker, job.bookingId, "completed")).to).toBe(
       "paid",
@@ -1780,10 +1775,10 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     const second = await b.fab(ctx.tHarley, "Guard job", start + 2 * HOUR_MS);
     await b.assign(second.bookingId);
     await expect(
-      b.status(frank.t, second.bookingId, { status: "Approved" }),
+      b.status(frank.t, second.bookingId, { status: "approved" }),
     ).rejects.toThrow(/makerAssigned|guard-failed/);
     expect(
-      (await b.status(shop.dana.t, second.bookingId, { status: "Approved" }))
+      (await b.status(shop.dana.t, second.bookingId, { status: "approved" }))
         .to,
     ).toBe("approved");
 
@@ -1794,7 +1789,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     );
     await b.assign(third.bookingId);
     expect(
-      (await b.status(alex.t, third.bookingId, { status: "Approved" })).to,
+      (await b.status(alex.t, third.bookingId, { status: "approved" })).to,
     ).toBe("approved");
     await flushScheduledFunctions(ctx.t);
   });

@@ -8,7 +8,6 @@ import {
   listBookingDocsByOccurrence,
   listBookingDocsByOrg,
   listBookingLineDocsByOrgWindow,
-  listOpenPaymentIntentsForOrg,
   listUnverifiedPaymentDocsForOrg,
 } from "../../bookings/service";
 import {
@@ -26,8 +25,6 @@ import { getWebhookDeliveryFailureProjection } from "../../webhooks/service";
 type ReadCtx = Pick<QueryCtx, "db">;
 
 const SECTION_LIMIT = 25;
-const EXPIRING_WINDOW_MS = 10 * 60 * 1000;
-const EXPIRING_SCAN_LIMIT = 500;
 const SCAN_LIMIT = 200;
 const NOTIFICATION_SCAN_LIMIT = 100;
 // Booking lines and occurrences can span 31 days; scan that far back so
@@ -182,42 +179,6 @@ async function loadPendingApprovals(
     };
   });
   return { items, truncated: scan.truncated };
-}
-
-async function loadExpiringIntents(
-  ctx: ReadCtx,
-  organizationId: Id<"organizations">,
-  now: number,
-) {
-  const scan = await listOpenPaymentIntentsForOrg(ctx, {
-    organizationId,
-    limit: EXPIRING_SCAN_LIMIT + 1,
-  });
-  const { rows: openIntents, truncated: expiringScanCapped } =
-    sliceLookaheadPage(scan, EXPIRING_SCAN_LIMIT);
-  const soonExpiringCandidates = openIntents
-    .filter((intent) => intent.expiresAt <= now + EXPIRING_WINDOW_MS)
-    .sort((a, b) => a.expiresAt - b.expiresAt);
-  const { rows: soonExpiring, truncated: expiringCandidatesTruncated } =
-    sliceLookaheadPage(soonExpiringCandidates, SECTION_LIMIT);
-  const items = await mapSequential(soonExpiring, async (intent) => {
-    const booking = await getBookingById(ctx, {
-      bookingId: intent.bookingId,
-      organizationId,
-    });
-    return {
-      intentId: intent._id,
-      bookingId: intent.bookingId,
-      bookingTitle: booking?.title ?? "Unknown booking",
-      amountCents: intent.amountCents,
-      expiresAt: intent.expiresAt,
-      provider: intent.provider,
-    };
-  });
-  return {
-    items,
-    truncated: expiringScanCapped || expiringCandidatesTruncated,
-  };
 }
 
 async function loadTodaySchedule(
@@ -392,7 +353,6 @@ export async function getStaffInbox(
     organizationId,
     profileName,
   );
-  const expiringIntents = await loadExpiringIntents(ctx, organizationId, now);
   const todaySchedule = await loadTodaySchedule(
     ctx,
     organizationId,
@@ -406,7 +366,6 @@ export async function getStaffInbox(
     decisions: decisions.items,
     moneyToVerify: moneyToVerify.items,
     pendingApprovals: pendingApprovals.items,
-    expiringIntents: expiringIntents.items,
     deliveryFailures: deliveryFailures.deliveryFailures,
     filesAttention: filesAttention.filesAttention,
     todaySchedule: todaySchedule.todaySchedule,
@@ -414,7 +373,6 @@ export async function getStaffInbox(
       decisions: decisions.truncated,
       moneyToVerify: moneyToVerify.truncated,
       pendingApprovals: pendingApprovals.truncated,
-      expiringIntents: expiringIntents.truncated,
       todaySchedule: todaySchedule.truncated,
       deliveryFailures: deliveryFailures.truncated,
       filesAttention: filesAttention.truncated,

@@ -85,11 +85,6 @@ const myProfile = (a: TestActor, orgId?: Id<"organizations">) =>
     api.identity.profiles.getMyProfile,
     orgId ? { organizationId: orgId } : {},
   );
-const myRole = (a: TestActor, orgId?: Id<"organizations">) =>
-  a.query(
-    api.identity.profiles.getMyRole,
-    orgId ? { organizationId: orgId } : {},
-  );
 const getOrg = (a: TestActor, orgId?: Id<"organizations">) =>
   a.query(
     api.identity.organizations.getOrganization,
@@ -127,7 +122,6 @@ describe("Phase 7.2 identity gap coverage", () => {
     });
     expect(defProf).toMatchObject({
       orgRole: "member",
-      role: "client",
       defaultOrganizationId: orgA,
     });
     expect(defProf.memberships).toHaveLength(2);
@@ -139,15 +133,12 @@ describe("Phase 7.2 identity gap coverage", () => {
       role: "staff",
       organizationSlug: "default-org-b",
     });
-    expect(await myRole(ctx.tHarley)).toBe("client");
-    expect(await myRole(ctx.tHarley, orgB)).toBe("maker");
     expect(await getOrg(ctx.tHarley)).toMatchObject({ _id: orgA });
 
     const expProf = await myProfile(ctx.tHarley, orgB);
     expect(expProf.organization?._id).toBe(orgB);
     expect(expProf).toMatchObject({
       orgRole: "staff",
-      role: "maker",
       defaultOrganizationId: orgB,
     });
     expect(await getOrg(ctx.tHarley, orgB)).toMatchObject({
@@ -173,21 +164,11 @@ describe("Phase 7.2 identity gap coverage", () => {
       orgRole: null,
       defaultOrganizationId: null,
       memberships: [],
-      role: "client",
     });
     await expect(getOrg(lonely.t)).rejects.toThrow(/Organization required/);
     await expect(
       lonely.t.query(api.bookings.bookings.listBookings, {}),
     ).rejects.toThrow(/Organization required/);
-
-    const makerNoOrg = await createBaUser(
-      ctx,
-      "maker-no-org",
-      "Maker No Org",
-      "makernoorg@example.test",
-      ["org.create"],
-    );
-    expect(await myRole(makerNoOrg.t)).toBe("maker");
   });
 
   test("listAssignableStaff is staff-only and excludes non-staff and suspended members", async () => {
@@ -327,7 +308,7 @@ describe("Phase 7.2 identity gap coverage", () => {
     expect(after.mems).toHaveLength(1);
   });
 
-  test("legacy role derivation prioritizes platform privileges over member org role", async () => {
+  test("platform privileges do not alter the org role DTO", async () => {
     const ctx = await setupUsers();
     const orgId = await createOrg(ctx, "Privilege Role Lab");
     const admin = await createBaUser(
@@ -360,11 +341,10 @@ describe("Phase 7.2 identity gap coverage", () => {
     );
     expect(await myProfile(admin.t, orgId)).toMatchObject({
       orgRole: "member",
-      role: "admin",
+      platformAdmin: true,
     });
     expect(await myProfile(creator.t, orgId)).toMatchObject({
       orgRole: "member",
-      role: "maker",
     });
   });
 });

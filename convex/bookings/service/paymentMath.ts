@@ -1,21 +1,14 @@
 // Shared bookings payment helpers: pure ledger/refund sums, streaming booking
 
 import { ConvexError } from "convex/values";
-import { providerExternalRef } from "../../../shared/paymentProvider";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { assertEpochMs } from "../../lib/invariants";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type PaymentLedgerRow = Pick<
   Doc<"payments">,
   "status" | "kind" | "amountCents"
 >;
-type PaymentIntentReservationRow = Pick<
-  Doc<"paymentIntents">,
-  "_id" | "organizationId" | "status" | "expiresAt" | "amountCents"
->;
-export const PAYMENT_INTENT_PROVIDER_PREFIXES = ["manual", "stub"] as const;
 export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
 export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
 export function resolvePaymentScanLimit(limit: number | undefined): number {
@@ -44,34 +37,6 @@ export function sumCommittedPayments(
     return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
   }, 0);
 }
-export function sumReservedIntentCents(
-  intents: ReadonlyArray<PaymentIntentReservationRow>,
-  args: {
-    now: number;
-    organizationId?: Id<"organizations">;
-    excludeIntentId?: Id<"paymentIntents">;
-  },
-): number {
-  let total = 0;
-  for (const intent of intents) {
-    if (intent.status !== "requiresAction") continue;
-    if (intent.expiresAt <= args.now) continue;
-    if (
-      args.organizationId !== undefined &&
-      intent.organizationId !== args.organizationId
-    ) {
-      continue;
-    }
-    if (
-      args.excludeIntentId !== undefined &&
-      intent._id === args.excludeIntentId
-    ) {
-      continue;
-    }
-    total += intent.amountCents;
-  }
-  return total;
-}
 function assertLedgerAmountCents(value: number, label: string): bigint {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new ConvexError(
@@ -94,11 +59,6 @@ export interface StreamPaymentsByBookingArgs {
   /** When provided, only rows in this organization reach the visitor. */
   organizationId?: Id<"organizations">;
 }
-export interface StreamPaymentIntentsByBookingArgs {
-  bookingId: Id<"bookings">;
-  /** When provided, only rows in this organization reach the visitor. */
-  organizationId?: Id<"organizations">;
-}
 export async function streamPaymentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -106,24 +66,6 @@ export async function streamPaymentsByBooking(
 ): Promise<void> {
   for await (const row of ctx.db
     .query("payments")
-    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-    .order("asc")) {
-    if (
-      args.organizationId !== undefined &&
-      row.organizationId !== args.organizationId
-    ) {
-      continue;
-    }
-    if (visit(row) === false) return;
-  }
-}
-export async function streamPaymentIntentsByBooking(
-  ctx: DbCtx,
-  args: StreamPaymentIntentsByBookingArgs,
-  visit: (row: Doc<"paymentIntents">) => boolean | undefined,
-): Promise<void> {
-  for await (const row of ctx.db
-    .query("paymentIntents")
     .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
     .order("asc")) {
     if (
@@ -213,37 +155,6 @@ export async function scanBookingPaymentLedger(
     latestRecordedPayment,
   };
 }
-export async function sumReservedIntentCentsByBooking(
-  ctx: DbCtx,
-  args: {
-    bookingId: Id<"bookings">;
-    organizationId?: Id<"organizations">;
-    now?: number;
-    excludeIntentId?: Id<"paymentIntents">;
-  },
-): Promise<number> {
-  const now = assertEpochMs(args.now ?? Date.now(), "now");
-  let total = 0n;
-  await streamPaymentIntentsByBooking(
-    ctx,
-    {
-      bookingId: args.bookingId,
-      ...(args.organizationId !== undefined
-        ? { organizationId: args.organizationId }
-        : {}),
-    },
-    (row) => {
-      if (row.status !== "requiresAction" || row.expiresAt <= now) return;
-      if (
-        args.excludeIntentId !== undefined &&
-        row._id === args.excludeIntentId
-      )
-        return;
-      total += assertLedgerAmountCents(row.amountCents, "amountCents");
-    },
-  );
-  return bigintToSafeCents(total, "Reserved payment intent total");
-}
 export interface BookingRefundGuardScan {
   alreadyRefundedCents: number;
   recordedRefundCount: number;
@@ -322,71 +233,4 @@ export async function scanBookingRefundGuard(
     partialCandidateCount,
     partialReplayMatch,
   };
-}
-export function isPaymentIntentExpired(
-  intent: Pick<Doc<"paymentIntents">, "status" | "expiresAt">,
-  now: number = Date.now(),
-): boolean {
-  return intent.status === "requiresAction" && intent.expiresAt <= now;
-}
-export function paymentIntentReferenceMatches(
-  intent: Pick<Doc<"paymentIntents">, "_id" | "provider" | "externalRef">,
-  reference: string,
-): boolean {
-  return (
-    intent.externalRef === reference ||
-    providerExternalRef(intent.provider, intent._id) === reference
-  );
-}
-export function parseProviderPaymentIntentReference(reference: string): {
-  prefix: (typeof PAYMENT_INTENT_PROVIDER_PREFIXES)[number];
-  rawId: string;
-} | null {
-  for (const prefix of PAYMENT_INTENT_PROVIDER_PREFIXES) {
-    const head = `${prefix}:`;
-    if (reference.startsWith(head)) {
-      return { prefix, rawId: reference.slice(head.length) };
-    }
-  }
-  return null;
-}
-/** Direct payment recording must not consume a provider intent's reserved external reference; settlement passes the matching allowed intent id. */
-export async function assertReferenceNotReservedByIntent(
-  ctx: DbCtx,
-  args: {
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-    reference: string;
-    allowedIntentId?: Id<"paymentIntents">;
-  },
-): Promise<void> {
-  const state = { reservedMatch: false };
-  await streamPaymentIntentsByBooking(
-    ctx,
-    { bookingId: args.bookingId, organizationId: args.organizationId },
-    (intent) => {
-      if (intent._id === args.allowedIntentId) return undefined;
-      if (paymentIntentReferenceMatches(intent, args.reference)) {
-        state.reservedMatch = true;
-        return false;
-      }
-      return undefined;
-    },
-  );
-  if (state.reservedMatch) {
-    throw new ConvexError(
-      "Payment reference matches a reserved payment intent reference",
-    );
-  }
-  const parsed = parseProviderPaymentIntentReference(args.reference);
-  if (!parsed) return;
-  const intentId = ctx.db.normalizeId("paymentIntents", parsed.rawId);
-  if (!intentId || intentId === args.allowedIntentId) return;
-  const intent = await ctx.db.get("paymentIntents", intentId);
-  if (!intent || intent.organizationId !== args.organizationId) return;
-  if (paymentIntentReferenceMatches(intent, args.reference)) {
-    throw new ConvexError(
-      "Payment reference matches a reserved payment intent reference",
-    );
-  }
 }

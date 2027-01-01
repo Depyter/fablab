@@ -37,9 +37,8 @@ const RATE_LIMITS = {
   transferRegistration: tokenBucket(20, 5),
   checkInByCode: tokenBucket(60, 20),
   submitFeedback: tokenBucket(20, 5),
-  // Comms product and provider payments.
+  // Comms product.
   sendAnnouncement: tokenBucket(30, 20),
-  createPaymentIntent: tokenBucket(60, 20),
   setMyNotificationPreferences: tokenBucket(30, 10),
   rotateWebhookSecret: tokenBucket(10, 5),
   webhookEndpointWrite: tokenBucket(20, 10),

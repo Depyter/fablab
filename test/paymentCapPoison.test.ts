@@ -1,25 +1,16 @@
 import { describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
 import { MAX_BOOKING_CHILD_ROWS } from "../convex/bookings/service/bookingsManage";
 import { transitionBooking } from "../convex/bookings/service/lifecycle";
 import { updateBookingLinePricing } from "../convex/bookings/service/lines";
 import {
-  assertReferenceNotReservedByIntent,
-  listOpenPaymentIntentsForOrg,
-  listPaymentIntentDocsByBooking,
-  reservedIntentCents,
-} from "../convex/bookings/service/paymentIntents";
-import {
   MAX_PAYMENT_SCAN_LIMIT,
   resolvePaymentScanLimit,
   scanBookingPaymentLedger,
-  streamPaymentIntentsByBooking,
   streamPaymentsByBooking,
   sumCommittedPaymentsByBooking,
   sumRecordedPaymentsByBooking,
-  sumReservedIntentCentsByBooking,
 } from "../convex/bookings/service/paymentMath";
 import {
   confirmPayment,
@@ -31,7 +22,7 @@ import {
   voidPayment,
 } from "../convex/bookings/service/payments";
 import { getBookingDetailsForViewer } from "../convex/bookings/service/queries";
-import { addMember, insertBooking, insertOrg } from "./fixtures";
+import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
@@ -84,22 +75,6 @@ const insertPayment = (
     proofFileIds: [],
   });
 
-const insertIntent = (
-  c: { db: Db },
-  args: {
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-    amountCents: number;
-    status: Doc<"paymentIntents">["status"];
-    createdBy: Id<"userProfile">;
-    expiresAt: number;
-  },
-) =>
-  c.db.insert("paymentIntents", {
-    ...args,
-    provider: "manual",
-  });
-
 async function seedPoisonPayments(
   c: { db: Db },
   args: {
@@ -126,28 +101,6 @@ async function seedPoisonPayments(
     if (!isVoid) unverifiedCents += 1;
   }
   return unverifiedCents;
-}
-
-async function seedPoisonIntents(
-  c: { db: Db },
-  args: {
-    organizationId: Id<"organizations">;
-    bookingId: Id<"bookings">;
-    createdBy: Id<"userProfile">;
-    expiresAt: number;
-  },
-) {
-  const terminalStatuses = ["cancelled", "failed", "succeeded"] as const;
-  for (let i = 0; i < POISON_ROWS; i += 1) {
-    await insertIntent(c, {
-      organizationId: args.organizationId,
-      bookingId: args.bookingId,
-      amountCents: 999_999,
-      status: terminalStatuses[i % terminalStatuses.length] ?? "cancelled",
-      createdBy: args.createdBy,
-      expiresAt: args.expiresAt,
-    });
-  }
 }
 
 describe("payment scan limit caps", () => {
@@ -406,155 +359,6 @@ describe("payment aggregate cap poison resistance", () => {
     });
   }, 60_000);
 
-  test("1001 terminal payment intents do not brick reserved calc, record, settle, or intent creation", async () => {
-    const ctx = await setupUsers();
-    const { organizationId, bookingId } = await insertOrgAndBooking(ctx, {
-      slug: "payment-cap-poison-c",
-      totalCents: 10_000,
-      title: "Cap poison booking C",
-    });
-    const now = Date.now();
-    await addMember(ctx, organizationId, ctx.harleyId, "member");
-
-    const seed = await ctx.t.run(async (c) => {
-      await seedPoisonIntents(c, {
-        organizationId,
-        bookingId,
-        createdBy: ctx.harleyId,
-        expiresAt: now + 60_000,
-      });
-      const openReservedId = await insertIntent(c, {
-        organizationId,
-        bookingId,
-        amountCents: 700,
-        status: "requiresAction",
-        createdBy: ctx.harleyId,
-        expiresAt: now + 60_000,
-      });
-      await insertIntent(c, {
-        organizationId,
-        bookingId,
-        amountCents: 8888,
-        status: "requiresAction",
-        createdBy: ctx.harleyId,
-        expiresAt: now - 1000,
-      });
-      const settleTargetId = await insertIntent(c, {
-        organizationId,
-        bookingId,
-        amountCents: 600,
-        status: "requiresAction",
-        createdBy: ctx.harleyId,
-        expiresAt: now + 60_000,
-      });
-      return { openReservedId, settleTargetId };
-    });
-
-    const streamed = await ctx.t.run(async (c) => {
-      let intentCount = 0;
-      await streamPaymentIntentsByBooking(c, { bookingId }, () => {
-        intentCount += 1;
-      });
-      return {
-        intentCount,
-        reserved: await reservedIntentCents(c, {
-          organizationId,
-          bookingId,
-          now,
-        }),
-        reservedExcludingSettle: await sumReservedIntentCentsByBooking(c, {
-          bookingId,
-          organizationId,
-          now,
-          excludeIntentId: seed.settleTargetId,
-        }),
-        openAtMax: await listOpenPaymentIntentsForOrg(c, {
-          organizationId,
-          limit: MAX_PAYMENT_SCAN_LIMIT,
-        }),
-      };
-    });
-    expect(streamed.intentCount).toBe(POISON_ROWS + 3);
-    expect(streamed.reserved).toBe(1300);
-    expect(streamed.reservedExcludingSettle).toBe(700);
-    expect(streamed.openAtMax).toHaveLength(3);
-    await expect(
-      ctx.t.run((c) =>
-        listOpenPaymentIntentsForOrg(c, {
-          organizationId,
-          limit: MAX_PAYMENT_SCAN_LIMIT + 1,
-        }),
-      ),
-    ).rejects.toThrow(/limit must be at most 10000/);
-
-    await expect(
-      ctx.t.run((c) =>
-        assertReferenceNotReservedByIntent(c, {
-          organizationId,
-          bookingId,
-          reference: `manual:${seed.settleTargetId}`,
-        }),
-      ),
-    ).rejects.toThrow(/matches a reserved payment intent reference/);
-    await expect(
-      ctx.t.run((c) =>
-        assertReferenceNotReservedByIntent(c, {
-          organizationId,
-          bookingId,
-          reference: `manual:${seed.settleTargetId}`,
-          allowedIntentId: seed.settleTargetId,
-        }),
-      ),
-    ).resolves.toBeNull();
-    await expect(
-      ctx.t.run((c) =>
-        assertReferenceNotReservedByIntent(c, {
-          organizationId,
-          bookingId,
-          reference: "participant-plain-ref",
-        }),
-      ),
-    ).resolves.toBeNull();
-
-    const submitted = await ctx.tHarley.mutation(
-      api.bookings.payments.recordPayment,
-      {
-        organizationId,
-        bookingId,
-        amountCents: 1000,
-        mode: "gcash",
-        reference: "intent-poison-participant-1",
-      },
-    );
-    expect(submitted.paymentStatus).toBe("unverified");
-    expect(submitted.totalPaidCents).toBe(0);
-
-    const settled = await ctx.t.mutation(
-      internal.bookings.paymentIntents.settlePaymentIntent,
-      { intentId: seed.settleTargetId },
-    );
-    expect(settled.status).toBe("succeeded");
-    expect(settled.totalPaidCents).toBe(600);
-    expect(
-      await ctx.t.run((c) => c.db.get("payments", settled.paymentId)),
-    ).toMatchObject({
-      amountCents: 600,
-      status: "recorded",
-      paymentIntentId: seed.settleTargetId,
-    });
-
-    const created = await ctx.tHarley.mutation(
-      api.bookings.paymentIntents.createPaymentIntent,
-      { organizationId, bookingId, amountCents: 100, provider: "stub" },
-    );
-    expect(created.status).toBe("requiresAction");
-    expect(
-      await ctx.t.run((c) =>
-        reservedIntentCents(c, { organizationId, bookingId }),
-      ),
-    ).toBe(800);
-  }, 60_000);
-
   test("lifecycle paid gate and prepaid auto-advance survive 1001 void/unverified payments", async () => {
     const ctx = await setupUsers();
     const { organizationId, bookingId } = await insertOrgAndBooking(ctx, {
@@ -622,14 +426,13 @@ describe("payment aggregate cap poison resistance", () => {
     expect((await getBooking(ctx, bookingId))?.status).toBe("paid");
   }, 60_000);
 
-  test("line pricing recompute streams past 1001 void/unverified payments and 1001 terminal intents", async () => {
+  test("line pricing recompute streams past 1001 void/unverified payments", async () => {
     const ctx = await setupUsers();
     const { organizationId, bookingId } = await insertOrgAndBooking(ctx, {
       slug: "payment-cap-poison-e",
       totalCents: 5000,
       title: "Cap poison booking E",
     });
-    const now = Date.now();
 
     const seed = await ctx.t.run(async (c) => {
       const nowInTx = Date.now();
@@ -648,28 +451,6 @@ describe("payment aggregate cap poison resistance", () => {
         reference: "poison-e-recorded",
         status: "recorded",
         recordedBy: ctx.harleyId,
-      });
-      await seedPoisonIntents(c, {
-        organizationId,
-        bookingId,
-        createdBy: ctx.harleyId,
-        expiresAt: nowInTx + 60_000,
-      });
-      await insertIntent(c, {
-        organizationId,
-        bookingId,
-        amountCents: 700,
-        status: "requiresAction",
-        createdBy: ctx.harleyId,
-        expiresAt: nowInTx + 60_000,
-      });
-      await insertIntent(c, {
-        organizationId,
-        bookingId,
-        amountCents: 8888,
-        status: "requiresAction",
-        createdBy: ctx.harleyId,
-        expiresAt: nowInTx - 1000,
       });
       const lineId = await c.db.insert("bookingLines", {
         organizationId,
@@ -697,26 +478,16 @@ describe("payment aggregate cap poison resistance", () => {
         organizationId,
         bookingId,
       }),
-      intentsFirst: await listPaymentIntentDocsByBooking(c, {
-        organizationId,
-        bookingId,
-      }),
     }));
     expect(boundedCheck.paymentsFirst).toHaveLength(MAX_BOOKING_CHILD_ROWS);
-    expect(boundedCheck.intentsFirst).toHaveLength(MAX_BOOKING_CHILD_ROWS);
     expect(
-      await ctx.t.run(async (c) => ({
-        committed: await sumCommittedPaymentsByBooking(c, {
+      await ctx.t.run((c) =>
+        sumCommittedPaymentsByBooking(c, {
           bookingId,
           organizationId,
         }),
-        reserved: await sumReservedIntentCentsByBooking(c, {
-          bookingId,
-          organizationId,
-          now,
-        }),
-      })),
-    ).toEqual({ committed: 2000, reserved: 700 });
+      ),
+    ).toBe(2000);
 
     const repriced = await ctx.t.run((c) =>
       updateBookingLinePricing(c, {

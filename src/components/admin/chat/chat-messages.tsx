@@ -14,9 +14,9 @@ import { cn } from "@/lib/utils";
 import {
   fileExtension,
   formatDayDivider,
-  formatLegacyRole,
   formatMessageTime,
-  legacyRoleBadgeVariant,
+  formatOrgRole,
+  roleBadgeVariant,
 } from "./chat-utils";
 import type { ChatMessageDto } from "./types";
 
@@ -206,9 +206,9 @@ export function ChatMessages({
                           you
                         </span>
                       ) : null}
-                      {m.senderRole ? (
-                        <Badge variant={legacyRoleBadgeVariant(m.senderRole)}>
-                          {formatLegacyRole(m.senderRole)}
+                      {m.senderOrgRole ? (
+                        <Badge variant={roleBadgeVariant(m.senderOrgRole)}>
+                          {formatOrgRole(m.senderOrgRole)}
                         </Badge>
                       ) : null}
                       <time

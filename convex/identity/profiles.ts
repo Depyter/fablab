@@ -5,7 +5,6 @@ import {
   applyProfileBanState as applyProfileBanStateService,
   continueAutoJoinProfileOrganizations as continueAutoJoinProfileOrganizationsService,
   getMyProfile as getMyProfileService,
-  getMyRole as getMyRoleService,
   getProfileByUserId,
   liftExpiredBan as liftExpiredBanService,
   requestBanUser as requestBanUserService,
@@ -90,10 +89,6 @@ export const syncAuthUserName = internalMutation({
 export const getMyProfile = authzQuery({
   args: {},
   handler: async (ctx) => await getMyProfileService(ctx, { actor: ctx.actor }),
-});
-export const getMyRole = authzQuery({
-  args: {},
-  handler: (ctx) => getMyRoleService(ctx.actor),
 });
 export const updateMyProfile = authzMutation({
   rateLimit: "updateMyProfile",

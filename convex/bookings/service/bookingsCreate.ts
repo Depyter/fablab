@@ -114,7 +114,7 @@ export interface CreateBookingFromServiceArgs {
   materialIds?: Array<Id<"catalogMaterials">>;
   pricing: string;
   fileIds?: Array<Id<"fileRecords">>;
-  formResponses?: string | Record<string, unknown>;
+  formResponses?: string;
   booking: { startTime: number; endTime: number; date?: number };
   occurrenceId?: Id<"occurrences">;
   clientRequestId?: string;
@@ -187,22 +187,15 @@ async function resolveClientRequestBooking(
     )
     .first();
   if (exact) return exact;
-  const rows = await ctx.db
+  const collision = await ctx.db
     .query("bookings")
     .withIndex("by_org_client_request", (q) =>
       q
         .eq("organizationId", organizationId)
         .eq("clientRequestId", clientRequestId),
     )
-    .take(20);
-  const legacy = rows.find((row) => row.createdByProfileId === undefined);
-  if (legacy) {
-    if (legacy.participantProfileId !== actorProfileId) {
-      fail("clientRequestId is already used by another booking");
-    }
-    return legacy;
-  }
-  if (rows.length > 0) {
+    .take(1);
+  if (collision.length > 0) {
     fail("clientRequestId is already used by another booking");
   }
   return null;
@@ -957,24 +950,6 @@ export async function createBooking(
     moderationTexts: { title, description, notes, formResponses },
   });
 }
-function normalizeServiceFormResponses(raw: unknown): string | undefined {
-  if (typeof raw === "string") {
-    return normalizeBoundedText(
-      raw,
-      "formResponses",
-      MODERATION_LIMITS.maxFormResponsesLength,
-    );
-  }
-  if (raw === undefined) return undefined;
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    fail("formResponses must be a string or JSON object");
-  }
-  return normalizeBoundedText(
-    JSON.stringify(raw),
-    "formResponses",
-    MODERATION_LIMITS.maxFormResponsesLength,
-  );
-}
 async function loadServiceMaterialDocs(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -1348,7 +1323,14 @@ export async function createBookingFromService(
     MODERATION_LIMITS.maxNotesLength,
   );
   const clientRequestId = args.clientRequestId?.trim() || undefined;
-  const formResponses = normalizeServiceFormResponses(args.formResponses);
+  const formResponses =
+    args.formResponses !== undefined
+      ? normalizeBoundedText(
+          args.formResponses,
+          "formResponses",
+          MODERATION_LIMITS.maxFormResponsesLength,
+        )
+      : undefined;
   const deduped = await resolveDedupedClientRequest(
     ctx,
     orgId,

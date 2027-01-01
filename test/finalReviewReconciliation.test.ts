@@ -1,5 +1,4 @@
 import { describe, expect, test } from "vitest";
-import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
   confirmPayment,
@@ -7,7 +6,7 @@ import {
   refundPayment,
   voidPayment,
 } from "../convex/bookings/service/payments";
-import { addMember, insertBooking, insertOrg } from "./fixtures";
+import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers, type TestSetup } from "./helper";
 
 type OrgId = Id<"organizations">;
@@ -164,33 +163,6 @@ describe("final review reconciliation regressions", () => {
     );
     expect(marked.totalPaidCents).toBe(500);
     expect(await getPaid(ctx, paidB)).toBe(500);
-
-    // createPaymentIntent committed-balance guard ignores foreign-org rows
-    const intentB = await mkB(
-      "Cross-org payment intent",
-      1_000,
-      600,
-      "approved",
-    );
-    await addMember(ctx, orgA, ctx.harleyId, "member");
-    await pay(ctx, orgA, intentB, 600, "recorded", "cross-intent-owned-rec");
-    await pay(ctx, orgB, intentB, 600, "recorded", "cross-intent-for-rec");
-    await expect(
-      ctx.tHarley.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        organizationId: orgA,
-        bookingId: intentB,
-        amountCents: 500,
-        provider: "stub",
-      }),
-    ).rejects.toThrow(/remaining|exceed|balance/i);
-    await expect(
-      ctx.tHarley.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        organizationId: orgA,
-        bookingId: intentB,
-        amountCents: 400,
-        provider: "stub",
-      }),
-    ).resolves.toMatchObject({ status: "requiresAction" });
   });
 
   test("remaining daily crons avoid minute 0 and wire expected internal targets", async () => {

@@ -533,7 +533,6 @@ export default defineSchema({
   payments: defineTable({
     organizationId: v.id("organizations"),
     bookingId: v.id("bookings"),
-    paymentIntentId: v.optional(v.id("paymentIntents")),
     kind: v.union(v.literal("payment"), v.literal("refund")),
     relatedPaymentId: v.optional(v.id("payments")),
     amountCents: v.number(),
@@ -559,8 +558,7 @@ export default defineSchema({
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org", ["organizationId"])
     .index("by_org_mode_reference", ["organizationId", "mode", "reference"])
-    .index("by_org_status_kind", ["organizationId", "status", "kind"])
-    .index("by_payment_intent", ["paymentIntentId"]),
+    .index("by_org_status_kind", ["organizationId", "status", "kind"]),
 
   userProfile: defineTable({
     userId: v.string(),
@@ -865,24 +863,4 @@ export default defineSchema({
     .index("by_target_status", ["targetType", "targetId", "status"])
     // Needed for retention purge ordered by creation time rather than nextAttemptAt.
     .index("by_status", ["status"]),
-
-  paymentIntents: defineTable({
-    organizationId: v.id("organizations"),
-    bookingId: v.id("bookings"),
-    provider: v.union(v.literal("manual"), v.literal("stub")),
-    amountCents: v.number(),
-    status: v.union(
-      v.literal("requiresAction"),
-      v.literal("succeeded"),
-      v.literal("failed"),
-      v.literal("cancelled"),
-    ),
-    externalRef: v.optional(v.string()),
-    createdBy: v.id("userProfile"),
-    expiresAt: v.number(),
-    settledPaymentId: v.optional(v.id("payments")),
-    lastError: v.optional(v.string()),
-  })
-    .index("by_booking", ["bookingId"])
-    .index("by_org_status", ["organizationId", "status"]),
 });

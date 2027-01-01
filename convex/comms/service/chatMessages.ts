@@ -25,10 +25,6 @@ import {
   requireOrganization,
   requirePolicy,
 } from "../../lib/authz";
-import {
-  type DisplayLegacyRole,
-  displayLegacyRoleFor,
-} from "../../lib/displayRole";
 import { resolveScanLimit } from "../../lib/invariants";
 import {
   assertModerationStatus,
@@ -60,7 +56,7 @@ const MAX_MESSAGE_CONTENT_LENGTH = 4000;
 
 type MessageDtoCache = {
   profiles: Map<Id<"userProfile">, Doc<"userProfile"> | null>;
-  roles: Map<Id<"userProfile">, DisplayLegacyRole>;
+  roles: Map<Id<"userProfile">, Doc<"memberships">["role"] | null>;
   picUrls: Map<Id<"userProfile">, string | null>;
   files: Map<Id<"fileRecords">, Awaited<ReturnType<typeof resolveFileRef>>>;
 };
@@ -89,12 +85,12 @@ async function loadProfileCached(
   return profile;
 }
 
-async function senderRoleCached(
+async function senderOrgRoleCached(
   ctx: Pick<MessageDtoContext, "db">,
   organizationId: Id<"organizations">,
   cache: MessageDtoCache,
   profile: Doc<"userProfile">,
-): Promise<DisplayLegacyRole> {
+): Promise<Doc<"memberships">["role"] | null> {
   const cached = cache.roles.get(profile._id);
   if (cached !== undefined) return cached;
   const membership = await getMembershipForOrgUser(
@@ -102,10 +98,7 @@ async function senderRoleCached(
     organizationId,
     profile._id,
   );
-  const role = displayLegacyRoleFor(
-    membership?.role ?? null,
-    profile.privileges,
-  );
+  const role = membership?.role ?? null;
   cache.roles.set(profile._id, role);
   return role;
 }
@@ -164,7 +157,7 @@ async function buildMessageDto(
 ) {
   const hidden = !isModerationVisible(message.moderationStatus);
   let sender = "System";
-  let senderRole: DisplayLegacyRole | null = null;
+  let senderOrgRole: Doc<"memberships">["role"] | null = null;
   let senderProfilePicUrl: string | null = null;
   if (message.senderKind === "user" && message.senderProfileId) {
     const profile = await loadProfileCached(
@@ -174,7 +167,12 @@ async function buildMessageDto(
     );
     if (profile) {
       sender = profile.name;
-      senderRole = await senderRoleCached(ctx, organizationId, cache, profile);
+      senderOrgRole = await senderOrgRoleCached(
+        ctx,
+        organizationId,
+        cache,
+        profile,
+      );
       senderProfilePicUrl = await senderPicUrlCached(ctx, cache, profile);
     } else {
       sender = "Unknown";
@@ -223,7 +221,7 @@ async function buildMessageDto(
     senderProfileId: message.senderProfileId ?? null,
     sender,
     senderName: sender,
-    senderRole,
+    senderOrgRole,
     senderProfilePicUrl,
     content: hidden ? "" : message.content,
     moderationStatus: moderationStatusForViewer(viewer, message),
@@ -501,7 +499,6 @@ interface MessageModerationTransitionArgs {
   moderationStatus: ModerationStatus;
   moderationCategory?: string | undefined;
   organizationId?: Id<"organizations">;
-  enforceLegacyDowngradeGuards: boolean;
   hasTaskPointerOverride?: boolean;
   moderationTaskId?: Id<"moderationTasks"> | undefined;
   clearTaskPointerOnStatusChange?: boolean;
@@ -521,17 +518,6 @@ async function applyMessageModerationTransition(
   }
   assertModerationStatus(args.moderationStatus);
   const currentStatus = message.moderationStatus;
-  if (args.enforceLegacyDowngradeGuards) {
-    if (currentStatus === "flagged" && args.moderationStatus !== "flagged") {
-      return false;
-    }
-    if (
-      currentStatus === "failed" &&
-      (args.moderationStatus === "clean" || args.moderationStatus === "pending")
-    ) {
-      return false;
-    }
-  }
   if (currentStatus !== undefined && currentStatus !== args.moderationStatus) {
     assertModerationTransition(currentStatus, args.moderationStatus);
   }
@@ -568,7 +554,6 @@ export async function applyMessageModerationState(
     moderationStatus: args.moderationStatus,
     moderationCategory: args.moderationCategory,
     organizationId: args.organizationId,
-    enforceLegacyDowngradeGuards: false,
     hasTaskPointerOverride: Object.hasOwn(args, "moderationTaskId"),
     moderationTaskId: args.moderationTaskId,
   });
@@ -603,7 +588,6 @@ export async function applyMessageModeration(
     messageId: args.messageId,
     moderationStatus: args.status,
     moderationCategory: args.category,
-    enforceLegacyDowngradeGuards: true,
     clearTaskPointerOnStatusChange: true,
   });
 }

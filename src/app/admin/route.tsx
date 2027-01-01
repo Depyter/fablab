@@ -237,14 +237,13 @@ function AdminLayout() {
       />
     );
   }
-  const roleCaption = (profile.orgRole ?? profile.role).toUpperCase();
+  const roleCaption = (profile.orgRole ?? "member").toUpperCase();
   const inbox = inboxQuery.data;
   const todayBadge = formatBadgeCount(
     inbox
       ? inbox.decisions.length +
           inbox.moneyToVerify.length +
-          inbox.pendingApprovals.length +
-          inbox.expiringIntents.length
+          inbox.pendingApprovals.length
       : undefined,
   );
   const chatUnread = chatUnreadQuery.data?.reduce(

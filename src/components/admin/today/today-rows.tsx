@@ -6,7 +6,6 @@ import { ArrowRight, ChevronRight, LoaderCircle } from "lucide-react";
 import type { ReactNode } from "react";
 import { BookingTypeBadge } from "@/components/admin/shared/badges";
 import {
-  expiresLabel,
   formatPHP,
   relativeLabel,
   waitingLabel,
@@ -31,7 +30,6 @@ type InboxData = FunctionReturnType<typeof api.admin.inbox.getStaffInbox>;
 type DecisionRowData = InboxData["decisions"][number];
 type MoneyToVerifyRowData = InboxData["moneyToVerify"][number];
 type PendingApprovalRowData = InboxData["pendingApprovals"][number];
-type ExpiringHoldRowData = InboxData["expiringIntents"][number];
 type DecisionRowProps = {
   row: DecisionRowData;
   now: number;
@@ -50,11 +48,6 @@ type PendingApprovalRowProps = {
   busy: boolean;
   blockedReason: string | null;
   onApprove: (registrationId: Id<"registrations">) => void;
-};
-type ExpiringHoldRowProps = {
-  row: ExpiringHoldRowData;
-  now: number;
-  onOpen: (bookingId: Id<"bookings">) => void;
 };
 function QueueRow({ title, badge, meta, note, action, link }: RowProps) {
   const content = (
@@ -218,38 +211,6 @@ export function PendingApprovalRow({
           </div>
         )
       }
-    />
-  );
-}
-export function ExpiringHoldRow({ row, now, onOpen }: ExpiringHoldRowProps) {
-  return (
-    <QueueRow
-      title={row.bookingTitle}
-      meta={[
-        [
-          "amount",
-          <span
-            key="amount"
-            className="font-semibold text-foreground tabular-nums"
-          >
-            {formatPHP(row.amountCents)} hold
-          </span>,
-        ],
-        ["provider", row.provider],
-        [
-          "expires",
-          <span
-            key="expires"
-            className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums"
-          >
-            {expiresLabel(row.expiresAt, now)}
-          </span>,
-        ],
-      ]}
-      link={{
-        actionLabel: "View booking",
-        onClick: () => onOpen(row.bookingId),
-      }}
     />
   );
 }

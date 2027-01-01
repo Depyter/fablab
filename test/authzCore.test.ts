@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import type { UserIdentity } from "convex/server";
 import { describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
@@ -22,11 +20,6 @@ import {
   requireStaffTier,
 } from "../convex/lib/authz";
 import {
-  type DisplayLegacyRole,
-  displayLegacyRoleFor,
-  displayLegacyRoleForActor,
-} from "../convex/lib/displayRole";
-import {
   evaluatePolicy,
   isAdminRole,
   isOwnerRole,
@@ -41,7 +34,6 @@ import { setupUsers, type TestActor, type TestSetup } from "./helper";
 import { withEnv } from "./testEnv";
 
 type OId = Id<"organizations">;
-type DisplayRole = DisplayLegacyRole;
 const ROLES: ReadonlyArray<OrgRole | null> = [null, ...ORG_ROLES];
 const RELS: ReadonlyArray<Relationship> = [
   "owner",
@@ -396,93 +388,6 @@ describe("convex/lib/authz core helpers", () => {
   });
 });
 
-describe("convex/lib/displayRole (display-only legacy mapping)", () => {
-  const roles = (
-    nullRole: DisplayRole,
-    memberRole: DisplayRole,
-    staffRole: DisplayRole,
-    adminRole: DisplayRole,
-    ownerRole: DisplayRole,
-  ): Record<string, DisplayRole> => ({
-    null: nullRole,
-    member: memberRole,
-    staff: staffRole,
-    admin: adminRole,
-    owner: ownerRole,
-  });
-  const expectedByPrivs: Array<
-    [ReadonlyArray<string> | undefined, Record<string, DisplayRole>]
-  > = [
-    [undefined, roles("client", "client", "maker", "admin", "admin")],
-    [[], roles("client", "client", "maker", "admin", "admin")],
-    [["org.create"], roles("maker", "maker", "maker", "admin", "admin")],
-    [["platform.admin"], roles("admin", "admin", "admin", "admin", "admin")],
-    [
-      ["platform.admin", "org.create"],
-      roles("admin", "admin", "admin", "admin", "admin"),
-    ],
-  ];
-
-  test("matches booking/chat/profiles legacyRoleFor semantics for every role and privilege case", () => {
-    for (const [privs, map] of expectedByPrivs) {
-      for (const role of ROLES) {
-        const key = role === null ? "null" : role;
-        expect(
-          displayLegacyRoleFor(role, privs),
-          `${key}/${JSON.stringify(privs)}`,
-        ).toBe(map[key]);
-      }
-    }
-  });
-
-  test("actor-shaped helper matches getMyProfile derived legacy role", () => {
-    for (const [actor, expected] of [
-      [{ orgRole: "owner", profile: { privileges: [] } }, "admin"],
-      [{ orgRole: "admin", profile: { privileges: [] } }, "admin"],
-      [{ orgRole: "staff", profile: { privileges: [] } }, "maker"],
-      [{ orgRole: "member", profile: { privileges: ["org.create"] } }, "maker"],
-      [
-        { orgRole: "member", platformAdmin: true, profile: { privileges: [] } },
-        "admin",
-      ],
-      [{ orgRole: null, profile: { privileges: ["platform.admin"] } }, "admin"],
-      [{ orgRole: null, profile: { privileges: undefined } }, "client"],
-      [{ orgRole: "member", profile: {} }, "client"],
-    ] as const) {
-      expect(displayLegacyRoleForActor(actor)).toBe(expected);
-    }
-    for (const role of ROLES) {
-      for (const platformAdmin of [false, true]) {
-        const actor = fakeActor(role, platformAdmin);
-        expect(displayLegacyRoleForActor(actor)).toBe(
-          displayLegacyRoleFor(role, actor.profile.privileges),
-        );
-      }
-    }
-  });
-
-  test("display mapping never grants authorization or widens policy", () => {
-    const maker = fakeActor("member", false, ["org.create"]);
-    expect(displayLegacyRoleForActor(maker)).toBe("maker");
-    expectGates(maker, false, false);
-
-    const paNoMem = fakeActor(null, true);
-    expect(displayLegacyRoleForActor(paNoMem)).toBe("admin");
-    expectGates(paNoMem, false, false);
-  });
-
-  test("authz core has no dependency on display-only role helpers", () => {
-    expect(
-      readFileSync(path.resolve("convex/lib/authz.ts"), "utf8"),
-    ).not.toMatch(
-      /displayRole|displayLegacyRoleFor|legacyRoleFor|deriveLegacyRole/,
-    );
-    expect(readFileSync(path.resolve("shared/policy.ts"), "utf8")).not.toMatch(
-      /displayRole|displayLegacyRoleFor/,
-    );
-  });
-});
-
 const getProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
   a.query(
     api.identity.profiles.getMyProfile,
@@ -558,14 +463,8 @@ describe("convex-test authz wrappers populate enriched actor fields", () => {
     expectGates(aeraActor, true, true);
     expect(() => requirePolicy(aeraActor, "webhooks.manage")).not.toThrow();
 
-    for (const [caller, actor] of [
-      [ctx.tMaker, makerActor],
-      [ctx.tAera, aeraActor],
-    ] as const) {
-      const profile = await getProf(caller);
-      expect(profile.role).toBe("admin");
-      expect(profile.role).toBe(displayLegacyRoleForActor(actor));
-    }
+    expect((await getProf(ctx.tMaker)).orgRole).toBe("owner");
+    expect((await getProf(ctx.tAera)).orgRole).toBe("member");
 
     const harleyActor = await ctx.tHarley.run((c) => loadActor(c));
     expect(harleyActor).toMatchObject({

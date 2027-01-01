@@ -27,10 +27,6 @@ import {
   listOccurrenceDocsByOrgWindow,
 } from "../../events/service";
 import { getProfileDisplayName } from "../../identity/service";
-import {
-  type DisplayLegacyRole,
-  displayLegacyRoleFor,
-} from "../../lib/displayRole";
 import { compareByCreationAsc, compareStrings } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 
@@ -44,7 +40,7 @@ const MAX_FRAME_PRICE_BOOK_ROWS = 500;
 type ReadCtx = Pick<QueryCtx, "db">;
 type TruncationState = { truncated: boolean };
 export type CalendarTab = "services" | "resources";
-export type CalendarFrameRole = DisplayLegacyRole;
+export type CalendarFrameRole = OrgRole | null;
 export type CalendarServiceCategoryType = "WORKSHOP" | "FABRICATION";
 export type CalendarFrameServiceStatus = "Available" | "Unavailable";
 export type CalendarFrameResourceStatus =
@@ -89,7 +85,6 @@ export type GetCalendarFrameArgs = {
   organizationId: Id<"organizations">;
   organizationTimeZone: string;
   viewerOrgRole: OrgRole | null;
-  viewerPrivileges?: ReadonlyArray<string>;
   viewerIsStaff: boolean;
 };
 export type GetCalendarBookingsArgs = {
@@ -652,7 +647,7 @@ export async function getCalendarFrameForViewer(
   args: GetCalendarFrameArgs,
 ): Promise<CalendarFrameDto> {
   const organizationId = args.organizationId;
-  const role = displayLegacyRoleFor(args.viewerOrgRole, args.viewerPrivileges);
+  const role = args.viewerOrgRole;
   const staffTier = args.viewerIsStaff;
   const eventTypeScan = await listEventTypeDocsForOrgByStatus(ctx, {
     organizationId,

@@ -2,7 +2,6 @@
 
 import { ConvexError } from "convex/values";
 import { assertCents, currencyExponent } from "../../../shared/money";
-import { assertPaymentAmountWithinRemaining } from "../../../shared/paymentProvider";
 import { evaluateTransition } from "../../../shared/workflowEngine";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -24,12 +23,10 @@ import {
 import { BOOKING_WORKFLOWS, transitionBooking } from "./lifecycle";
 import { buildPaymentDto, type PaymentDto } from "./paymentDto";
 import {
-  assertReferenceNotReservedByIntent,
   resolvePaymentScanLimit,
   scanBookingPaymentLedger,
   scanBookingRefundGuard,
   sumRecordedPaymentsByBooking,
-  sumReservedIntentCentsByBooking,
 } from "./paymentMath";
 
 export {
@@ -47,6 +44,37 @@ function resolveBookingPaymentLimit(limit: number | undefined): number {
   return limit === undefined
     ? MAX_BOOKING_CHILD_ROWS
     : Math.min(resolvePaymentScanLimit(limit), MAX_BOOKING_CHILD_ROWS);
+}
+function assertPaymentAmountWithinRemaining(args: {
+  amountCents: number;
+  totalCents: number;
+  committedCents: number;
+}): number {
+  if (
+    typeof args.amountCents !== "number" ||
+    !Number.isSafeInteger(args.amountCents) ||
+    args.amountCents <= 0
+  ) {
+    throw new Error("amountCents must be a positive safe integer");
+  }
+  if (
+    !Number.isSafeInteger(args.totalCents) ||
+    args.totalCents < 0 ||
+    !Number.isSafeInteger(args.committedCents) ||
+    args.committedCents < 0
+  ) {
+    throw new Error(
+      "booking payment totals must be non-negative safe integers",
+    );
+  }
+  const remaining = args.totalCents - args.committedCents;
+  if (!Number.isSafeInteger(remaining)) {
+    throw new Error("remaining balance is not a safe integer");
+  }
+  if (args.amountCents > remaining) {
+    throw new Error("Payment exceeds the remaining booking balance");
+  }
+  return remaining - args.amountCents;
 }
 export async function getPaymentById(
   ctx: DbCtx,
@@ -285,8 +313,6 @@ export interface RecordPaymentRecordInput {
   };
   auditActorProfileId?: Id<"userProfile">;
   transitionActorProfileId: Id<"userProfile">;
-  excludePaymentIntentId?: Id<"paymentIntents">;
-  paymentIntentId?: Id<"paymentIntents">;
 }
 async function claimProofFileStorageIds(
   ctx: MutationCtx,
@@ -351,14 +377,6 @@ async function updatePaymentMetadataRecord(
     args.reference !== undefined ? args.reference.trim() : payment.reference;
   if (args.reference !== undefined) {
     if (!nextReference) fail("reference must not be empty");
-    await assertReferenceNotReservedByIntent(ctx, {
-      organizationId: args.organizationId,
-      bookingId: booking._id,
-      reference: nextReference,
-      ...(payment.paymentIntentId !== undefined
-        ? { allowedIntentId: payment.paymentIntentId }
-        : {}),
-    });
     patch.reference = nextReference;
   }
   const nextMode = args.mode ?? payment.mode;
@@ -418,7 +436,6 @@ type RecordPaymentRecordResult = {
   bookingStatus: string;
   paymentStatus: Doc<"payments">["status"];
   deduplicated: boolean;
-  paymentIntentId?: Id<"paymentIntents">;
 };
 async function findDuplicatePaymentRecord(
   ctx: MutationCtx,
@@ -451,12 +468,6 @@ async function findDuplicatePaymentRecord(
       `Duplicate payment reference: ${reference} (existing payment is ${duplicate.status})`,
     );
   }
-  if (
-    input.paymentIntentId !== undefined &&
-    duplicate.paymentIntentId !== input.paymentIntentId
-  ) {
-    fail(`Payment reference ${reference} is already used by another payment`);
-  }
   const totalPaidCents = await recomputeTotalPaid(ctx, booking);
   const freshBooking = await ctx.db.get("bookings", booking._id);
   return {
@@ -465,27 +476,16 @@ async function findDuplicatePaymentRecord(
     bookingStatus: freshBooking?.status ?? booking.status,
     paymentStatus: duplicate.status,
     deduplicated: true,
-    ...(duplicate.paymentIntentId !== undefined
-      ? { paymentIntentId: duplicate.paymentIntentId }
-      : {}),
   };
 }
 async function assertPaymentRecordingAllowed(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
-  reference: string,
 ): Promise<void> {
   const { booking } = input;
   await assertOccurrenceNotCancelled(ctx, booking);
   if (!["pending", "approved", "completed"].includes(booking.status)) {
     fail(`Booking in status ${booking.status} cannot receive payments`);
-  }
-  if (input.paymentIntentId === undefined) {
-    await assertReferenceNotReservedByIntent(ctx, {
-      organizationId: input.organizationId,
-      bookingId: booking._id,
-      reference,
-    });
   }
 }
 async function assertPaymentWithinRemainingBalance(
@@ -497,20 +497,11 @@ async function assertPaymentWithinRemainingBalance(
     bookingId: booking._id,
     organizationId: booking.organizationId,
   });
-  const reservedIntentsCents = await sumReservedIntentCentsByBooking(ctx, {
-    bookingId: booking._id,
-    now: Date.now(),
-    organizationId: booking.organizationId,
-    ...(input.excludePaymentIntentId !== undefined
-      ? { excludeIntentId: input.excludePaymentIntentId }
-      : {}),
-  });
   try {
     assertPaymentAmountWithinRemaining({
       amountCents: input.amountCents,
       totalCents: booking.totalCents,
       committedCents: ledger.committedCents,
-      reservedCents: reservedIntentsCents,
     });
   } catch (e) {
     fail(
@@ -529,9 +520,6 @@ async function insertRecordedPaymentRow(
   return await ctx.db.insert("payments", {
     organizationId: input.organizationId,
     bookingId: input.booking._id,
-    ...(input.paymentIntentId !== undefined
-      ? { paymentIntentId: input.paymentIntentId }
-      : {}),
     kind: "payment",
     amountCents: input.amountCents,
     mode: input.mode,
@@ -615,7 +603,7 @@ export async function recordPaymentRecord(
     booking,
   );
   if (duplicateResult) return duplicateResult;
-  await assertPaymentRecordingAllowed(ctx, input, reference);
+  await assertPaymentRecordingAllowed(ctx, input);
   const ledger = await assertPaymentWithinRemainingBalance(ctx, input);
   const paymentId = await insertRecordedPaymentRow(ctx, input, reference);
   await attachProofFilesToPayment(ctx, paymentId, input);
@@ -640,9 +628,6 @@ export async function recordPaymentRecord(
     bookingStatus,
     paymentStatus: input.status,
     deduplicated: false,
-    ...(input.paymentIntentId !== undefined
-      ? { paymentIntentId: input.paymentIntentId }
-      : {}),
   };
 }
 export async function recordPayment(
@@ -753,14 +738,6 @@ export async function confirmPayment(
   );
   return { paymentId: payment._id, totalPaidCents, bookingStatus };
 }
-type LegacyPaymentMode = "cash" | "gcash" | "bank transfer" | "others";
-function mapLegacyPaymentMode(
-  mode: LegacyPaymentMode,
-): Doc<"payments">["mode"] {
-  if (mode === "bank transfer") return "bank";
-  if (mode === "others") return "other";
-  return mode;
-}
 async function auditMarkedPaid(
   ctx: MutationCtx,
   organizationId: Id<"organizations">,
@@ -786,7 +763,7 @@ export async function markBookingPaid(
     actorIsPlatformAdmin: boolean;
     bookingId: Id<"bookings">;
     receiptString: string;
-    paymentMode: LegacyPaymentMode;
+    paymentMode: Doc<"payments">["mode"];
     proof: string;
     proofFileIds?: Array<Id<"fileRecords">>;
   },
@@ -807,7 +784,7 @@ export async function markBookingPaid(
   ) {
     fail(`Booking in status ${booking.status} cannot be marked paid`);
   }
-  const mode = mapLegacyPaymentMode(args.paymentMode);
+  const mode = args.paymentMode;
   const actorProfileId = args.actorProfileId;
   const actorIsPlatformAdmin = args.actorIsPlatformAdmin;
   const allowedUploaderProfileIds = [

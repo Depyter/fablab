@@ -241,7 +241,6 @@ describe("Phase 7.2 comms chat gaps", () => {
       _id: ctx.harleyId,
       userProfileId: ctx.harleyId,
       name: "Harley",
-      role: "client",
       orgRole: "member",
       profilePicUrl: expect.any(String),
     });
@@ -249,7 +248,6 @@ describe("Phase 7.2 comms chat gaps", () => {
     const makerMember = memberView.find((m) => m.userProfileId === ctx.makerId);
     expect(makerMember).toMatchObject({
       name: "Maker",
-      role: "admin",
       orgRole: "owner",
     });
     expect(makerMember).not.toHaveProperty("email");
@@ -298,19 +296,11 @@ describe("Phase 7.2 comms chat gaps", () => {
     ]);
     for (const entry of addableByCreator) {
       expect(Object.keys(entry).sort()).toEqual(
-        [
-          "_id",
-          "name",
-          "orgRole",
-          "profilePicUrl",
-          "role",
-          "userProfileId",
-        ].sort(),
+        ["_id", "name", "orgRole", "profilePicUrl", "userProfileId"].sort(),
       );
     }
     expect(addableByCreator[0]).toMatchObject({
       userProfileId: dana.id,
-      role: "client",
       orgRole: "member",
     });
     const addableStaff = await listAddable(ctx.tMaker, harleyChannelId, {
@@ -597,7 +587,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     expect(JSON.stringify(page1)).not.toMatch(/storageId/i);
     expect(JSON.stringify(page1)).not.toContain(harleyFile.storageId);
     expect(page1.page[0]?.sender).toBe("Harley");
-    expect(page1.page[0]?.senderRole).toBe("client");
+    expect(page1.page[0]?.senderOrgRole).toBe("member");
     expect(page1.page[0]?.createdAt).toBeTypeOf("number");
 
     const page2 = await getPage(page1.continueCursor);
@@ -665,7 +655,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("platform admin member and org.create member derive admin/maker sender roles", async () => {
+  test("sender roles use active org membership roles", async () => {
     enableUnmoderatedTextForTests();
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Chat Roles Lab");
@@ -715,15 +705,15 @@ describe("Phase 7.2 comms chat gaps", () => {
       organizationId,
       threadId,
     });
-    expect(messages.find((m) => m.content === "from member")?.senderRole).toBe(
-      "client",
-    );
     expect(
-      messages.find((m) => m.content === "from platform admin")?.senderRole,
-    ).toBe("admin");
+      messages.find((m) => m.content === "from member")?.senderOrgRole,
+    ).toBe("member");
     expect(
-      messages.find((m) => m.content === "from maker privilege")?.senderRole,
-    ).toBe("maker");
+      messages.find((m) => m.content === "from platform admin")?.senderOrgRole,
+    ).toBe("member");
+    expect(
+      messages.find((m) => m.content === "from maker privilege")?.senderOrgRole,
+    ).toBe("member");
 
     const members = await ctx.tMaker.query(
       api.comms.chat.listConversationMembers,
@@ -731,10 +721,10 @@ describe("Phase 7.2 comms chat gaps", () => {
     );
     expect(
       members.find((m) => m.userProfileId === platformAdmin.id),
-    ).toMatchObject({ role: "admin", orgRole: "member" });
+    ).toMatchObject({ orgRole: "member" });
     expect(
       members.find((m) => m.userProfileId === makerMember.id),
-    ).toMatchObject({ role: "maker", orgRole: "member" });
+    ).toMatchObject({ orgRole: "member" });
   });
 
   test("booking conversation terminal write guards, archive deadline, reactivation unarchives threads", async () => {

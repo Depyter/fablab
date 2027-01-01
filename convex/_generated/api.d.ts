@@ -16,7 +16,6 @@ import type * as bookings_availability from "../bookings/availability.js";
 import type * as bookings_bookings from "../bookings/bookings.js";
 import type * as bookings_effects from "../bookings/effects.js";
 import type * as bookings_lines from "../bookings/lines.js";
-import type * as bookings_paymentIntents from "../bookings/paymentIntents.js";
 import type * as bookings_payments from "../bookings/payments.js";
 import type * as bookings_queries from "../bookings/queries.js";
 import type * as bookings_service from "../bookings/service.js";
@@ -29,7 +28,6 @@ import type * as bookings_service_lineWindowGuards from "../bookings/service/lin
 import type * as bookings_service_lines from "../bookings/service/lines.js";
 import type * as bookings_service_moneyGuards from "../bookings/service/moneyGuards.js";
 import type * as bookings_service_paymentDto from "../bookings/service/paymentDto.js";
-import type * as bookings_service_paymentIntents from "../bookings/service/paymentIntents.js";
 import type * as bookings_service_paymentMath from "../bookings/service/paymentMath.js";
 import type * as bookings_service_payments from "../bookings/service/payments.js";
 import type * as bookings_service_queries from "../bookings/service/queries.js";
@@ -98,7 +96,6 @@ import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
 import type * as lib_boundedRows from "../lib/boundedRows.js";
 import type * as lib_config from "../lib/config.js";
-import type * as lib_displayRole from "../lib/displayRole.js";
 import type * as lib_invariants from "../lib/invariants.js";
 import type * as lib_moderationState from "../lib/moderationState.js";
 import type * as lib_profileHelpers from "../lib/profileHelpers.js";
@@ -152,7 +149,6 @@ declare const fullApi: ApiFromModules<{
   "bookings/bookings": typeof bookings_bookings;
   "bookings/effects": typeof bookings_effects;
   "bookings/lines": typeof bookings_lines;
-  "bookings/paymentIntents": typeof bookings_paymentIntents;
   "bookings/payments": typeof bookings_payments;
   "bookings/queries": typeof bookings_queries;
   "bookings/service": typeof bookings_service;
@@ -165,7 +161,6 @@ declare const fullApi: ApiFromModules<{
   "bookings/service/lines": typeof bookings_service_lines;
   "bookings/service/moneyGuards": typeof bookings_service_moneyGuards;
   "bookings/service/paymentDto": typeof bookings_service_paymentDto;
-  "bookings/service/paymentIntents": typeof bookings_service_paymentIntents;
   "bookings/service/paymentMath": typeof bookings_service_paymentMath;
   "bookings/service/payments": typeof bookings_service_payments;
   "bookings/service/queries": typeof bookings_service_queries;
@@ -234,7 +229,6 @@ declare const fullApi: ApiFromModules<{
   "lib/authz": typeof lib_authz;
   "lib/boundedRows": typeof lib_boundedRows;
   "lib/config": typeof lib_config;
-  "lib/displayRole": typeof lib_displayRole;
   "lib/invariants": typeof lib_invariants;
   "lib/moderationState": typeof lib_moderationState;
   "lib/profileHelpers": typeof lib_profileHelpers;

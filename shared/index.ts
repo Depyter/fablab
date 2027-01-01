@@ -13,7 +13,6 @@ export * from "./ledger";
 export * from "./media";
 export * from "./money";
 export * from "./notifications";
-export * from "./paymentProvider";
 export * from "./platformConfig";
 export * from "./policy";
 export * from "./pricingEngine";

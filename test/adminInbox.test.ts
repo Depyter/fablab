@@ -14,7 +14,6 @@ import {
   insertEventType,
   insertNotification,
   insertOrg,
-  MINUTE_MS,
   profileIdBySubject,
   setupOrg,
   type TestActor,
@@ -85,25 +84,6 @@ const addPayment = (
     }),
   );
 
-const addIntent = (
-  ctx: TestSetup,
-  organizationId: Id<"organizations">,
-  bookingId: Id<"bookings">,
-  createdBy: Id<"userProfile">,
-  expiresAt: number,
-) =>
-  ctx.t.run((c) =>
-    c.db.insert("paymentIntents", {
-      organizationId,
-      bookingId,
-      provider: "stub",
-      amountCents: 5_000,
-      status: "requiresAction",
-      createdBy,
-      expiresAt,
-    }),
-  );
-
 const addUntagged = (
   ctx: TestSetup,
   uploadedBy: Id<"userProfile">,
@@ -168,14 +148,6 @@ async function seedInboxRows(
       status: "pendingApproval",
     }),
   );
-  const intentId = await addIntent(
-    ctx,
-    orgId,
-    bookingId,
-    org.eve.id,
-    now + 5 * MINUTE_MS,
-  );
-  await addIntent(ctx, orgId, bookingId, org.eve.id, now + 60 * MINUTE_MS);
   await ctx.t.run(async (c) => {
     const endpointId = await c.db.insert("webhookEndpoints", {
       organizationId: orgId,
@@ -219,13 +191,12 @@ async function seedInboxRows(
     bookingId,
     paymentId,
     registrationId,
-    intentId,
     occurrenceStartsAt: now + HOUR_MS,
   };
 }
 
 describe("admin inbox (getStaffInbox)", () => {
-  test("staff sees seeded decisions, money, approvals, intents, deliveries, files", async () => {
+  test("staff sees seeded decisions, money, approvals, deliveries, files", async () => {
     const ctx = await setupUsers();
     const org = await setupInboxOrg(ctx);
     const seeded = await seedInboxRows(ctx, org);
@@ -261,13 +232,6 @@ describe("admin inbox (getStaffInbox)", () => {
       occurrenceStatus: "scheduled",
       occurrenceStartsAt: seeded.occurrenceStartsAt,
       eventTypeStatus: "active",
-    });
-
-    expect(inbox.expiringIntents).toHaveLength(1);
-    expect(inbox.expiringIntents[0]).toMatchObject({
-      intentId: seeded.intentId,
-      bookingId: seeded.bookingId,
-      provider: "stub",
     });
 
     expect(inbox.deliveryFailures.webhooks.count).toBeGreaterThanOrEqual(1);
@@ -390,74 +354,6 @@ describe("admin inbox (getStaffInbox)", () => {
     ).toMatchObject({ bookingStatus: "claimed", kind: "payment" });
     expect(inbox.moneyToVerify.every((r) => r.kind === "payment")).toBe(true);
   });
-
-  test("expiringIntents includes already-expired and exactly-10m-boundary holds, soonest first", async () => {
-    const ctx = await setupUsers();
-    const org = await setupInboxOrg(ctx);
-    const bookingId = await insertBooking(ctx.t, {
-      organizationId: org.organizationId,
-      participantProfileId: org.eve.id,
-      title: "Intent Boundary Booking",
-    });
-    const now = Date.now();
-    const addInt = (expiresAt: number) =>
-      addIntent(ctx, org.organizationId, bookingId, org.eve.id, expiresAt);
-    const expiredId = await addInt(now - MINUTE_MS);
-    const boundaryId = await addInt(now + 10 * MINUTE_MS);
-    const futureId = await addInt(now + 11 * MINUTE_MS);
-
-    const inbox = await getInbox(org.dana.t, org.organizationId);
-    const ids = inbox.expiringIntents.map((r) => r.intentId);
-    expect(ids).toContain(expiredId);
-    expect(ids).toContain(boundaryId);
-    expect(ids).not.toContain(futureId);
-    expect(inbox.expiringIntents[0]?.intentId).toBe(expiredId);
-    const expiries = inbox.expiringIntents.map((r) => r.expiresAt);
-    expect(expiries).toEqual([...expiries].sort((a, b) => a - b));
-  });
-
-  test("expiringIntents uses +1 look-ahead: exact 500-row cap is not truncated, 501 is", async () => {
-    const ctx = await setupUsers();
-    const org = await setupInboxOrg(ctx);
-    const bookingId = await insertBooking(ctx.t, {
-      organizationId: org.organizationId,
-      participantProfileId: org.eve.id,
-      title: "Expiring Cap Booking",
-    });
-    const now = Date.now();
-    const insertManyIntents = (count: number) =>
-      ctx.t.run(async (c) => {
-        for (let i = 0; i < count; i += 1) {
-          await c.db.insert("paymentIntents", {
-            organizationId: org.organizationId,
-            bookingId,
-            provider: "stub",
-            amountCents: 5_000,
-            status: "requiresAction",
-            createdBy: org.eve.id,
-            expiresAt: now + 60 * MINUTE_MS,
-          });
-        }
-      });
-
-    await insertManyIntents(499);
-    await addIntent(
-      ctx,
-      org.organizationId,
-      bookingId,
-      org.eve.id,
-      now + 5 * MINUTE_MS,
-    );
-    const exact = await getInbox(org.dana.t, org.organizationId);
-    expect(exact.truncated.expiringIntents).toBe(false);
-    expect(exact.expiringIntents).toHaveLength(1);
-
-    await insertManyIntents(1);
-    expect(
-      (await getInbox(org.dana.t, org.organizationId)).truncated
-        .expiringIntents,
-    ).toBe(true);
-  }, 30_000);
 
   test("filesAttention counts untagged uploads by active non-suspended members only", async () => {
     const ctx = await setupUsers();

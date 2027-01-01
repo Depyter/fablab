@@ -31,7 +31,6 @@ import {
   safeMoneyCall,
   safeMulCents,
 } from "./moneyGuards";
-import { reservedIntentCents as loadReservedIntentCents } from "./paymentIntents";
 import { sumCommittedPaymentsByBooking } from "./paymentMath";
 import {
   assertResourceCapacityFits,
@@ -710,23 +709,6 @@ async function committedPaymentNetCents(
     );
   }
 }
-async function reservedIntentCentsForBooking(
-  ctx: Pick<MutationCtx, "db">,
-  booking: Doc<"bookings">,
-): Promise<number> {
-  try {
-    return await loadReservedIntentCents(ctx, {
-      bookingId: booking._id,
-      organizationId: booking.organizationId,
-      now: Date.now(),
-    });
-  } catch (error) {
-    return throwAggregateOverflow(
-      error,
-      "reserved payment intents exceeds safe integer range",
-    );
-  }
-}
 async function recomputeBookingTotal(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -747,18 +729,9 @@ async function recomputeBookingTotal(
     fail("Booking total exceeds safe integer range");
   }
   const committed = await committedPaymentNetCents(ctx, booking);
-  const reserved = await reservedIntentCentsForBooking(ctx, booking);
-  let floor = Math.max(booking.totalPaidCents, committed);
-  if (reserved > 0) {
-    floor = Math.max(
-      floor,
-      safeAddCents(Math.max(0, committed), reserved, "reserved payment floor"),
-    );
-  }
+  const floor = Math.max(booking.totalPaidCents, committed);
   if (total < floor) {
-    fail(
-      "Booking total cannot be less than the amount already paid or reserved",
-    );
+    fail("Booking total cannot be less than the amount already paid");
   }
   await ctx.db.patch("bookings", booking._id, { totalCents: total });
   return total;

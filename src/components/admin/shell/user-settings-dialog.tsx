@@ -51,7 +51,7 @@ export function UserSettingsDialog({
   const [signingOut, setSigningOut] = useState(false);
   const activeTheme = mounted ? (theme ?? "system") : "system";
   const roleCaption = profile
-    ? (profile.orgRole ?? profile.role).toUpperCase()
+    ? (profile.orgRole ?? "member").toUpperCase()
     : null;
   async function handleSignOut() {
     setSigningOut(true);

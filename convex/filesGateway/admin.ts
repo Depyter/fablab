@@ -1,6 +1,5 @@
 // Thin staff moderation endpoints over service/admin.ts (never expose storage ids).
 import { v } from "convex/values";
-import { internalMutation } from "../_generated/server";
 import {
   authzMutation,
   authzQuery,
@@ -12,7 +11,6 @@ import {
   listModeratableFiles as listModeratableFilesService,
   retryFileModeration as retryFileModerationService,
 } from "./service/admin";
-import { applyLegacyFileModeration } from "./service/files";
 
 const moderationStatusArg = v.union(
   v.literal("pending"),
@@ -55,13 +53,4 @@ export const retryFileModeration = authzMutation({
       actorProfileId: ctx.actor.profile._id,
     });
   },
-});
-export const applyLegacyModerationInternal = internalMutation({
-  args: {
-    fileId: v.id("fileRecords"),
-    status: moderationStatusArg,
-    categories: v.optional(v.string()),
-    mimeType: v.optional(v.string()),
-  },
-  handler: async (ctx, args) => await applyLegacyFileModeration(ctx, args),
 });

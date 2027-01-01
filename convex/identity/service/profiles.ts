@@ -15,10 +15,6 @@ import {
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {
-  type DisplayLegacyRole,
-  displayLegacyRoleForActor,
-} from "../../lib/displayRole";
-import {
   assertEpochMs,
   assertNoControlChars,
   MAX_DATE_MS,
@@ -82,7 +78,6 @@ export interface MyProfileOrganizationSummary {
 }
 export type MyProfileDto = Omit<Doc<"userProfile">, "profilePic"> & {
   profilePicUrl: string | null;
-  role: DisplayLegacyRole;
   orgRole: OrgRole | null;
   organization: MyProfileOrganizationSummary | null;
   memberships: MyProfileMembershipSummary[];
@@ -692,7 +687,6 @@ export async function getMyProfile(
   return {
     ...profileWithoutRawPic,
     profilePicUrl: await getSafeProfilePicUrl(ctx, actor.profile.profilePic),
-    role: displayLegacyRoleForActor(actor),
     orgRole: actor.orgRole,
     organization: defaultOrg
       ? {
@@ -709,8 +703,6 @@ export async function getMyProfile(
     defaultOrganizationId: defaultOrg?._id ?? null,
   };
 }
-/** Display-only legacy role (never used for authorization). */
-export const getMyRole = displayLegacyRoleForActor;
 export async function updateMyProfile(
   ctx: ProfileMutationCtx,
   args: UpdateMyProfileArgs,

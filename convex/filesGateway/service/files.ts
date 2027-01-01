@@ -826,22 +826,6 @@ export async function applyFileModeration(
   }
 }
 
-export async function applyLegacyFileModeration(
-  ctx: ModerationApplyCtx,
-  args: ApplyFileModerationArgs,
-): Promise<boolean> {
-  const record = await ctx.db.get("fileRecords", args.fileId);
-  if (
-    !record ||
-    record.moderatedAt !== undefined ||
-    record.moderationStatus !== "pending" ||
-    record.moderationTaskId !== undefined
-  )
-    return false;
-  await applyFileModeration(ctx, args);
-  return true;
-}
-
 export async function clearFileModerationTaskReference(
   ctx: Pick<MutationCtx, "db">,
   args: {

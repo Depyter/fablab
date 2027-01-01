@@ -79,11 +79,6 @@ const BOOKING_STATUS_SET: ReadonlySet<string> = new Set(BOOKING_STATUS_ORDER);
 function isBookingStatus(value: unknown): value is BookingStatus {
   return typeof value === "string" && BOOKING_STATUS_SET.has(value);
 }
-function normalizeLegacyBookingStatus(status: string): BookingStatus {
-  const normalized = status.trim().toLowerCase();
-  if (isBookingStatus(normalized)) return normalized;
-  fail(`Unknown booking status: ${status}`);
-}
 export async function getBookingById(
   ctx: DbCtx,
   bookingOrArgs:
@@ -658,7 +653,8 @@ export async function updateBookingStatus(
       registrationStatus: null,
     };
   }
-  const to = normalizeLegacyBookingStatus(args.status);
+  const to = args.status;
+  if (!isBookingStatus(to)) fail(`Unknown booking status: ${to}`);
   const fresh = await ctx.db.get("bookings", booking._id);
   if (!fresh) fail("Booking not found in this organization");
   if (fresh.status === to) {

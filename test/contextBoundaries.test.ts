@@ -40,13 +40,7 @@ const CONTEXT_TABLES = {
     "priceItems",
   ],
   filesGateway: ["fileRecords", "fileClaims", "uploadIntents"],
-  bookings: [
-    "bookings",
-    "bookingLines",
-    "bookingMaterials",
-    "payments",
-    "paymentIntents",
-  ],
+  bookings: ["bookings", "bookingLines", "bookingMaterials", "payments"],
   comms: [
     "commsConversations",
     "commsMembers",
@@ -115,7 +109,6 @@ const DEAD_TABLE_INDEX_EXEMPTIONS = new Set([
 // convex/lib/authz at all.
 const SERVICE_AUTHZ_HELPER_ALLOWLIST = new Set([
   "convex/bookings/service/lifecycle.ts",
-  "convex/bookings/service/paymentIntents.ts",
   "convex/comms/service/access.ts",
   "convex/comms/service/chatCore.ts",
   "convex/comms/service/chatMessages.ts",

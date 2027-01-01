@@ -126,12 +126,9 @@ export function KpiCards() {
             ) : null}
           </div>
           <CardDescription>
-            {summary.openPaymentIntents > 0
-              ? `${plural(summary.openPaymentIntents, "open payment intent")} awaiting action.`
-              : "No open payment intents."}
             {summary.truncated
-              ? " Some figures are capped at 2,000 rows and may be partial."
-              : ""}
+              ? "Some figures are capped at 2,000 rows and may be partial."
+              : "Payment totals are net of recorded refunds."}
           </CardDescription>
         </CardHeader>
         <CardContent>

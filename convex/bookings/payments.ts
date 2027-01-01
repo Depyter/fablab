@@ -81,18 +81,19 @@ export const confirmPayment = authzMutation({
     });
   },
 });
-const legacyPaymentModeArg = v.union(
+const paymentModeArg = v.union(
   v.literal("cash"),
   v.literal("gcash"),
-  v.literal("bank transfer"),
-  v.literal("others"),
+  v.literal("card"),
+  v.literal("bank"),
+  v.literal("other"),
 );
 export const markBookingPaid = authzMutation({
   rateLimit: "markBookingPaid",
   args: {
     bookingId: v.id("bookings"),
     receiptString: v.string(),
-    paymentMode: legacyPaymentModeArg,
+    paymentMode: paymentModeArg,
     proof: v.string(),
     proofFileIds: v.optional(v.array(v.id("fileRecords"))),
   },

@@ -559,7 +559,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     await ctx.tMaker.mutation(api.bookings.bookings.updateBookingStatus, {
       organizationId: orgId,
       bookingId: bookingB.bookingId,
-      status: "Approved",
+      status: "approved",
     });
     const marked = await ctx.tMaker.mutation(
       api.bookings.payments.markBookingPaid,
@@ -567,7 +567,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         organizationId: orgId,
         bookingId: bookingB.bookingId,
         receiptString: "RCPT-STORAGE",
-        paymentMode: "bank transfer",
+        paymentMode: "bank",
         proof: "receipt proof",
         proofFileIds: [proofReceipt.fileId],
       },

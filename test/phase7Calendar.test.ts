@@ -176,7 +176,7 @@ describe("Phase 7.2 calendar read model", () => {
     });
 
     const ownerFrame = await getFrame(ctx.tMaker, organizationId);
-    expect(ownerFrame.role).toBe("admin");
+    expect(ownerFrame.role).toBe("owner");
     expect(ownerFrame.services.map((s) => s.name)).toEqual([
       "Alpha Workshop",
       "Beta Fab",
@@ -223,10 +223,10 @@ describe("Phase 7.2 calendar read model", () => {
       },
     ]);
     const staffFrame = await getFrame(sofia.t, organizationId);
-    expect(staffFrame.role).toBe("maker");
+    expect(staffFrame.role).toBe("staff");
     expect(staffFrame.resources).toHaveLength(3);
     const memberFrame = await getFrame(ctx.tHarley, organizationId);
-    expect(memberFrame.role).toBe("client");
+    expect(memberFrame.role).toBe("member");
     expect(memberFrame.resources).toEqual([]);
     expect(memberFrame.services).toHaveLength(3);
 
@@ -518,7 +518,7 @@ describe("Phase 7.2 calendar read model", () => {
     });
 
     const memberFrame = await getFrame(ctx.tHarley, organizationId);
-    expect(memberFrame.role).toBe("client");
+    expect(memberFrame.role).toBe("member");
     expect(memberFrame.services.map((s) => s.name)).toEqual([
       "Public Type",
       "Unlisted Type",
@@ -526,7 +526,7 @@ describe("Phase 7.2 calendar read model", () => {
     expect(memberFrame.resources).toEqual([]);
 
     const adminFrame = await getFrame(platformAdmin.t, organizationId);
-    expect(adminFrame.role).toBe("admin");
+    expect(adminFrame.role).toBe("member");
     expect(adminFrame.services.map((s) => s.name)).toEqual([
       "Private Type",
       "Public Type",
@@ -535,7 +535,7 @@ describe("Phase 7.2 calendar read model", () => {
     expect(adminFrame.resources).toHaveLength(1);
 
     const ownerFrame = await getFrame(ctx.tMaker, organizationId);
-    expect(ownerFrame.role).toBe("admin");
+    expect(ownerFrame.role).toBe("owner");
     expect(ownerFrame.services.map((s) => s.name)).toContain("Private Type");
   });
 

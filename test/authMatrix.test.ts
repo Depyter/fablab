@@ -637,23 +637,6 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.bookings.paymentIntents.createPaymentIntent",
-    access: "member",
-    call: (a, fx) =>
-      a.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        ...orgArg(fx),
-        bookingId: fx.memberBookingId,
-        amountCents: 100,
-        provider: "stub",
-      }),
-    assertAllowed: (r) =>
-      expect(r).toMatchObject({
-        intentId: expect.any(String),
-        status: "requiresAction",
-        externalRef: expect.any(String),
-      }),
-  },
-  {
     ref: "api.bookings.payments.listPayments",
     access: "member",
     call: (a, fx) =>
@@ -688,7 +671,7 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
         services: expect.any(Array),
         resources: expect.any(Array),
       });
-      expect(["client", "maker", "admin"]).toContain(
+      expect(["owner", "admin", "staff", "member", null]).toContain(
         (r as { role?: unknown }).role,
       );
     },
@@ -1022,7 +1005,6 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     call: (a) => a.query(api.identity.profiles.getMyProfile, {}),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
-        role: expect.any(String),
         memberships: expect.any(Array),
       }),
   },

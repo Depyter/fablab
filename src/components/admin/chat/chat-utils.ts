@@ -36,11 +36,6 @@ const KIND_LABELS: Record<string, string> = {
   direct: "Direct",
   linked: "Linked",
 };
-const LEGACY_ROLE_LABELS: Record<string, string> = {
-  admin: "Admin",
-  maker: "Maker",
-  client: "Client",
-};
 const THREAD_STATUS_LABELS: Record<string, string> = {
   cancelled: "Cancelled",
   rejected: "Rejected",
@@ -59,24 +54,11 @@ export function formatOrgRole(role: string): string {
   return role.charAt(0).toUpperCase() + role.slice(1);
 }
 
-export function formatLegacyRole(role: string | null): string {
-  return role !== null && Object.hasOwn(LEGACY_ROLE_LABELS, role)
-    ? (LEGACY_ROLE_LABELS[role] ?? "Member")
-    : "Member";
-}
-
 export function roleBadgeVariant(
   role: string,
 ): "default" | "outline" | "secondary" {
   if (role === "owner" || role === "admin") return "default";
-  return role === "staff" || role === "maker" ? "outline" : "secondary";
-}
-
-export function legacyRoleBadgeVariant(
-  role: string | null,
-): "default" | "outline" | "secondary" {
-  if (role === "admin") return "default";
-  return role === "maker" ? "outline" : "secondary";
+  return role === "staff" ? "outline" : "secondary";
 }
 
 export function threadStatusLabel(status: string): string {

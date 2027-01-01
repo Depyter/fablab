@@ -5,17 +5,12 @@ import {
   DEFAULT_PAYMENT_SCAN_LIMIT,
   EVENT_WORKFLOW,
   getBookingWorkflow,
-  getPaymentIntentById,
   kernelBookWithRowUnits,
   listBookingMaterialsByLine,
   normalizePricingVariant,
-  PAYMENT_INTENT_PROVIDER_PREFIXES,
-  parseProviderPaymentIntentReference,
-  paymentIntentReferenceMatches,
   RESOURCE_BOOKING_WORKFLOW,
   resolveProofFiles,
   SERVICE_JOB_WORKFLOW,
-  sumReservedIntentCents,
 } from "../convex/bookings/service";
 import {
   addMember,
@@ -210,21 +205,6 @@ function env(
         ],
       });
     },
-    intent: (
-      actor: TestActor,
-      bookingId: Id<"bookings">,
-      amountCents: number,
-    ) =>
-      actor.mutation(api.bookings.paymentIntents.createPaymentIntent, {
-        organizationId: orgId,
-        bookingId,
-        amountCents,
-        provider: "stub",
-      }),
-    settle: (intentId: Id<"paymentIntents">) =>
-      ctx.t.mutation(internal.bookings.paymentIntents.settlePaymentIntent, {
-        intentId,
-      }),
     pay: (
       actor: TestActor,
       bookingId: Id<"bookings">,
@@ -430,90 +410,6 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       }),
       /range|Pricing failed/i,
     );
-    await flushScheduledFunctions(ctx.t);
-  });
-
-  test("payment intents: status-aware dedupe, squatting/provider collisions rejected, replay idempotent", async () => {
-    const ctx = await setupUsers();
-    const shop = await setupShop(ctx, "Intent Review Lab");
-    const e = env(ctx, shop.organizationId, shop.flatTypeId);
-
-    const b1 = await e.book(e.h, "Squat API");
-    const i1 = await e.intent(e.h, b1.bookingId, 5_000);
-    await rejects(
-      e.pay(e.h, b1.bookingId, 5_000, "card", i1.externalRef),
-      /reserved payment intent reference/,
-    );
-
-    for (const [title, status, recordedBy, re] of [
-      [
-        "Legacy unverified squat",
-        "unverified",
-        shop.harleyId,
-        /Duplicate payment reference/,
-      ],
-      [
-        "Recorded collision",
-        "recorded",
-        shop.dana.id,
-        /already used by another payment/,
-      ],
-    ] as const) {
-      const b = await e.book(e.h, title);
-      const intent = await e.intent(e.h, b.bookingId, 5_000);
-      await ctx.t.run((c) =>
-        c.db.insert("payments", {
-          organizationId: shop.organizationId,
-          bookingId: b.bookingId,
-          kind: "payment",
-          amountCents: 5_000,
-          mode: "card",
-          reference: intent.externalRef,
-          status,
-          proofFileIds: [],
-          recordedBy,
-        }),
-      );
-      await rejects(e.settle(intent.intentId), re);
-      expect((await e.getB(b.bookingId))?.totalPaidCents).toBe(0);
-      expect(
-        (await ctx.t.run((c) => c.db.get("paymentIntents", intent.intentId)))
-          ?.status,
-      ).toBe("requiresAction");
-    }
-
-    const b4 = await e.book(e.h, "Normal settlement");
-    const i4 = await e.intent(e.h, b4.bookingId, 5_000);
-    const settled = await e.settle(i4.intentId);
-    expect(settled).toMatchObject({
-      status: "succeeded",
-      totalPaidCents: 5_000,
-      deduplicated: false,
-    });
-    expect(await e.getP(settled.paymentId)).toMatchObject({
-      paymentIntentId: i4.intentId,
-      status: "recorded",
-      amountCents: 5_000,
-      reference: i4.externalRef,
-    });
-    expect(
-      (await ctx.t.run((c) => c.db.get("paymentIntents", i4.intentId)))
-        ?.settledPaymentId,
-    ).toBe(settled.paymentId);
-    expect(await e.settle(i4.intentId)).toMatchObject({
-      status: "succeeded",
-      paymentId: settled.paymentId,
-      totalPaidCents: 5_000,
-      deduplicated: true,
-    });
-    expect(
-      await ctx.t.run((c) =>
-        c.db
-          .query("payments")
-          .withIndex("by_booking", (q) => q.eq("bookingId", b4.bookingId))
-          .collect(),
-      ),
-    ).toHaveLength(1);
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -953,8 +849,11 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       await ctx.t.run((c) =>
         c.db
           .query("bookings")
-          .withIndex("by_org_client_request", (q) =>
-            q.eq("organizationId", orgId).eq("clientRequestId", "staff-idem-1"),
+          .withIndex("by_org_creator_client_request", (q) =>
+            q
+              .eq("organizationId", orgId)
+              .eq("createdByProfileId", shop.dana.id)
+              .eq("clientRequestId", "staff-idem-1"),
           )
           .collect(),
       ),
@@ -1008,38 +907,12 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("line edits: open intent reservations floor totals; frozen line kind survives price item kind change", async () => {
+  test("line edits: frozen line kind survives price item kind change", async () => {
     const ctx = await setupUsers();
     const shop = await setupShop(ctx, "Line Review Lab");
     const orgId = shop.organizationId;
     const e = env(ctx, orgId, shop.flatTypeId);
     const start = nextMonday9am();
-
-    const b = await e.book(e.h, "Reserved floor");
-    await e.intent(e.h, b.bookingId, 10_000);
-    const line = (await e.lines(b.bookingId))[0];
-    if (!line) throw new Error("line missing");
-
-    await rejects(
-      e.m.mutation(api.bookings.lines.updateBookingLinePricing, {
-        organizationId: orgId,
-        bookingId: b.bookingId,
-        lineId: line._id,
-        setupFeeCents: 5_000,
-        rateCents: 0,
-        unitName: "unit",
-      }),
-      /less than the amount already paid or reserved/,
-    );
-    await rejects(
-      e.m.mutation(api.bookings.lines.deleteBookingLine, {
-        organizationId: orgId,
-        bookingId: b.bookingId,
-        lineId: line._id,
-      }),
-      /less than the amount already paid or reserved/,
-    );
-    expect((await e.getB(b.bookingId))?.totalCents).toBe(12_000);
 
     const { priceBookId } = await e.m.mutation(
       api.catalog.priceBooks.createPriceBook,
@@ -1999,40 +1872,10 @@ describe("WS-I2 bookings regression coverage (T03-02/T03-03)", () => {
     expect(getBookingWorkflow("resource_booking")).toBe(
       RESOURCE_BOOKING_WORKFLOW,
     );
-    expect(PAYMENT_INTENT_PROVIDER_PREFIXES).toEqual(["manual", "stub"]);
     expect(DEFAULT_PAYMENT_SCAN_LIMIT).toBe(200);
-    expect(typeof getPaymentIntentById).toBe("function");
     expect(typeof listBookingMaterialsByLine).toBe("function");
     expect(typeof resolveProofFiles).toBe("function");
     expect(typeof normalizePricingVariant).toBe("function");
     expect(typeof kernelBookWithRowUnits).toBe("function");
-    expect(parseProviderPaymentIntentReference("stub:intent_1")).toEqual({
-      prefix: "stub",
-      rawId: "intent_1",
-    });
-    expect(
-      paymentIntentReferenceMatches(
-        {
-          _id: "intent_1" as Id<"paymentIntents">,
-          provider: "manual",
-          externalRef: "ref_1",
-        },
-        "ref_1",
-      ),
-    ).toBe(true);
-    expect(
-      sumReservedIntentCents(
-        [
-          {
-            _id: "intent_1" as Id<"paymentIntents">,
-            organizationId: "org_1" as Id<"organizations">,
-            status: "requiresAction",
-            expiresAt: 100,
-            amountCents: 250,
-          },
-        ],
-        { now: 50 },
-      ),
-    ).toBe(250);
   });
 });
