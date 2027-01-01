@@ -1,14 +1,8 @@
 import { describe, expect, test } from "vitest";
 import type { Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import {
-  listMaterialsForViewer,
-  listMaterialsForViewerPage,
-} from "../convex/catalog/service/materials";
-import {
-  listResources,
-  listResourcesPage,
-} from "../convex/catalog/service/resources";
+import { listMaterialsForViewer } from "../convex/catalog/service/materials";
+import { listResources } from "../convex/catalog/service/resources";
 import {
   listEventTypesForViewer,
   listEventTypesForViewerPage,
@@ -17,7 +11,7 @@ import { collectAllPages, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
 describe("visible catalog & event-type list pagination and isolation", () => {
-  test("materials: indexed clean lookup never starves behind pending/flagged rows and reports honest truncation", async () => {
+  test("materials: indexed clean lookup never starves behind pending/flagged rows and respects limits", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "Visible Materials Indexed");
     const seeded = await ctx.t.run(async (c) => {
@@ -46,15 +40,6 @@ describe("visible catalog & event-type list pagination and isolation", () => {
       }
       return { cleanIds };
     });
-    const page = (viewerIsStaff: boolean, limit: number, cursor?: string) =>
-      ctx.t.run((c) =>
-        listMaterialsForViewerPage(c, {
-          organizationId: org,
-          viewerIsStaff,
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
-      );
 
     // Non-staff sees only clean rows, never hidden rows or moderation metadata.
     const nonStaffAll = await ctx.t.run((c) =>
@@ -63,46 +48,35 @@ describe("visible catalog & event-type list pagination and isolation", () => {
     expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.cleanIds);
     expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
 
-    // Honest +1 look-ahead for non-staff: exact cap => truncated: false; cap-1 => truncated: true.
-    const nonStaffExact = await page(false, 5);
-    expect(nonStaffExact.items).toHaveLength(5);
-    expect(nonStaffExact.truncated).toBe(false);
-    expect(nonStaffExact.nextCursor).toBeUndefined();
-
-    const nonStaffCut = await page(false, 4);
-    expect(nonStaffCut.items).toHaveLength(4);
-    expect(nonStaffCut.truncated).toBe(true);
-    expect(nonStaffCut.nextCursor).toBeDefined();
-
-    // Multi-page traversal across categories yields disjoint, complete results.
-    const nonStaffPaged = await collectAllPages((cursor) =>
-      page(false, 2, cursor),
+    // Staff sees all 45 rows (pending + flagged + clean) within the limit.
+    const staffAll = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, { organizationId: org, viewerIsStaff: true }),
     );
-    expect(nonStaffPaged.pageCount).toBe(3);
-    expect(nonStaffPaged.items.map((row) => row._id)).toEqual(seeded.cleanIds);
+    expect(staffAll).toHaveLength(45);
+    expect(staffAll.some((r) => r.moderationStatus === "pending")).toBe(true);
 
-    // Staff sees all 45 rows (pending + flagged + clean) with honest truncation.
-    const staffExact = await page(true, 45);
-    expect(staffExact.items).toHaveLength(45);
-    expect(staffExact.truncated).toBe(false);
-    expect(staffExact.items.some((r) => r.moderationStatus === "pending")).toBe(
-      true,
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 3,
+      }),
+    );
+    expect(nonStaffLimited.map((row) => row._id)).toEqual(
+      seeded.cleanIds.slice(0, 3),
     );
 
-    const staffCut = await page(true, 10);
-    expect(staffCut.items).toHaveLength(10);
-    expect(staffCut.truncated).toBe(true);
-    expect(staffCut.nextCursor).toBeDefined();
-
-    const staffPaged = await collectAllPages((cursor) =>
-      page(true, 15, cursor),
+    const staffLimited = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 10,
+      }),
     );
-    expect(staffPaged.pageCount).toBe(3);
-    expect(staffPaged.items).toHaveLength(45);
-    expect(new Set(staffPaged.items.map((row) => row._id)).size).toBe(45);
+    expect(staffLimited).toHaveLength(10);
   });
 
-  test("resources: indexed clean lookup never starves behind pending/flagged rows and reports honest truncation", async () => {
+  test("resources: indexed clean lookup never starves behind pending/flagged rows and respects limits", async () => {
     const ctx = await setupUsers();
     const org = await insertOrg(ctx.t, "Visible Resources Indexed");
     const seeded = await ctx.t.run(async (c) => {
@@ -152,15 +126,6 @@ describe("visible catalog & event-type list pagination and isolation", () => {
       }
       return { cleanOrdered };
     });
-    const page = (viewerIsStaff: boolean, limit: number, cursor?: string) =>
-      ctx.t.run((c) =>
-        listResourcesPage(c, {
-          organizationId: org,
-          viewerIsStaff,
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-        }),
-      );
 
     // Non-staff sees only clean rows, never leaks pending/failed rows.
     const nonStaffAll = await ctx.t.run((c) =>
@@ -169,29 +134,30 @@ describe("visible catalog & event-type list pagination and isolation", () => {
     expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.cleanOrdered);
     expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
 
-    // Exact cap vs cap+1 look-ahead for non-staff and staff.
-    const nonStaffExact = await page(false, 5);
-    expect(nonStaffExact.items).toHaveLength(5);
-    expect(nonStaffExact.truncated).toBe(false);
-
-    const nonStaffPaged = await collectAllPages((cursor) =>
-      page(false, 2, cursor),
+    const staffAll = await ctx.t.run((c) =>
+      listResources(c, { organizationId: org, viewerIsStaff: true }),
     );
-    expect(nonStaffPaged.pageCount).toBe(3);
-    expect(nonStaffPaged.items.map((row) => row._id)).toEqual(
-      seeded.cleanOrdered,
+    expect(staffAll).toHaveLength(45);
+
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listResources(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 3,
+      }),
+    );
+    expect(nonStaffLimited.map((row) => row._id)).toEqual(
+      seeded.cleanOrdered.slice(0, 3),
     );
 
-    const staffExact = await page(true, 45);
-    expect(staffExact.items).toHaveLength(45);
-    expect(staffExact.truncated).toBe(false);
-
-    const staffPaged = await collectAllPages((cursor) =>
-      page(true, 12, cursor),
+    const staffLimited = await ctx.t.run((c) =>
+      listResources(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 12,
+      }),
     );
-    expect(staffPaged.pageCount).toBe(4);
-    expect(staffPaged.items).toHaveLength(45);
-    expect(new Set(staffPaged.items.map((row) => row._id)).size).toBe(45);
+    expect(staffLimited).toHaveLength(12);
   });
 
   test("event types: public+unlisted merge order, non-staff isolation, and honest truncation for both tiers", async () => {
@@ -393,21 +359,21 @@ describe("visible catalog & event-type list pagination and isolation", () => {
       }
     });
 
-    // Exactly 500 rows with default limit (omitted): truncated === false.
-    const pageAll = async (c: MutationCtx) => ({
-      materialsNonStaff: await listMaterialsForViewerPage(c, {
+    // Exactly 500 rows with default limit (omitted).
+    const listAll = async (c: MutationCtx) => ({
+      materialsNonStaff: await listMaterialsForViewer(c, {
         organizationId: org,
         viewerIsStaff: false,
       }),
-      materialsStaff: await listMaterialsForViewerPage(c, {
+      materialsStaff: await listMaterialsForViewer(c, {
         organizationId: org,
         viewerIsStaff: true,
       }),
-      resourcesNonStaff: await listResourcesPage(c, {
+      resourcesNonStaff: await listResources(c, {
         organizationId: org,
         viewerIsStaff: false,
       }),
-      resourcesStaff: await listResourcesPage(c, {
+      resourcesStaff: await listResources(c, {
         organizationId: org,
         viewerIsStaff: true,
       }),
@@ -420,43 +386,37 @@ describe("visible catalog & event-type list pagination and isolation", () => {
         viewerIsStaff: true,
       }),
     });
-    const at500 = await ctx.t.run(pageAll);
-    for (const page of Object.values(at500)) {
+    const at500 = await ctx.t.run(listAll);
+    expect(at500.materialsNonStaff).toHaveLength(500);
+    expect(at500.materialsStaff).toHaveLength(500);
+    expect(at500.resourcesNonStaff).toHaveLength(500);
+    expect(at500.resourcesStaff).toHaveLength(500);
+    for (const page of [at500.eventTypesNonStaff, at500.eventTypesStaff]) {
       expect(page.items).toHaveLength(500);
       expect(page.truncated).toBe(false);
       expect(page.hasMore).toBe(false);
       expect(page.nextCursor).toBeUndefined();
     }
 
-    // Insert 501st row for each entity -> default cap flips to truncated === true.
-    const extraIds = await ctx.t.run(async (c) => ({
-      materialId: await insertMaterial(c, 500),
-      resourceId: await insertResource(c, 500),
-      eventTypeId: await insertEventType(c, 500, "public"),
-    }));
+    // Insert 501st row for each entity -> default caps stay bounded.
+    const eventTypeId = await ctx.t.run(async (c) => {
+      await insertMaterial(c, 500);
+      await insertResource(c, 500);
+      return await insertEventType(c, 500, "public");
+    });
     const at501 = await ctx.t.run(async (c) => {
       const {
-        materialsNonStaff: mat1,
-        resourcesNonStaff: res1,
+        materialsNonStaff,
+        materialsStaff,
+        resourcesNonStaff,
+        resourcesStaff,
         eventTypesNonStaff: evt1,
-      } = await pageAll(c);
+      } = await listAll(c);
       return {
-        mat1,
-        mat2: mat1?.nextCursor
-          ? await listMaterialsForViewerPage(c, {
-              organizationId: org,
-              viewerIsStaff: false,
-              cursor: mat1.nextCursor,
-            })
-          : null,
-        res1,
-        res2: res1?.nextCursor
-          ? await listResourcesPage(c, {
-              organizationId: org,
-              viewerIsStaff: false,
-              cursor: res1.nextCursor,
-            })
-          : null,
+        materialsNonStaff,
+        materialsStaff,
+        resourcesNonStaff,
+        resourcesStaff,
         evt1,
         evt2: evt1?.nextCursor
           ? await listEventTypesForViewerPage(c, {
@@ -468,22 +428,15 @@ describe("visible catalog & event-type list pagination and isolation", () => {
       };
     });
 
-    expect(at501.mat1.items).toHaveLength(500);
-    expect(at501.mat1.truncated).toBe(true);
-    expect(at501.mat1.hasMore).toBe(true);
-    expect(at501.mat2?.items.map((r) => r._id)).toEqual([extraIds.materialId]);
-    expect(at501.mat2?.truncated).toBe(false);
-
-    expect(at501.res1.items).toHaveLength(500);
-    expect(at501.res1.truncated).toBe(true);
-    expect(at501.res1.hasMore).toBe(true);
-    expect(at501.res2?.items.map((r) => r._id)).toEqual([extraIds.resourceId]);
-    expect(at501.res2?.truncated).toBe(false);
+    expect(at501.materialsNonStaff).toHaveLength(500);
+    expect(at501.materialsStaff).toHaveLength(500);
+    expect(at501.resourcesNonStaff).toHaveLength(500);
+    expect(at501.resourcesStaff).toHaveLength(500);
 
     expect(at501.evt1.items).toHaveLength(500);
     expect(at501.evt1.truncated).toBe(true);
     expect(at501.evt1.hasMore).toBe(true);
-    expect(at501.evt2?.items.map((r) => r._id)).toEqual([extraIds.eventTypeId]);
+    expect(at501.evt2?.items.map((r) => r._id)).toEqual([eventTypeId]);
     expect(at501.evt2?.truncated).toBe(false);
   }, 30_000);
 });

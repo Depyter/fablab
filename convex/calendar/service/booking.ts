@@ -17,7 +17,7 @@ import {
 } from "../../bookings/service";
 import {
   listPriceBookRowsPage,
-  listResourceDocsPage,
+  listResourceDocsWindow,
 } from "../../catalog/service";
 import {
   getEventTypeById,
@@ -688,7 +688,7 @@ export async function getCalendarFrameForViewer(
   if (priceBookTruncation.truncated) truncated = true;
   let resources: CalendarFrameResourceDto[] = [];
   if (staffTier) {
-    const resourceScan = await listResourceDocsPage(ctx, {
+    const resourceScan = await listResourceDocsWindow(ctx, {
       organizationId,
       limit: MAX_FRAME_RESOURCES,
     });

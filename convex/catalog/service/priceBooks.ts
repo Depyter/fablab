@@ -8,8 +8,7 @@ import {
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { hasEventTypesReferencingPriceBook } from "../../events/service";
-import { resolveScanLimit } from "../../lib/invariants";
-import { toLookaheadRowsPage } from "../../lib/pagination";
+import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";
 import {
   assertCurrencyCode,
   assertNonNegativeCents,
@@ -66,7 +65,7 @@ export async function listPriceBookRowsPage(
     .query("priceItems")
     .withIndex("by_book", (q) => q.eq("priceBookId", priceBookId))
     .take(resolvedLimit + 1);
-  return toLookaheadRowsPage(raw, resolvedLimit);
+  return sliceLookaheadPage(raw, resolvedLimit);
 }
 export interface PriceItemInput {
   itemId: string;

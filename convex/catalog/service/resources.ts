@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import {
   maxConcurrentUsage,
   type QuantifiedWindow,
@@ -26,14 +27,7 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import {
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  encodeCursorTimeFields,
-  normalizeCursorId,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 import {
   assertNoBlockingOccurrence,
   assertNoEventTypeReferences,
@@ -46,11 +40,6 @@ import {
 } from "./helpers";
 
 const MAX_CATALOG_LIST = 500;
-const RESOURCE_STATUS_SET = new Set<string>([
-  "available",
-  "maintenance",
-  "unavailable",
-]);
 const MAX_RESOURCE_OCCURRENCE_SCAN = 1000;
 const MAX_RESOURCE_BOOKING_LINE_SCAN = 1000;
 const MAX_EVENT_TYPE_REFERENCE_SCAN = 1000;
@@ -148,169 +137,56 @@ export async function getResourceById(
     ? resource
     : null;
 }
-export interface ListResourceDocsPageArgs {
-  organizationId: Id<"organizations">;
-  limit?: number;
-  cursor?: string;
-}
-export interface ListResourceDocsPageResult {
+async function scanResourceDocs(
+  ctx: Pick<QueryCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    limit: number;
+    visibleOnly: boolean;
+  },
+): Promise<{
   rows: Array<Doc<"catalogResources">>;
   truncated: boolean;
-  nextCursor?: string;
-}
-interface ResourcePageCursor {
-  status: CatalogResourceStatus;
-  creationTime: number;
-  id: Id<"catalogResources">;
-}
-const RESOURCE_PAGE_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "status",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-function isCatalogResourceStatus(
-  value: unknown,
-): value is CatalogResourceStatus {
-  return typeof value === "string" && RESOURCE_STATUS_SET.has(value);
-}
-function decodeResourcePageCursor(
-  ctx: Pick<QueryCtx, "db">,
-  raw: string,
-): ResourcePageCursor {
-  const message = "Invalid resource page cursor";
-  const record = decodeJsonCursorObject(raw, "resource page cursor");
-  const keys = Object.keys(record);
-  const status = record.status;
-  if (
-    keys.length < 3 ||
-    keys.length > 4 ||
-    keys.some((key) => !RESOURCE_PAGE_CURSOR_KEYS.has(key)) ||
-    !isCatalogResourceStatus(status)
-  ) {
-    throw new ConvexError(message);
-  }
-  const rawId = record.id;
-  if (typeof rawId !== "string" || rawId.length === 0) {
-    throw new ConvexError(message);
-  }
-  const id = normalizeCursorId(
-    rawId,
-    message,
-    typeof ctx.db.normalizeId === "function"
-      ? (value) => ctx.db.normalizeId("catalogResources", value)
-      : undefined,
-  );
+}> {
+  const raw = args.visibleOnly
+    ? await stream(ctx.db, schema)
+        .query("catalogResources")
+        .withIndex("by_org_moderation_status", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("moderationStatus", "clean"),
+        )
+        .order("asc")
+        .filterWith((row) =>
+          Promise.resolve(isModerationVisible(row.moderationStatus)),
+        )
+        .take(args.limit + 1)
+    : await ctx.db
+        .query("catalogResources")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", args.organizationId),
+        )
+        .order("asc")
+        .take(args.limit + 1);
+  const truncated = raw.length > args.limit;
   return {
-    status,
-    creationTime: decodeLegacyCursorTimeFields(record, message),
-    id,
+    rows: truncated ? raw.slice(0, args.limit) : raw,
+    truncated,
   };
 }
-function encodeResourcePageCursor(resource: Doc<"catalogResources">): string {
-  return JSON.stringify({
-    status: resource.status,
-    ...encodeCursorTimeFields(resource._creationTime),
-    id: resource._id,
+export async function listResourceDocsWindow(
+  ctx: Pick<QueryCtx, "db">,
+  args: { organizationId: Id<"organizations">; limit?: number },
+): Promise<{
+  rows: Array<Doc<"catalogResources">>;
+  truncated: boolean;
+}> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  return await scanResourceDocs(ctx, {
+    organizationId: args.organizationId,
+    limit,
+    visibleOnly: false,
   });
-}
-async function scanResourcePage(
-  ctx: Pick<QueryCtx, "db">,
-  args: ListResourceDocsPageArgs,
-  limit: number,
-  moderationVisible: boolean,
-): Promise<Array<Doc<"catalogResources">>> {
-  const cursor =
-    args.cursor !== undefined
-      ? decodeResourcePageCursor(ctx, args.cursor)
-      : null;
-  if (cursor === null) {
-    return moderationVisible
-      ? await ctx.db
-          .query("catalogResources")
-          .withIndex("by_org_moderation_status", (q) =>
-            q
-              .eq("organizationId", args.organizationId)
-              .eq("moderationStatus", "clean"),
-          )
-          .order("asc")
-          .take(limit + 1)
-      : await ctx.db
-          .query("catalogResources")
-          .withIndex("by_org_status", (q) =>
-            q.eq("organizationId", args.organizationId),
-          )
-          .order("asc")
-          .take(limit + 1);
-  }
-  const sameStatus = moderationVisible
-    ? await ctx.db
-        .query("catalogResources")
-        .withIndex("by_org_moderation_status", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("moderationStatus", "clean")
-            .eq("status", cursor.status)
-            .gte("_creationTime", cursor.creationTime),
-        )
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter((q) => timeIdTieBreakFilter(q, cursor))
-        .take(limit + 1)
-    : await ctx.db
-        .query("catalogResources")
-        .withIndex("by_org_status", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("status", cursor.status)
-            .gte("_creationTime", cursor.creationTime),
-        )
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter((q) => timeIdTieBreakFilter(q, cursor))
-        .take(limit + 1);
-  if (sameStatus.length > limit) return sameStatus;
-  const remaining = limit - sameStatus.length;
-  const laterStatuses = moderationVisible
-    ? await ctx.db
-        .query("catalogResources")
-        .withIndex("by_org_moderation_status", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("moderationStatus", "clean")
-            .gt("status", cursor.status),
-        )
-        .order("asc")
-        .take(remaining + 1)
-    : await ctx.db
-        .query("catalogResources")
-        .withIndex("by_org_status", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .gt("status", cursor.status),
-        )
-        .order("asc")
-        .take(remaining + 1);
-  return [...sameStatus, ...laterStatuses];
-}
-export async function listResourceDocsPage(
-  ctx: Pick<QueryCtx, "db">,
-  args: ListResourceDocsPageArgs,
-): Promise<ListResourceDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
-  const raw = await scanResourcePage(ctx, args, limit, false);
-  return toLookaheadRowsPage(raw, limit, encodeResourcePageCursor);
-}
-async function listVisibleResourceDocsPage(
-  ctx: Pick<QueryCtx, "db">,
-  args: ListResourceDocsPageArgs,
-): Promise<ListResourceDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
-  const raw = await scanResourcePage(ctx, args, limit, true);
-  const visible = raw.filter((row) =>
-    isModerationVisible(row.moderationStatus),
-  );
-  return toLookaheadRowsPage(visible, limit, encodeResourcePageCursor);
 }
 export interface ApplyResourceModerationStateArgs {
   resourceId: Id<"catalogResources">;
@@ -692,44 +568,20 @@ export interface ListResourcesArgs {
   viewerIsStaff: boolean;
   limit?: number;
 }
-export interface ListResourcesPageArgs extends ListResourcesArgs {
-  cursor?: string;
-}
-export interface ListResourcesPageResult {
-  items: ResourceListDto[];
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-export async function listResourcesPage(
-  ctx: Pick<QueryCtx, "db" | "storage">,
-  args: ListResourcesPageArgs,
-): Promise<ListResourcesPageResult> {
-  const page = args.viewerIsStaff
-    ? await listResourceDocsPage(ctx, {
-        organizationId: args.organizationId,
-        limit: args.limit,
-        cursor: args.cursor,
-      })
-    : await listVisibleResourceDocsPage(ctx, {
-        organizationId: args.organizationId,
-        limit: args.limit,
-        cursor: args.cursor,
-      });
-  const items = await Promise.all(
-    page.rows.map((r) => withImageUrls(ctx, r, args.viewerIsStaff)),
-  );
-  return {
-    items,
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
-}
-export const listResources = async (
+export async function listResources(
   ctx: Pick<QueryCtx, "db" | "storage">,
   args: ListResourcesArgs,
-): Promise<ResourceListDto[]> => (await listResourcesPage(ctx, args)).items;
+): Promise<ResourceListDto[]> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  const { rows } = await scanResourceDocs(ctx, {
+    organizationId: args.organizationId,
+    limit,
+    visibleOnly: !args.viewerIsStaff,
+  });
+  return await Promise.all(
+    rows.map((row) => withImageUrls(ctx, row, args.viewerIsStaff)),
+  );
+}
 export interface GetResourceArgs {
   organizationId: Id<"organizations">;
   viewerIsStaff: boolean;

@@ -1,4 +1,5 @@
 import { ConvexError } from "convex/values";
+import { stream } from "convex-helpers/server/stream";
 import { applyStockMovement, deriveStockStatus } from "../../../shared/ledger";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
@@ -27,14 +28,7 @@ import {
   isModerationVisible,
   type ModerationStatus,
 } from "../../lib/moderationState";
-import {
-  createScopedTimeIdCursorCodec,
-  decodeJsonCursorObject,
-  decodeLegacyCursorTimeFields,
-  normalizeCursorId,
-  timeIdTieBreakFilter,
-  toLookaheadRowsPage,
-} from "../../lib/pagination";
+import schema from "../../schema";
 import {
   assertNoBlockingOccurrence,
   assertNoEventTypeReferences,
@@ -151,169 +145,6 @@ async function requireMaterialInOrganization(
     throw new ConvexError("Material not found in this organization");
   }
   return material;
-}
-export interface ListMaterialDocsPageArgs {
-  organizationId: Id<"organizations">;
-  limit?: number;
-  cursor?: string;
-}
-export interface ListMaterialDocsPageResult {
-  rows: Array<Doc<"catalogMaterials">>;
-  truncated: boolean;
-  nextCursor?: string;
-}
-interface MaterialPageCursor {
-  category: string;
-  creationTime: number;
-  id: Id<"catalogMaterials">;
-}
-const LEGACY_MATERIAL_CURSOR_KEYS: ReadonlySet<string> = new Set([
-  "category",
-  "creationTime",
-  "creationTimeFraction",
-  "id",
-]);
-const materialCursorCodec = createScopedTimeIdCursorCodec<"catalogMaterials">(
-  "material page cursor",
-);
-function decodeMaterialPageCursor(
-  ctx: ReadCtx,
-  raw: string,
-): MaterialPageCursor {
-  const message = "Invalid material page cursor";
-  const record = decodeJsonCursorObject(raw, "material page cursor");
-  if (Object.hasOwn(record, "scope")) {
-    const category = record.scope;
-    if (typeof category !== "string") {
-      throw new ConvexError(message);
-    }
-    const cursor = materialCursorCodec.decode(raw, {
-      scope: category,
-      normalizeId: (id) =>
-        normalizeCursorId(
-          id,
-          message,
-          typeof ctx.db.normalizeId === "function"
-            ? (value) => ctx.db.normalizeId("catalogMaterials", value)
-            : undefined,
-        ),
-    });
-    return { category, ...cursor };
-  }
-  // Legacy cursors encoded `{ category, creationTime, id }`.
-  const keys = Object.keys(record);
-  const category = record.category;
-  if (
-    keys.length < 3 ||
-    keys.length > 4 ||
-    keys.some((key) => !LEGACY_MATERIAL_CURSOR_KEYS.has(key)) ||
-    typeof category !== "string"
-  ) {
-    throw new ConvexError(message);
-  }
-  const creationTime = decodeLegacyCursorTimeFields(record, message);
-  const rawId = record.id;
-  if (typeof rawId !== "string" || rawId.length === 0) {
-    throw new ConvexError(message);
-  }
-  const id = normalizeCursorId(
-    rawId,
-    message,
-    typeof ctx.db.normalizeId === "function"
-      ? (value) => ctx.db.normalizeId("catalogMaterials", value)
-      : undefined,
-  );
-  return { category, creationTime, id };
-}
-function encodeMaterialPageCursor(material: Doc<"catalogMaterials">): string {
-  return materialCursorCodec.encode(material, material.category);
-}
-async function scanMaterialPage(
-  ctx: ReadCtx,
-  args: ListMaterialDocsPageArgs,
-  limit: number,
-  moderationVisible: boolean,
-): Promise<Array<Doc<"catalogMaterials">>> {
-  const cursor =
-    args.cursor !== undefined
-      ? decodeMaterialPageCursor(ctx, args.cursor)
-      : null;
-  if (cursor === null) {
-    return moderationVisible
-      ? await ctx.db
-          .query("catalogMaterials")
-          .withIndex("by_org_moderation_category", (q) =>
-            q
-              .eq("organizationId", args.organizationId)
-              .eq("moderationStatus", "clean"),
-          )
-          .order("asc")
-          .take(limit + 1)
-      : await ctx.db
-          .query("catalogMaterials")
-          .withIndex("by_org_category", (q) =>
-            q.eq("organizationId", args.organizationId),
-          )
-          .order("asc")
-          .take(limit + 1);
-  }
-  const sameCategory = moderationVisible
-    ? await ctx.db
-        .query("catalogMaterials")
-        .withIndex("by_org_moderation_category", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("moderationStatus", "clean")
-            .eq("category", cursor.category)
-            .gte("_creationTime", cursor.creationTime),
-        )
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter((q) => timeIdTieBreakFilter(q, cursor))
-        .take(limit + 1)
-    : await ctx.db
-        .query("catalogMaterials")
-        .withIndex("by_org_category", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("category", cursor.category)
-            .gte("_creationTime", cursor.creationTime),
-        )
-        .order("asc")
-        // eslint-disable-next-line @convex-dev/no-filter-in-query
-        .filter((q) => timeIdTieBreakFilter(q, cursor))
-        .take(limit + 1);
-  if (sameCategory.length > limit) return sameCategory;
-  const remaining = limit - sameCategory.length;
-  const laterCategories = moderationVisible
-    ? await ctx.db
-        .query("catalogMaterials")
-        .withIndex("by_org_moderation_category", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .eq("moderationStatus", "clean")
-            .gt("category", cursor.category),
-        )
-        .order("asc")
-        .take(remaining + 1)
-    : await ctx.db
-        .query("catalogMaterials")
-        .withIndex("by_org_category", (q) =>
-          q
-            .eq("organizationId", args.organizationId)
-            .gt("category", cursor.category),
-        )
-        .order("asc")
-        .take(remaining + 1);
-  return [...sameCategory, ...laterCategories];
-}
-export async function listMaterialDocsPage(
-  ctx: ReadCtx,
-  args: ListMaterialDocsPageArgs,
-): Promise<ListMaterialDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
-  const raw = await scanMaterialPage(ctx, args, limit, false);
-  return toLookaheadRowsPage(raw, limit, encodeMaterialPageCursor);
 }
 export interface ApplyMaterialModerationStateArgs {
   materialId: Id<"catalogMaterials">;
@@ -799,60 +630,39 @@ export interface ListMaterialsForViewerArgs {
   viewerIsStaff: boolean;
   limit?: number;
 }
-export interface ListMaterialsForViewerPageArgs
-  extends ListMaterialsForViewerArgs {
-  cursor?: string;
-}
-export interface ListMaterialsForViewerPageResult {
-  items: MaterialDto[];
-  truncated: boolean;
-  hasMore: boolean;
-  nextCursor?: string;
-}
-async function listVisibleMaterialDocsPage(
-  ctx: ReadCtx,
-  args: ListMaterialDocsPageArgs,
-): Promise<ListMaterialDocsPageResult> {
-  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
-  const raw = await scanMaterialPage(ctx, args, limit, true);
-  const visible = raw.filter((row) =>
-    isModerationVisible(row.moderationStatus),
-  );
-  return toLookaheadRowsPage(visible, limit, encodeMaterialPageCursor);
-}
-export async function listMaterialsForViewerPage(
+export async function listMaterialsForViewer(
   ctx: ReadStorageCtx,
-  args: ListMaterialsForViewerPageArgs,
-): Promise<ListMaterialsForViewerPageResult> {
-  const page = args.viewerIsStaff
-    ? await listMaterialDocsPage(ctx, {
-        organizationId: args.organizationId,
-        limit: args.limit,
-        cursor: args.cursor,
-      })
-    : await listVisibleMaterialDocsPage(ctx, {
-        organizationId: args.organizationId,
-        limit: args.limit,
-        cursor: args.cursor,
-      });
+  args: ListMaterialsForViewerArgs,
+): Promise<MaterialDto[]> {
+  const limit = resolveScanLimit(args.limit, MAX_CATALOG_LIST);
+  const rows = args.viewerIsStaff
+    ? await ctx.db
+        .query("catalogMaterials")
+        .withIndex("by_org_category", (q) =>
+          q.eq("organizationId", args.organizationId),
+        )
+        .order("asc")
+        .take(limit)
+    : await stream(ctx.db, schema)
+        .query("catalogMaterials")
+        .withIndex("by_org_moderation_category", (q) =>
+          q
+            .eq("organizationId", args.organizationId)
+            .eq("moderationStatus", "clean"),
+        )
+        .order("asc")
+        .filterWith((row) =>
+          Promise.resolve(isModerationVisible(row.moderationStatus)),
+        )
+        .take(limit);
   const items: MaterialDto[] = [];
-  for (const row of page.rows) {
+  for (const row of rows) {
     items.push(
       toDto(row, args.viewerIsStaff, await resolveMaterialImage(ctx, row)),
     );
   }
-  return {
-    items,
-    truncated: page.truncated,
-    hasMore: page.truncated,
-    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-  };
+  return items;
 }
-export const listMaterialsForViewer = async (
-  ctx: ReadStorageCtx,
-  args: ListMaterialsForViewerArgs,
-): Promise<MaterialDto[]> =>
-  (await listMaterialsForViewerPage(ctx, args)).items;
 export interface GetMaterialForViewerArgs {
   organizationId: Id<"organizations">;
   materialId: Id<"catalogMaterials">;
