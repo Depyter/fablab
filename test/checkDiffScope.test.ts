@@ -96,6 +96,27 @@ describe("check-diff-scope analysis", () => {
     expect(report.metrics.contexts).toEqual(["bookings"]);
   });
 
+  test("exempts the dev dummy-data seeder from bounded-context counting but not LOC", () => {
+    const report = scopeTool.analyzeDiffEntries([
+      {
+        path: "convex/admin/dummyData.ts",
+        status: "M",
+        added: 20,
+        deleted: 5,
+      },
+      {
+        path: "convex/bookings/service/a.ts",
+        status: "M",
+        added: 10,
+        deleted: 0,
+      },
+    ]);
+
+    expect(report.ok).toBe(true);
+    expect(report.metrics.contexts).toEqual(["bookings"]);
+    expect(report.metrics.prodNetLoc).toBe(25);
+  });
+
   test("never penalizes pure deletions even across many files", () => {
     const deletions: DiffEntry[] = Array.from({ length: 25 }, (_, index) => ({
       path: `convex/bookings/service/dead_${index}.ts`,
@@ -187,6 +208,16 @@ describe("check-diff-scope analysis", () => {
       { path: "src/new.ts", status: "R", added: 3, deleted: 1 },
       { path: "public/logo.png", status: "M", added: 0, deleted: 0 },
     ]);
+  });
+
+  test("CLI rejects --head without --base", () => {
+    const result = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--head", "HEAD"],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--head requires --base");
   });
 
   test("CLI strict mode fails over budget and honors explicit --override", () => {

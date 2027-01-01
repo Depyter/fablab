@@ -30,6 +30,9 @@ const IGNORED_PATTERNS = [
 ];
 
 const NON_CONTEXT_CONVEX_DIRS = new Set(["lib", "_generated", "betterAuth"]);
+// docs/contexts.md exempts the development-only seeder: it intentionally
+// touches every table across all bounded contexts.
+const NON_CONTEXT_CONVEX_PATHS = new Set(["convex/admin/dummyData.ts"]);
 
 export function isIgnoredPath(filePath) {
   return (
@@ -57,6 +60,7 @@ export function isProductionCodePath(filePath) {
 
 export function boundedContextOf(filePath) {
   if (!isProductionCodePath(filePath)) return null;
+  if (NON_CONTEXT_CONVEX_PATHS.has(filePath)) return null;
   const match = /^convex\/([^/]+)\//.exec(filePath);
   const ctx = match?.[1];
   if (!ctx || NON_CONTEXT_CONVEX_DIRS.has(ctx)) return null;
@@ -339,6 +343,9 @@ function parseCliArgs(argv) {
   }
   if (opts.staged && opts.base) {
     throw new Error("Cannot combine --staged with --base");
+  }
+  if (opts.head && !opts.base) {
+    throw new Error("--head requires --base");
   }
   return opts;
 }
