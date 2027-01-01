@@ -56,7 +56,7 @@ function assertWallParts(w: WallTimeParts): void {
 export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
   assertEpochMs(epochMs, "epochMs");
   const date = new TZDate(epochMs, timeZone);
-  return {
+  const parts: WallTimeParts = {
     year: date.getFullYear(),
     month: date.getMonth() + 1,
     day: date.getDate(),
@@ -64,6 +64,13 @@ export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
     minute: date.getMinutes(),
     second: date.getSeconds(),
   };
+  if (
+    !Number.isFinite(date.getTime()) ||
+    Object.values(parts).some((value) => !Number.isFinite(value))
+  ) {
+    throw new RangeError(`Invalid time zone: ${timeZone}`);
+  }
+  return parts;
 }
 
 export function getTimezoneOffsetMinutes(
@@ -71,7 +78,11 @@ export function getTimezoneOffsetMinutes(
   timeZone: string,
 ): number {
   assertEpochMs(epochMs, "epochMs");
-  return tzOffset(timeZone, new Date(epochMs));
+  const offset = tzOffset(timeZone, new Date(epochMs));
+  if (!Number.isFinite(offset)) {
+    throw new RangeError(`Invalid time zone: ${timeZone}`);
+  }
+  return offset;
 }
 
 function sameWall(a: WallTimeParts, b: WallTimeParts): boolean {
@@ -117,7 +128,10 @@ export function wallTimeToEpoch(
     throw new Error(`Invalid onAmbiguous option: ${String(onAmbiguous)}`);
   }
   assertWallParts(wall);
-  const base = Date.UTC(
+  if (!Number.isFinite(tzOffset(timeZone, new Date(0)))) {
+    throw new RangeError(`Invalid time zone: ${timeZone}`);
+  }
+  let base = Date.UTC(
     wall.year,
     wall.month - 1,
     wall.day,
@@ -130,7 +144,8 @@ export function wallTimeToEpoch(
     const d = new Date(0);
     d.setUTCFullYear(wall.year, wall.month - 1, wall.day);
     d.setUTCHours(wall.hour, wall.minute, wall.second, 0);
-    assertEpochMs(d.getTime(), "wall time");
+    base = d.getTime();
+    assertEpochMs(base, "wall time");
   }
   const candidates: number[] = [];
   for (const delta of [-2, -1, 0, 1, 2]) {

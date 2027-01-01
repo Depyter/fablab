@@ -216,7 +216,6 @@ function oauthProxyAllowedOrigins(): string[] {
 }
 
 export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
-  const siteUrlValue = nonEmpty(env.CURRENT_SITE_URL);
   const secret = nonEmpty(env.BETTER_AUTH_SECRET);
   if (secret === undefined) {
     throw new Error("BETTER_AUTH_SECRET is not configured");
@@ -230,10 +229,7 @@ export const createAuthOptions = (ctx: GenericCtx<DataModel>) => {
     (viteEnvValue === "preview" || viteEnvValue === "development") &&
     !isProductionDeployment();
   const useSecureCookies = siteUrl !== undefined ? isHttps : !isPreview;
-  const proxyProductionUrl = resolveOAuthProxyProductionUrl(
-    siteUrlValue,
-    isPreview,
-  );
+  const proxyProductionUrl = resolveOAuthProxyProductionUrl(siteUrl, isPreview);
   if (proxyProductionUrl !== undefined && siteUrl === undefined) {
     throw new Error(
       "CURRENT_SITE_URL must be configured when OAUTH_PROXY_PRODUCTION_URL is set",

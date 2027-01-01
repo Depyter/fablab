@@ -1,7 +1,6 @@
 // Staff inbox read model: composes bounded, org-scoped provider service reads
 // into the admin inbox aggregate. No direct table access.
 import { asyncMap, pruneNull } from "convex-helpers";
-import { getAll } from "convex-helpers/server/relationships";
 import { zonedDayBounds } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
@@ -13,6 +12,8 @@ import {
   listUnverifiedPaymentDocsForOrg,
 } from "../../bookings/service";
 import {
+  getEventTypeById,
+  getOccurrenceById,
   listOccurrenceDocsByOrgWindow,
   listRegistrationDocsByOrgStatus,
 } from "../../events/service";
@@ -112,15 +113,13 @@ async function loadMoneyToVerify(
     scan,
     SECTION_LIMIT,
   );
-  const bookings = await getAll(
-    ctx.db,
-    "bookings",
-    unverifiedPayments.map((payment) => payment.bookingId),
-  );
   const items = pruneNull(
-    await asyncMap(unverifiedPayments, async (payment, index) => {
-      const booking = bookings[index];
-      if (!booking || booking.organizationId !== organizationId) return null;
+    await asyncMap(unverifiedPayments, async (payment) => {
+      const booking = await getBookingById(ctx, {
+        bookingId: payment.bookingId,
+        organizationId,
+      });
+      if (!booking) return null;
       return {
         participantName: await profileName(booking.participantProfileId),
         paymentId: payment._id,
@@ -149,32 +148,26 @@ async function loadPendingApprovals(
     order: "asc",
     limit: SECTION_LIMIT,
   });
-  const [eventTypes, occurrences] = await Promise.all([
-    getAll(
-      ctx.db,
-      "eventTypes",
-      scan.rows.map((registration) => registration.eventTypeId),
-    ),
-    getAll(
-      ctx.db,
-      "occurrences",
-      scan.rows.map((registration) => registration.occurrenceId),
-    ),
-  ]);
-  const items = await asyncMap(scan.rows, async (registration, index) => {
-    const eventType = eventTypes[index];
-    const occurrence = occurrences[index];
-    const eventTypeMatches = eventType?.organizationId === organizationId;
-    const occurrenceMatches = occurrence?.organizationId === organizationId;
+  const items = await asyncMap(scan.rows, async (registration) => {
+    const [eventType, occurrence] = await Promise.all([
+      getEventTypeById(ctx, {
+        organizationId,
+        eventTypeId: registration.eventTypeId,
+      }),
+      getOccurrenceById(ctx, {
+        organizationId,
+        occurrenceId: registration.occurrenceId,
+      }),
+    ]);
     return {
       registrationId: registration._id,
       occurrenceId: registration.occurrenceId,
-      eventTypeName: eventTypeMatches ? eventType.name : "Unknown event",
+      eventTypeName: eventType ? eventType.name : "Unknown event",
       participantId: registration.participantProfileId,
       participantName: await profileName(registration.participantProfileId),
-      occurrenceStatus: occurrenceMatches ? occurrence.status : null,
-      occurrenceStartsAt: occurrenceMatches ? occurrence.startsAt : null,
-      eventTypeStatus: eventTypeMatches ? eventType.status : null,
+      occurrenceStatus: occurrence ? occurrence.status : null,
+      occurrenceStartsAt: occurrence ? occurrence.startsAt : null,
+      eventTypeStatus: eventType ? eventType.status : null,
       createdAt: registration._creationTime,
     };
   });

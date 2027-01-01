@@ -260,3 +260,38 @@ describe("zonedDayStart on a midnight-transition spring day (L10)", () => {
     expect(bounds.endMs - bounds.startMs).toBe(23 * H);
   });
 });
+describe("invalid timeZone fails closed and early years round-trip", () => {
+  const invalid = "Invalid/Zone";
+  it("wallPartsAt throws RangeError on an invalid timeZone", () => {
+    expect(() => wallPartsAt(0, invalid)).toThrow(RangeError);
+  });
+  it("getTimezoneOffsetMinutes throws RangeError on an invalid timeZone", () => {
+    expect(() => getTimezoneOffsetMinutes(0, invalid)).toThrow(RangeError);
+  });
+  it("wallTimeToEpoch throws RangeError on an invalid timeZone", () => {
+    expect(() => wallTimeToEpoch(wall(2026, 1, 1, 12), invalid)).toThrow(
+      RangeError,
+    );
+  });
+  it("applyQuietHoursZoned throws RangeError instead of silently skipping", () => {
+    expect(() =>
+      applyQuietHoursZoned(0, {
+        startMinuteOfDay: 0,
+        endMinuteOfDay: 60,
+        timeZone: invalid,
+      }),
+    ).toThrow(RangeError);
+  });
+  it("wallTimeToEpoch round-trips year 50 instead of mapping to 1950", () => {
+    const w = wall(50, 6, 15, 12);
+    const expected = new Date(0);
+    expected.setUTCFullYear(50, 5, 15);
+    expected.setUTCHours(12, 0, 0, 0);
+    const result = wallTimeToEpoch(w, "UTC");
+    expect(result).toEqual({
+      epochMs: expected.getTime(),
+      resolution: "exact",
+    });
+    expect(wallPartsAt(result.epochMs, "UTC")).toEqual(w);
+  });
+});

@@ -145,6 +145,13 @@ const QUERY_TERMINAL_METHODS = new Set([
   "paginate",
 ]);
 const MAX_TAKE_LITERAL = 10_000;
+const RELATIONSHIP_HELPERS = new Set([
+  "getAll",
+  "getAllOrThrow",
+  "getOneFrom",
+  "getOneFromOrThrow",
+  "getManyFrom",
+]);
 
 interface SchemaTableShape {
   indexes?: ReadonlyArray<{ indexDescriptor: string }>;
@@ -606,6 +613,7 @@ interface FileFacts {
   storageUsages: string[];
   queryChains: QueryChainFact[];
   queryIterations: string[];
+  unboundedRelationshipCalls: string[];
   processEnvUsages: string[];
   identifiers: Set<string>;
 }
@@ -618,10 +626,62 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
     storageUsages: [],
     queryChains: [],
     queryIterations: [],
+    unboundedRelationshipCalls: [],
     processEnvUsages: [],
     identifiers: new Set(),
   };
   const topLevelConstants = collectTopLevelNumericConstants(sf);
+
+  const relationshipBindings = new Map<string, string>();
+  const relationshipNamespaces = new Set<string>();
+  for (const stmt of sf.statements) {
+    if (
+      !ts.isImportDeclaration(stmt) ||
+      stmt.importClause === undefined ||
+      stmt.importClause.isTypeOnly ||
+      !ts.isStringLiteralLike(stmt.moduleSpecifier) ||
+      stmt.moduleSpecifier.text !== "convex-helpers/server/relationships"
+    ) {
+      continue;
+    }
+    const bindings = stmt.importClause.namedBindings;
+    if (bindings === undefined) continue;
+    if (ts.isNamespaceImport(bindings)) {
+      relationshipNamespaces.add(bindings.name.text);
+    } else if (ts.isNamedImports(bindings)) {
+      for (const el of bindings.elements) {
+        if (el.isTypeOnly) continue;
+        relationshipBindings.set(
+          el.name.text,
+          (el.propertyName ?? el.name).text,
+        );
+      }
+    }
+  }
+  const relationshipCallInfo = (
+    call: ts.CallExpression,
+  ): { name: string; line: number } | null => {
+    const callee = unwrapTsExpr(call.expression);
+    if (ts.isIdentifier(callee)) {
+      const name = relationshipBindings.get(callee.text);
+      return name !== undefined && RELATIONSHIP_HELPERS.has(name)
+        ? { name, line: lineOf(sf, call) }
+        : null;
+    }
+    if (
+      ts.isPropertyAccessExpression(callee) ||
+      ts.isElementAccessExpression(callee)
+    ) {
+      const prop = propertyNameOf(callee);
+      if (prop === null || !RELATIONSHIP_HELPERS.has(prop)) return null;
+      const receiver = unwrapTsExpr(callee.expression);
+      return ts.isIdentifier(receiver) &&
+        relationshipNamespaces.has(receiver.text)
+        ? { name: prop, line: lineOf(sf, call) }
+        : null;
+    }
+    return null;
+  };
 
   const rootScope = createScope(null);
   rootScope.dbAliases.add("db");
@@ -911,6 +971,27 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
         });
       }
 
+      const relationship = relationshipCallInfo(node);
+      if (relationship !== null) {
+        if (relationship.name === "getManyFrom") {
+          facts.unboundedRelationshipCalls.push(
+            `${file}:${relationship.line} (getManyFrom)`,
+          );
+        }
+        const dbArg = node.arguments[0];
+        const tableArg = node.arguments[1];
+        const table =
+          tableArg !== undefined && ts.isStringLiteralLike(tableArg)
+            ? tableArg.text
+            : null;
+        facts.tableAccesses.push({
+          table,
+          system: dbArg !== undefined && isSystemDbExpr(dbArg, currentScope),
+          method: `relationships.${relationship.name}`,
+          line: relationship.line,
+        });
+      }
+
       // Only analyze outermost CallExpression of a fluent query chain.
       const isOuterCall = !(
         (ts.isPropertyAccessExpression(node.parent) ||
@@ -978,6 +1059,50 @@ const PROD_FACTS = PRODUCTION_FILES.map((file) => {
   return f;
 });
 
+function collectTableOwnershipViolations(
+  factsList: ReadonlyArray<FileFacts>,
+): string[] {
+  const violations: string[] = [];
+  for (const facts of factsList) {
+    if (!isAnyServiceFile(facts.file) && facts.file !== SHARED_AUDIT_WRITER) {
+      if (facts.dbUsages.length > 0) {
+        violations.push(
+          `direct db access outside service: ${facts.dbUsages[0]}`,
+        );
+      }
+    }
+    for (const access of facts.tableAccesses) {
+      if (access.table === null) {
+        violations.push(
+          `dynamic table arg in ${facts.file}:${access.line} (${access.method})`,
+        );
+        continue;
+      }
+      const owner = access.system
+        ? SYSTEM_TABLE_OWNERS.get(access.table)
+        : TABLE_OWNERS.get(access.table);
+      if (owner === undefined) {
+        violations.push(
+          `unowned table "${access.table}" in ${facts.file}:${access.line}`,
+        );
+        continue;
+      }
+      if (
+        facts.file === SHARED_AUDIT_WRITER &&
+        access.table === "auditEvents"
+      ) {
+        continue;
+      }
+      if (!isServiceFileForContext(facts.file, owner)) {
+        violations.push(
+          `${facts.file}:${access.line} touches "${access.table}" owned by ${owner}`,
+        );
+      }
+    }
+  }
+  return violations;
+}
+
 describe("context boundaries: table ownership & db isolation", () => {
   test("ownership map covers every schema table exactly once", () => {
     expect([...ALL_OWNED_TABLES].sort()).toEqual(
@@ -987,48 +1112,16 @@ describe("context boundaries: table ownership & db isolation", () => {
   });
 
   test("only owner-context service files (plus lib/audit and dev-only dummyData) access tables", () => {
-    const violations: string[] = [];
-    for (const facts of PROD_FACTS) {
-      if (!isAnyServiceFile(facts.file) && facts.file !== SHARED_AUDIT_WRITER) {
-        if (facts.dbUsages.length > 0) {
-          violations.push(
-            `direct db access outside service: ${facts.dbUsages[0]}`,
-          );
-        }
-      }
-      for (const access of facts.tableAccesses) {
-        if (access.table === null) {
-          violations.push(
-            `dynamic table arg in ${facts.file}:${access.line} (${access.method})`,
-          );
-          continue;
-        }
-        const owner = access.system
-          ? SYSTEM_TABLE_OWNERS.get(access.table)
-          : TABLE_OWNERS.get(access.table);
-        if (owner === undefined) {
-          violations.push(
-            `unowned table "${access.table}" in ${facts.file}:${access.line}`,
-          );
-          continue;
-        }
-        if (
-          facts.file === SHARED_AUDIT_WRITER &&
-          access.table === "auditEvents"
-        ) {
-          continue;
-        }
-        if (!isServiceFileForContext(facts.file, owner)) {
-          violations.push(
-            `${facts.file}:${access.line} touches "${access.table}" owned by ${owner}`,
-          );
-        }
-      }
-    }
-    expect(violations).toEqual([]);
+    expect(collectTableOwnershipViolations(PROD_FACTS)).toEqual([]);
     expect(
       existsSync(path.resolve(REPO_ROOT, "convex/admin/dummyData.ts")),
     ).toBe(true);
+  });
+
+  test("production code does not use unbounded getManyFrom relationship helper", () => {
+    expect(
+      PROD_FACTS.flatMap((facts) => facts.unboundedRelationshipCalls),
+    ).toEqual([]);
   });
 });
 
@@ -1357,5 +1450,56 @@ describe("context boundaries: AST analyzer self-tests", () => {
       ),
     );
     expect(facts.queryChains.flatMap((c) => c.hugeTakes)).toHaveLength(2);
+  });
+
+  test("enforces table ownership for relationships helpers and flags getManyFrom", () => {
+    const crossContextFile = "convex/admin/service/inbox.ts";
+    const crossContextFacts = analyzeFile(
+      crossContextFile,
+      parseSnippet(
+        crossContextFile,
+        [
+          `import { getAll, getManyFrom } from "convex-helpers/server/relationships";`,
+          `async function read(ctx: any) {`,
+          `  await getAll(ctx.db, "bookings", []);`,
+          `  await getManyFrom(ctx.db, "eventTypeResources", "by_type", "x", "eventTypeId");`,
+          `}`,
+        ].join("\n"),
+      ),
+    );
+    expect(crossContextFacts.tableAccesses).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          table: "bookings",
+          method: "relationships.getAll",
+        }),
+        expect.objectContaining({
+          table: "eventTypeResources",
+          method: "relationships.getManyFrom",
+        }),
+      ]),
+    );
+    expect(collectTableOwnershipViolations([crossContextFacts])).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('touches "bookings" owned by bookings'),
+        expect.stringContaining('touches "eventTypeResources" owned by events'),
+      ]),
+    );
+    expect(crossContextFacts.unboundedRelationshipCalls).toHaveLength(1);
+
+    const ownedFile = "convex/identity/service/sample.ts";
+    const ownedFacts = analyzeFile(
+      ownedFile,
+      parseSnippet(
+        ownedFile,
+        [
+          `import { getAll } from "convex-helpers/server/relationships";`,
+          `async function read(ctx: any, ids: any) {`,
+          `  return await getAll(ctx.db, "userProfile", ids);`,
+          `}`,
+        ].join("\n"),
+      ),
+    );
+    expect(collectTableOwnershipViolations([ownedFacts])).toEqual([]);
   });
 });
