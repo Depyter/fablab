@@ -101,7 +101,6 @@ import type * as lib_config from "../lib/config.js";
 import type * as lib_displayRole from "../lib/displayRole.js";
 import type * as lib_invariants from "../lib/invariants.js";
 import type * as lib_moderationState from "../lib/moderationState.js";
-import type * as lib_pagination from "../lib/pagination.js";
 import type * as lib_profileHelpers from "../lib/profileHelpers.js";
 import type * as lib_providers_errors from "../lib/providers/errors.js";
 import type * as lib_providers_openai from "../lib/providers/openai.js";
@@ -238,7 +237,6 @@ declare const fullApi: ApiFromModules<{
   "lib/displayRole": typeof lib_displayRole;
   "lib/invariants": typeof lib_invariants;
   "lib/moderationState": typeof lib_moderationState;
-  "lib/pagination": typeof lib_pagination;
   "lib/profileHelpers": typeof lib_profileHelpers;
   "lib/providers/errors": typeof lib_providers_errors;
   "lib/providers/openai": typeof lib_providers_openai;
