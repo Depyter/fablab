@@ -58,17 +58,6 @@ type OccurrenceStatus = Doc<"occurrences">["status"];
 type EventTypeVisibility = "public" | "unlisted";
 type EventTypeKind = "WORKSHOP" | "FABRICATION";
 
-async function mapSequential<T, R>(
-  items: ReadonlyArray<T>,
-  project: (item: T) => Promise<R | null>,
-): Promise<R[]> {
-  const out: R[] = [];
-  for (const item of items) {
-    const value = await project(item);
-    if (value !== null) out.push(value);
-  }
-  return out;
-}
 function normalizeFilter(
   value: string | undefined,
   field: string,
@@ -528,7 +517,8 @@ export async function listPublicEventTypes(
     );
   const limitTruncated = visibleSorted.length > limit;
   const dtoCtx = createPublicDtoCtx(ctx, org._id);
-  return await mapSequential(visibleSorted.slice(0, limit), async (row) => {
+  const items: Array<Awaited<ReturnType<typeof buildPublicEventTypeDto>>> = [];
+  for (const row of visibleSorted.slice(0, limit)) {
     // Per-row hydration truncation does not smear across sibling rows.
     dtoCtx.truncated = false;
     const dto = await buildPublicEventTypeDto(
@@ -545,8 +535,9 @@ export async function listPublicEventTypes(
       limitTruncated ||
       dtoCtx.truncated ||
       priceBookTruncated;
-    return dto;
-  });
+    items.push(dto);
+  }
+  return items;
 }
 function isPublishedEventType(
   eventType: Doc<"eventTypes"> | null,
