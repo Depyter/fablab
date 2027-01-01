@@ -148,6 +148,7 @@ import type * as webhooks_endpoints from "../webhooks/endpoints.js";
 import type * as webhooks_service from "../webhooks/service.js";
 import type * as webhooks_service_delivery from "../webhooks/service/delivery.js";
 import type * as webhooks_service_endpoints from "../webhooks/service/endpoints.js";
+import type * as webhooks_service_webhookWorkpool from "../webhooks/service/webhookWorkpool.js";
 
 import type {
   ApiFromModules,
@@ -296,6 +297,7 @@ declare const fullApi: ApiFromModules<{
   "webhooks/service": typeof webhooks_service;
   "webhooks/service/delivery": typeof webhooks_service_delivery;
   "webhooks/service/endpoints": typeof webhooks_service_endpoints;
+  "webhooks/service/webhookWorkpool": typeof webhooks_service_webhookWorkpool;
 }>;
 
 /**
@@ -330,4 +332,5 @@ export declare const components: {
   rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;
   resend: import("@convex-dev/resend/_generated/component.js").ComponentApi<"resend">;
   moderationWorkpool: import("@convex-dev/workpool/_generated/component.js").ComponentApi<"moderationWorkpool">;
+  webhookWorkpool: import("@convex-dev/workpool/_generated/component.js").ComponentApi<"webhookWorkpool">;
 };

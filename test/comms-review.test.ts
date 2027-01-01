@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
+import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
 import { idempotencyKey, retryBackoffSeconds } from "../shared/notifications";
 import {
   addMember,
@@ -15,6 +16,7 @@ import {
 import { flushScheduledFunctions, setupUsers, type TestSetup } from "./helper";
 import { runModerationTask } from "./moderationHelper";
 import { withEnv, withUnmoderatedText } from "./testEnv";
+import { runWebhookAttempt, runWebhookJob } from "./webhookHelper";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
@@ -143,28 +145,6 @@ const mkDelivery = (
     nextAttemptAt: Date.now(),
     ...extra,
   });
-
-const dispatchHooks = (ctx: TestSetup, limit: number, now: number) =>
-  ctx.t.action(internal.webhooks.delivery.dispatchDueWebhookDeliveries, {
-    limit,
-    now,
-  });
-
-const claimHooks = (ctx: TestSetup, limit: number, now: number) =>
-  ctx.t.mutation(internal.webhooks.delivery.claimDueWebhookDeliveries, {
-    limit,
-    now,
-  });
-
-async function withMockFetch<T>(mock: typeof fetch, fn: () => Promise<T>) {
-  const original = globalThis.fetch;
-  globalThis.fetch = mock;
-  try {
-    return await fn();
-  } finally {
-    globalThis.fetch = original;
-  }
-}
 
 describe("comms-review shared notifications kernel", () => {
   test("idempotencyKey separates delimiter/empty/emoji/splits exhaustively", () => {
@@ -855,28 +835,12 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
     expect(updated?.details).not.toContain("token=");
     expect(updated?.details).not.toContain("othersecret");
 
-    let fetchCalls = 0;
-    await withMockFetch(
-      (async () => {
-        fetchCalls++;
-        return { ok: true, status: 200 } as Response;
-      }) as typeof fetch,
-      async () => {
-        expect(await dispatchHooks(ctx, 10, now + 5000)).toMatchObject({
-          processed: 0,
-          delivered: 0,
-          failed: 0,
-          deadLettered: 0,
-        });
-        expect(fetchCalls).toBe(0);
-      },
-    );
     expect(
       audits.filter((a) => a.action === "webhookDelivery.deadLettered"),
     ).toEqual([]);
   });
 
-  test("URL change mid-batch cancels remaining delivery without old/new fetch; inactive claim cancels row", async () => {
+  test("stale revision and inactive endpoint cancel rows without fetching", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Review Webhook Race Lab");
     const epId = await mkHook(
@@ -887,62 +851,56 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
     );
     const now = Date.now();
     const delivs = await ctx.t.run(async (c) => ({
-      a: await mkDelivery(c, org, epId, "race-a", { nextAttemptAt: now }),
-      b: await mkDelivery(c, org, epId, "race-b", { nextAttemptAt: now }),
+      a: await mkDelivery(c, org, epId, "race-a", {
+        nextAttemptAt: now,
+        revision: 0,
+      }),
+      b: await mkDelivery(c, org, epId, "race-b", {
+        nextAttemptAt: now,
+        revision: 0,
+      }),
     }));
     const calledUrls: string[] = [];
-    const result = await withMockFetch(
-      (async (input: RequestInfo | URL) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url;
-        calledUrls.push(url);
-        if (calledUrls.length === 1) {
-          await patchDoc(ctx, "webhookEndpoints", epId, {
-            url: "https://example.org/new-hook",
-          });
-        }
-        return { ok: true, status: 200 } as Response;
-      }) as typeof fetch,
-      () => dispatchHooks(ctx, 10, now),
-    );
-    expect(result).toMatchObject({ processed: 2, delivered: 1, failed: 0 });
-    expect(calledUrls).toEqual(["https://example.org/old-hook"]);
-    expect((await getDoc(ctx, "webhookDeliveries", delivs.a))?.status).toBe(
-      "delivered",
-    );
-    expect(await getDoc(ctx, "webhookDeliveries", delivs.b)).toBeNull();
-    expect(
-      (await auditActions(ctx, org)).some(
-        (a) => a.action === "webhookDelivery.cancelled",
-      ),
-    ).toBe(true);
+    setWebhookDeliveryFetchForTests(async (input) => {
+      calledUrls.push(String(input));
+      return new Response(null, { status: 204 });
+    });
+    try {
+      await runWebhookJob(ctx, delivs.a);
+      expect(calledUrls).toEqual(["https://example.org/old-hook"]);
+      expect((await getDoc(ctx, "webhookDeliveries", delivs.a))?.status).toBe(
+        "delivered",
+      );
 
-    const inactiveId = await ctx.t.run((c) =>
-      mkDelivery(c, org, epId, "inactive-row", { nextAttemptAt: now }),
-    );
-    await patchDoc(ctx, "webhookEndpoints", epId, { active: false });
-    let inactiveFetches = 0;
-    await withMockFetch(
-      (async () => {
-        inactiveFetches++;
-        return { ok: true, status: 200 } as Response;
-      }) as typeof fetch,
-      async () => {
-        const claim = await claimHooks(ctx, 10, now);
-        expect(claim.deliveries.some((d) => d._id === inactiveId)).toBe(false);
-        expect(claim.cancelled).toBeGreaterThanOrEqual(1);
-        expect(await getDoc(ctx, "webhookDeliveries", inactiveId)).toBeNull();
-        expect((await dispatchHooks(ctx, 10, now)).processed).toBe(0);
-        expect(inactiveFetches).toBe(0);
-      },
-    );
+      await patchDoc(ctx, "webhookEndpoints", epId, {
+        url: "https://example.org/new-hook",
+        revision: 1,
+      });
+      await runWebhookJob(ctx, delivs.b);
+      expect(calledUrls).toEqual(["https://example.org/old-hook"]);
+      expect(await getDoc(ctx, "webhookDeliveries", delivs.b)).toBeNull();
+      expect(
+        (await auditActions(ctx, org)).some(
+          (a) => a.action === "webhookDelivery.cancelled",
+        ),
+      ).toBe(true);
+
+      const inactiveId = await ctx.t.run((c) =>
+        mkDelivery(c, org, epId, "inactive-row", {
+          nextAttemptAt: now,
+          revision: 1,
+        }),
+      );
+      await patchDoc(ctx, "webhookEndpoints", epId, { active: false });
+      await runWebhookJob(ctx, inactiveId);
+      expect(calledUrls).toEqual(["https://example.org/old-hook"]);
+      expect(await getDoc(ctx, "webhookDeliveries", inactiveId)).toBeNull();
+    } finally {
+      setWebhookDeliveryFetchForTests(null);
+    }
   });
 
-  test("fresh clock per delivery: slow fetch advances past old 90s lease; late signature/backoff fresh; lease covers batch", async () => {
+  test("delivery signatures use current clock and failures remain retryable", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Review Webhook Clock Lab");
     const epId = await mkHook(
@@ -952,65 +910,44 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
       "clock-secret-0123456789abcdefghijkl",
     );
     const base = Date.now() + 1_000_000;
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 2; i++) {
-        await mkDelivery(c, org, epId, `clock-${i}`, { nextAttemptAt: base });
-      }
-    });
-    const originalNow = Date.now;
-    let clock = base;
-    Date.now = () => clock;
+    const rows = await ctx.t.run(async (c) => ({
+      failed: await mkDelivery(c, org, epId, "clock-0", {
+        nextAttemptAt: base,
+        revision: 0,
+      }),
+      delivered: await mkDelivery(c, org, epId, "clock-1", {
+        nextAttemptAt: base,
+        revision: 0,
+      }),
+    }));
     const seenHeaders: string[] = [];
     let call = 0;
+    setWebhookDeliveryFetchForTests(async (_input, init) => {
+      call++;
+      const headers = new Headers(init?.headers);
+      seenHeaders.push(headers.get("x-fablab-signature") ?? "");
+      return new Response(null, { status: call === 1 ? 500 : 200 });
+    });
     try {
-      const result = await withMockFetch(
-        (async (_input: RequestInfo | URL, init?: RequestInit) => {
-          call++;
-          const headers = (init?.headers ?? {}) as Record<string, string>;
-          seenHeaders.push(headers["x-fablab-signature"] as string);
-          if (call === 1) {
-            clock += 100_000;
-            return { ok: false, status: 500 } as Response;
-          }
-          return { ok: true, status: 200 } as Response;
-        }) as typeof fetch,
-        () => dispatchHooks(ctx, 2, base),
-      );
-      expect(result).toMatchObject({
-        processed: 2,
-        delivered: 1,
-        failed: 1,
-        deadLettered: 0,
-      });
+      await runWebhookAttempt(ctx, rows.failed);
+      await runWebhookJob(ctx, rows.delivered);
     } finally {
-      Date.now = originalNow;
+      setWebhookDeliveryFetchForTests(null);
     }
     expect(seenHeaders).toHaveLength(2);
-    expect(seenHeaders[0]).toContain(`t=${Math.floor(base / 1000)},`);
-    expect(seenHeaders[1]).toContain(
-      `t=${Math.floor((base + 100_000) / 1000)},`,
-    );
-    const rows = await ctx.t.run((c) =>
-      c.db
-        .query("webhookDeliveries")
-        .withIndex("by_org", (q) => q.eq("organizationId", org))
-        .collect(),
-    );
-    expect(rows.find((r) => r.eventId === "clock-0")).toMatchObject({
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    for (const header of seenHeaders) {
+      const timestamp = Number(/^t=(\d+),/.exec(header)?.[1]);
+      expect(Math.abs(timestamp - nowSeconds)).toBeLessThanOrEqual(5);
+    }
+    expect(await getDoc(ctx, "webhookDeliveries", rows.failed)).toMatchObject({
       status: "failed",
       attempts: 1,
-      nextAttemptAt: base + 100_000 + 30_000,
+      lastError: "HTTP 500",
     });
-    expect(rows.find((r) => r.eventId === "clock-1")?.status).toBe("delivered");
-
-    await ctx.t.run((c) =>
-      mkDelivery(c, org, epId, "lease-check", { nextAttemptAt: base }),
-    );
-    const claimed = await claimHooks(ctx, 50, base);
-    expect(claimed.deliveries).toHaveLength(1);
-    const lease = claimed.deliveries[0]?.leaseUntil ?? 0;
-    expect(lease).toBeGreaterThan(base + 90_000);
-    expect(lease).toBeGreaterThanOrEqual(base + 50 * 10_000);
+    expect(
+      await getDoc(ctx, "webhookDeliveries", rows.delivered),
+    ).toMatchObject({ status: "delivered", attempts: 1 });
   });
 });
 
@@ -1041,36 +978,21 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       mkDelivery(c, org, epId, "archived-evt", { nextAttemptAt: now }),
     );
     await patchDoc(ctx, "organizations", org, { status: "archived" });
-    let fetchCalls = 0;
-    await withMockFetch(
-      (async () => {
-        fetchCalls++;
-        return { ok: true, status: 200 } as Response;
-      }) as typeof fetch,
-      async () => {
-        expect(
-          await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
-            now,
-          }),
-        ).toMatchObject({ sent: 0, cancelled: 1 });
-        expect(
-          await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
-            now,
-          }),
-        ).toMatchObject({
-          dispatched: 0,
-          notificationsCreated: 0,
-          cancelled: 1,
-        });
-        expect(await dispatchHooks(ctx, 10, now)).toMatchObject({
-          processed: 0,
-          delivered: 0,
-          failed: 0,
-          deadLettered: 0,
-        });
-        expect(fetchCalls).toBe(0);
-      },
-    );
+    expect(
+      await ctx.t.mutation(internal.notify.queue.deliverDueNotifications, {
+        now,
+      }),
+    ).toMatchObject({ sent: 0, cancelled: 1 });
+    expect(
+      await ctx.t.mutation(internal.notify.reminders.dispatchDueReminders, {
+        now,
+      }),
+    ).toMatchObject({
+      dispatched: 0,
+      notificationsCreated: 0,
+      cancelled: 1,
+    });
+    await runWebhookJob(ctx, delivId);
     expect(await getDoc(ctx, "notifications", notifId)).toMatchObject({
       status: "cancelled",
       lastError: "Organization archived",

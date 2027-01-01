@@ -2,16 +2,11 @@ import { afterEach, describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  authorizeWebhookDelivery,
-  cancelWebhookDelivery,
-  claimDueWebhookDeliveries,
-  dispatchDueWebhookDeliveries,
-  recordWebhookDeliveryResult,
   setWebhookDeliveryFetchForTests,
-  WEBHOOK_DELIVERY_CONFIG,
+  setWebhookDeliveryTimeoutForTests,
 } from "../convex/webhooks/service/delivery";
+import { verifyWebhookSignature } from "../convex/webhooks/service/signing";
 import {
-  verifyWebhookSignature,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
   WEBHOOK_EVENT_ID_HEADER,
@@ -19,6 +14,7 @@ import {
 } from "../shared/webhook";
 import { auditActions, createOrg } from "./fixtures";
 import { setupUsers } from "./helper";
+import { runWebhookAttempt, runWebhookJob } from "./webhookHelper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type FetchImpl = NonNullable<
@@ -40,7 +36,7 @@ const seed = (
   ep: Id<"webhookEndpoints">,
   event: string,
   at: number,
-  extra: { payload?: string; leaseUntil?: number } = {},
+  extra: { payload?: string; revision?: number } = {},
 ) =>
   ctx.t.run((c) =>
     c.db.insert("webhookDeliveries", {
@@ -52,152 +48,19 @@ const seed = (
       status: "pending",
       attempts: 0,
       nextAttemptAt: at,
-      ...(extra.leaseUntil !== undefined
-        ? { leaseUntil: extra.leaseUntil }
-        : {}),
+      ...(extra.revision !== undefined ? { revision: extra.revision } : {}),
     }),
   );
 const getRow = (ctx: Ctx, id: Id<"webhookDeliveries">) =>
   ctx.t.run((c) => c.db.get("webhookDeliveries", id));
-const claim = (ctx: Ctx, now: number, limit = 5) =>
-  ctx.t.run((c) => claimDueWebhookDeliveries(c, { limit, now }));
-const authorize = (
-  ctx: Ctx,
-  deliveryId: Id<"webhookDeliveries">,
-  endpointId: Id<"webhookEndpoints">,
-  leaseToken: number,
-) =>
-  ctx.t.run((c) =>
-    authorizeWebhookDelivery(c, {
-      deliveryId,
-      endpointId,
-      eventType: "booking.created",
-      snapshotUrl: URL,
-      snapshotSecret: SECRET,
-      leaseToken,
-    }),
-  );
-afterEach(() => setWebhookDeliveryFetchForTests(null));
+
+afterEach(() => {
+  setWebhookDeliveryFetchForTests(null);
+  setWebhookDeliveryTimeoutForTests(null);
+});
+
 describe("webhooks delivery service contract", () => {
-  test("cross-domain helpers claim, authorize, record backoff, and cancel directly", async () => {
-    const ctx = await setupUsers();
-    const now = Date.now() + 1_000_000;
-    const { org, ep } = await setup(ctx, "W1ab Service Contract Org");
-    const id = await seed(ctx, org, ep, "w1ab-evt-1", now);
-    const claimed = await claim(ctx, now, 1);
-    expect(claimed.deliveries).toHaveLength(1);
-    const lease = claimed.deliveries[0]?.leaseUntil;
-    if (lease === undefined) throw new Error("claimed delivery missing");
-    expect(claimed.deliveries[0]?._id).toBe(id);
-    expect(lease).toBe(now + WEBHOOK_DELIVERY_CONFIG.minClaimLeaseMs);
-    expect(claimed.cancelled).toBe(0);
-    expect(claimed.endpoints).toEqual([
-      {
-        _id: ep,
-        organizationId: org,
-        url: URL,
-        secret: SECRET,
-        active: true,
-        events: ["booking.created"],
-      },
-    ]);
-    expect(await authorize(ctx, id, ep, lease)).toEqual({
-      proceed: true,
-      cancelled: false,
-      stale: false,
-    });
-    const recordedAt = now + 1000;
-    expect(
-      await ctx.t.run((c) =>
-        recordWebhookDeliveryResult(c, {
-          deliveryId: id,
-          success: false,
-          statusCode: 503,
-          error: "upstream unavailable",
-          now: recordedAt,
-          leaseToken: lease,
-        }),
-      ),
-    ).toEqual({
-      attempt: 1,
-      status: "failed",
-      deadLettered: false,
-      finalized: false,
-      stale: false,
-    });
-    const stored = await getRow(ctx, id);
-    expect(stored).toMatchObject({
-      status: "failed",
-      attempts: 1,
-      lastError: "upstream unavailable",
-      nextAttemptAt: recordedAt + 30_000,
-    });
-    expect(stored?.leaseUntil).toBeUndefined();
-    const cancel = (leaseToken: number) =>
-      ctx.t.run((c) =>
-        cancelWebhookDelivery(c, {
-          deliveryId: id,
-          leaseToken,
-          reason: "  operator cancelled  ",
-        }),
-      );
-    expect(await cancel(lease)).toEqual({ cancelled: false });
-    // Re-claim after backoff expiry and cancel with the active lease token.
-    const reclaimed = await claim(ctx, recordedAt + 30_000, 1);
-    const failedLease = reclaimed.deliveries[0]?.leaseUntil;
-    if (failedLease === undefined)
-      throw new Error("reclaimed delivery missing");
-    expect(reclaimed.deliveries[0]?._id).toBe(id);
-    expect(await cancel(failedLease)).toEqual({ cancelled: true });
-    expect(await getRow(ctx, id)).toBeNull();
-    const audits = await auditActions(ctx, org);
-    expect(audits.map((row) => row.action)).toEqual(
-      expect.arrayContaining([
-        "webhookDelivery.failed",
-        "webhookDelivery.cancelled",
-      ]),
-    );
-    expect(
-      audits.find((row) => row.action === "webhookDelivery.cancelled")?.details,
-    ).toBe("booking.created operator cancelled");
-  });
-  test("dispatch re-validates endpoint URL at send time and skips fetch for blocked private literals", async () => {
-    const ctx = await setupUsers();
-    const now = Date.now() + 2_000_000;
-    const { org, ep } = await setup(
-      ctx,
-      "W1ab URL Defense-in-Depth Org",
-      "https://webhook.example.com/w1ab",
-    );
-    // Simulate a legacy/corrupted private URL stored in DB.
-    await ctx.t.run((c) =>
-      c.db.patch("webhookEndpoints", ep, {
-        url: "https://127.0.0.1/internal",
-      }),
-    );
-    const id = await seed(ctx, org, ep, "w1ab-url-blocked-evt", now);
-    let fetchCalls = 0;
-    setWebhookDeliveryFetchForTests(async () => {
-      fetchCalls++;
-      return new Response("should not send", { status: 200 });
-    });
-    const result = await ctx.t.action(
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      { limit: 5, now },
-    );
-    expect(result).toMatchObject({
-      processed: 1,
-      delivered: 0,
-      failed: 1,
-      deadLettered: 0,
-      cancelled: 0,
-    });
-    expect(fetchCalls).toBe(0);
-    const row = await getRow(ctx, id);
-    expect(row).toMatchObject({ status: "failed", attempts: 1 });
-    expect(row?.lastError).toMatch(/Invalid webhook URL/);
-  });
-  test("dispatch sends signed envelope with manual redirects and sanitizes transport errors", async () => {
+  test("delivers signed envelope with manual redirects and verifies HMAC", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 3_000_000;
     const endpointUrl = "https://webhook.example.com/w1ab-success";
@@ -206,48 +69,35 @@ describe("webhooks delivery service contract", () => {
       "W1ab Egress Success Org",
       endpointUrl,
     );
-    const run = async (
-      event: string,
-      at: number,
-      fetchImpl: FetchImpl,
-      payload?: string,
-    ) => {
-      const id = await seed(ctx, org, ep, event, at, { payload });
-      setWebhookDeliveryFetchForTests(fetchImpl);
-      const result = await ctx.t.action(
-        internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-        { limit: 5, now: at },
-      );
-      return { id, result, row: await getRow(ctx, id) };
-    };
-    let captured: { url: string; init: RequestInit | undefined } | undefined;
-    const success = await run(
-      "w1ab-egress-success",
-      now,
-      async (input, init) => {
-        captured = { url: String(input), init };
-        return new Response(null, { status: 204 });
-      },
-    );
-    expect(success.result).toMatchObject({
-      processed: 1,
-      delivered: 1,
-      failed: 0,
-      deadLettered: 0,
-      cancelled: 0,
+    const id = await seed(ctx, org, ep, "w1ab-egress-success", now, {
+      revision: 0,
     });
-    expect(success.row).toMatchObject({ status: "delivered", attempts: 1 });
+    let captured: { url: string; init: RequestInit | undefined } | undefined;
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      captured = { url: String(input), init };
+      return new Response(null, { status: 204 });
+    });
+
+    await expect(runWebhookJob(ctx, id)).resolves.toMatchObject({
+      kind: "success",
+      returnValue: { kind: "delivered", statusCode: 204 },
+    });
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "delivered",
+      attempts: 1,
+    });
     expect(captured, "fetch must be invoked once").toBeDefined();
     if (!captured) throw new Error("Missing captured webhook request");
     const { url, init } = captured;
     expect(url).toBe(endpointUrl);
     expect(init?.method).toBe("POST");
     expect(init?.redirect).toBe("manual");
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
     expect(init?.body).toBe(
       JSON.stringify({
         eventType: "booking.created",
         eventId: "w1ab-egress-success",
-        deliveryId: success.id,
+        deliveryId: id,
         data: { ok: true },
       }),
     );
@@ -256,60 +106,200 @@ describe("webhooks delivery service contract", () => {
     expect(headers.get("content-type")).toBe("application/json");
     expect(headers.get(WEBHOOK_EVENT_HEADER)).toBe("booking.created");
     expect(headers.get(WEBHOOK_EVENT_ID_HEADER)).toBe("w1ab-egress-success");
-    expect(headers.get(WEBHOOK_DELIVERY_HEADER)).toBe(success.id);
+    expect(headers.get(WEBHOOK_DELIVERY_HEADER)).toBe(id);
     const sig = headers.get(WEBHOOK_SIGNATURE_HEADER);
     expect(sig).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
     if (!sig) throw new Error("Missing webhook signature header");
-    const match = /^t=(\d+),v1=[0-9a-f]{64}$/.exec(sig);
-    if (!match) throw new Error("Malformed webhook signature header");
-    const timestamp = Number(match[1]);
+    const timestamp = Number(/^t=(\d+),v1=/.exec(sig)?.[1]);
     expect(Number.isSafeInteger(timestamp)).toBe(true);
     expect(
-      Math.abs(timestamp - Math.floor(now / 1000)),
-      "signature timestamp tracks the injected dispatch clock",
+      Math.abs(timestamp - Math.floor(Date.now() / 1000)),
     ).toBeLessThanOrEqual(5);
-    expect(
+    await expect(
       verifyWebhookSignature(SECRET, sig, body, { nowSeconds: timestamp }),
-      "signature verifies with the endpoint secret",
-    ).toBe(true);
-    expect(
+    ).resolves.toBe(true);
+    await expect(
       verifyWebhookSignature("wrong-secret-0123456789abcdef", sig, body, {
         nowSeconds: timestamp,
       }),
-      "signature rejects a wrong secret",
-    ).toBe(false);
-    expect(
+    ).resolves.toBe(false);
+    await expect(
       verifyWebhookSignature(SECRET, sig, `${body} `, {
         nowSeconds: timestamp,
       }),
-      "signature rejects a tampered body",
-    ).toBe(false);
-    // 3xx redirects are rejected without following.
+    ).resolves.toBe(false);
+    const audits = await auditActions(ctx.t, org);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === "webhookDelivery.delivered" && row.targetId === id,
+      ),
+    ).toBe(true);
+  });
+
+  test("revalidates endpoint URL at send time and skips fetch for blocked private literals", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 2_000_000;
+    const { org, ep } = await setup(
+      ctx,
+      "W1ab URL Defense-in-Depth Org",
+      "https://webhook.example.com/w1ab",
+    );
+    await ctx.t.run((c) =>
+      c.db.patch("webhookEndpoints", ep, {
+        url: "https://127.0.0.1/internal",
+      }),
+    );
+    const id = await seed(ctx, org, ep, "w1ab-url-blocked-evt", now, {
+      revision: 0,
+    });
+    let fetchCalls = 0;
+    setWebhookDeliveryFetchForTests(async () => {
+      fetchCalls++;
+      return new Response("should not send", { status: 200 });
+    });
+    const result = await runWebhookAttempt(ctx, id);
+    expect(result).toMatchObject({
+      kind: "failed",
+      error: expect.stringMatching(/Invalid webhook URL/),
+    });
+    expect(fetchCalls).toBe(0);
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: expect.stringMatching(/Invalid webhook URL/),
+    });
+  });
+
+  test("4xx terminal failure dead-letters without retry, transient failures can recover", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 3_500_000;
+    const { org, ep } = await setup(ctx, "W1ab Permanent vs Transient Org");
+    const permanentId = await seed(ctx, org, ep, "w1ab-400", now, {
+      revision: 0,
+    });
+    setWebhookDeliveryFetchForTests(
+      async () => new Response("bad request", { status: 400 }),
+    );
+    await expect(runWebhookJob(ctx, permanentId)).resolves.toMatchObject({
+      kind: "failed",
+      error: "HTTP 400",
+    });
+    expect(await getRow(ctx, permanentId)).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+      lastError: "dead-lettered after 1 attempts: HTTP 400",
+    });
+    const permanentAudits = (await auditActions(ctx.t, org)).map(
+      (row) => row.action,
+    );
+    expect(permanentAudits).toContain("webhookDelivery.failed");
+    expect(permanentAudits).toContain("webhookDelivery.deadLettered");
+
+    const transientId = await seed(ctx, org, ep, "w1ab-503", now, {
+      revision: 0,
+    });
+    setWebhookDeliveryFetchForTests(
+      async () => new Response("busy", { status: 503 }),
+    );
+    await expect(runWebhookAttempt(ctx, transientId)).resolves.toEqual({
+      kind: "failed",
+      error: "HTTP 503",
+    });
+    expect(await getRow(ctx, transientId)).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: "HTTP 503",
+    });
+    expect(
+      (await auditActions(ctx.t, org)).filter(
+        (row) =>
+          row.action === "webhookDelivery.deadLettered" &&
+          row.targetId === transientId,
+      ),
+    ).toHaveLength(0);
+
+    setWebhookDeliveryFetchForTests(
+      async () => new Response(null, { status: 204 }),
+    );
+    await runWebhookJob(ctx, transientId);
+    expect(await getRow(ctx, transientId)).toMatchObject({
+      status: "delivered",
+      attempts: 2,
+    });
+    expect((await getRow(ctx, transientId))?.lastError).toBeUndefined();
+  });
+
+  test("HTTP 200 with response.ok=false is failed and retried", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 3_200_000;
+    const { org, ep } = await setup(
+      ctx,
+      "W1ab Response Ok Contract Org",
+      "https://webhook.example.com/w1ab-ok-false",
+    );
+    const id = await seed(ctx, org, ep, "w1ab-ok-false-evt", now, {
+      revision: 0,
+    });
+    setWebhookDeliveryFetchForTests(
+      async () => ({ status: 200, ok: false }) as Response,
+    );
+    await runWebhookAttempt(ctx, id);
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: "HTTP 200",
+    });
+    const actions = (await auditActions(ctx.t, org)).map((row) => row.action);
+    expect(actions).toContain("webhookDelivery.failed");
+    expect(actions).not.toContain("webhookDelivery.delivered");
+  });
+
+  test("sanitizes transport errors, rejects redirects, and handles malformed payloads", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 5_000_000;
+    const { org, ep } = await setup(
+      ctx,
+      "W1ab Error Hygiene Org",
+      "https://webhook.example.com/w1ab-errors",
+    );
+    const run = async (
+      event: string,
+      fetchImpl: FetchImpl,
+      payload?: string,
+    ) => {
+      const id = await seed(ctx, org, ep, event, now, {
+        revision: 0,
+        ...(payload !== undefined ? { payload } : {}),
+      });
+      setWebhookDeliveryFetchForTests(fetchImpl);
+      const result = await runWebhookAttempt(ctx, id);
+      return { id, result, row: await getRow(ctx, id) };
+    };
+
     const redirect = await run(
       "w1ab-redirect-evt",
-      now + 10_000,
       async () =>
         new Response(null, {
           status: 302,
           headers: { location: "https://127.0.0.1/secret" },
         }),
     );
-    expect(redirect.result).toMatchObject({
-      processed: 1,
-      delivered: 0,
-      failed: 1,
+    expect(redirect.result).toEqual({
+      kind: "failed",
+      error: "Redirect not allowed (HTTP 302)",
     });
-    expect(redirect.row?.lastError).toBe("Redirect not allowed (HTTP 302)");
-    // Thrown errors carrying tokens/emails are sanitized before persistence.
-    const secretErr = await run(
-      "w1ab-secret-err-evt",
-      now + 20_000,
-      async () => {
-        throw new Error(
-          "connect failed Authorization: Basic dXNlcjpwYXNz token=TOPSECRET123 https://user:pass@hooks.example.com/wh?key=QUERYSECRET999 for admin@example.com",
-        );
-      },
-    );
+    expect(redirect.row).toMatchObject({
+      status: "failed",
+      attempts: 1,
+      lastError: "Redirect not allowed (HTTP 302)",
+    });
+
+    const secretErr = await run("w1ab-secret-err-evt", async () => {
+      throw new Error(
+        "connect failed Authorization: Basic dXNlcjpwYXNz token=TOPSECRET123 https://user:pass@hooks.example.com/wh?key=QUERYSECRET999 for admin@example.com",
+      );
+    });
     const errError = secretErr.row?.lastError ?? "";
     expect(errError).toContain("Authorization: [redacted]");
     expect(errError).toContain("token=[redacted]");
@@ -323,183 +313,261 @@ describe("webhooks delivery service contract", () => {
     ]) {
       expect(errError).not.toContain(secret);
     }
-    // Malformed JSON delivery payload never leaks raw payload content.
+
     const badPayload = await run(
       "w1ab-bad-json-evt",
-      now + 30_000,
       async () => new Response(null, { status: 204 }),
       "secret=PAYLOAD_SECRET_999 victim@example.com \u0007 broken",
     );
     expect(badPayload.row?.lastError).toBe(
       "Invalid delivery payload: malformed JSON",
     );
-    // Non-string object throws use the clean fallback; empty-message
-    // DOMException preserves its error name.
-    const objThrow = await run("w1ab-obj-throw-evt", now + 40_000, () =>
+
+    const objThrow = await run("w1ab-obj-throw-evt", () =>
       Promise.reject({ toString: () => "RAW_INTERNAL_DETAIL" }),
     );
     expect(objThrow.row?.lastError).toBe("Webhook delivery failed");
-    const domErr = await run("w1ab-dom-err-evt", now + 50_000, async () => {
+
+    const domErr = await run("w1ab-dom-err-evt", async () => {
       throw new DOMException("", "TimeoutError");
     });
     expect(domErr.row?.lastError).toBe("TimeoutError");
   });
-  test("T06-03 regression: HTTP 200 with response.ok=false is recorded failed and retried", async () => {
+
+  test("hard-times-out non-cooperative fetch and aborts the native timeout signal", async () => {
     const ctx = await setupUsers();
-    const now = Date.now() + 3_200_000;
-    const { org, ep } = await setup(
-      ctx,
-      "W1ab Response Ok Contract Org",
-      "https://webhook.example.com/w1ab-ok-false",
-    );
-    const id = await seed(ctx, org, ep, "w1ab-ok-false-evt", now);
-    setWebhookDeliveryFetchForTests(
-      async () => ({ status: 200, ok: false }) as Response,
-    );
-    const result = await ctx.t.action(
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      { limit: 5, now },
-    );
-    expect(result).toMatchObject({
-      processed: 1,
-      delivered: 0,
-      failed: 1,
-      deadLettered: 0,
-      cancelled: 0,
-    });
-    expect(await getRow(ctx, id)).toMatchObject({
-      status: "failed",
-      attempts: 1,
-      lastError: "HTTP 200",
-      nextAttemptAt: now + 30_000,
-    });
-    const actions = (await auditActions(ctx, org)).map((row) => row.action);
-    expect(actions).toContain("webhookDelivery.failed");
-    expect(actions).not.toContain("webhookDelivery.delivered");
-  });
-  test("dispatch hard-times-out non-cooperative fetch hangs and aborts signal", async () => {
-    const ctx = await setupUsers();
-    const now = Date.now() + 3_500_000;
+    const now = Date.now() + 6_000_000;
     const { org, ep } = await setup(
       ctx,
       "W1ab Timeout Org",
       "https://webhook.example.com/w1ab-hang",
     );
-    const id = await seed(ctx, org, ep, "w1ab-hang-evt", now);
+    const id = await seed(ctx, org, ep, "w1ab-hang-evt", now, {
+      revision: 0,
+    });
     let aborted = false;
-    const result = await ctx.t.action((actionCtx) =>
-      dispatchDueWebhookDeliveries(
-        actionCtx,
-        { limit: 5, now },
-        {
-          timeoutMs: 15,
-          fetchImpl: (_input, init) => {
-            init?.signal?.addEventListener("abort", () => {
-              aborted = true;
-            });
-            return new Promise<Response>(() => undefined);
-          },
-        },
-      ),
-    );
-    expect(result).toMatchObject({ processed: 1, delivered: 0, failed: 1 });
+    setWebhookDeliveryTimeoutForTests(15);
+    setWebhookDeliveryFetchForTests((_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("aborted", "TimeoutError"));
+        });
+      });
+    });
+    await runWebhookAttempt(ctx, id);
     expect(aborted).toBe(true);
     expect((await getRow(ctx, id))?.lastError).toMatch(/timed out after 15ms/);
   });
-  test("cancelWebhookDelivery clamps blank and overlong reasons and rejects missing or mismatched lease tokens", async () => {
+
+  test("stale endpoint revision returns structured cancelled result without transport", async () => {
     const ctx = await setupUsers();
-    const now = Date.now() + 5_000_000;
-    const { org, ep } = await setup(ctx, "Cancel Reason Clamping Org");
-    const cancel = (
-      deliveryId: Id<"webhookDeliveries">,
-      leaseToken: number,
-      reason: string,
-    ) =>
-      ctx.t.mutation(internal.webhooks.delivery.cancelWebhookDelivery, {
-        deliveryId,
-        leaseToken,
-        reason,
-      });
-    const missing = await seed(ctx, org, ep, "cancel-missing", now);
-    await ctx.t.run((c) => c.db.delete("webhookDeliveries", missing));
-    const mismatch = await seed(ctx, org, ep, "cancel-mismatch", now, {
-      leaseUntil: 8100,
+    const now = Date.now() + 2_500_000;
+    const { org, ep } = await setup(ctx, "W1ab Structured Stale Revision Org");
+    const id = await seed(ctx, org, ep, "structured-stale-revision-evt", now, {
+      revision: 0,
     });
-    const blank = await seed(ctx, org, ep, "cancel-blank", now, {
-      leaseUntil: 8200,
+    await ctx.t.run((c) => c.db.patch("webhookEndpoints", ep, { revision: 3 }));
+    let fetchCalls = 0;
+    setWebhookDeliveryFetchForTests(async () => {
+      fetchCalls++;
+      return new Response(null, { status: 204 });
     });
-    const long = await seed(ctx, org, ep, "cancel-long", now, {
-      leaseUntil: 8300,
+    const result = await runWebhookAttempt(ctx, id);
+    expect(result).toEqual({
+      kind: "success",
+      returnValue: {
+        kind: "cancelled",
+        reason: expect.stringContaining("stale-revision"),
+      },
     });
-    for (const [id, leaseToken, reason, cancelled] of [
-      [missing, 1, "missing", false],
-      [mismatch, 8199, "mismatch", false],
-      [blank, 8200, "   ", true],
-      [long, 8300, "r".repeat(400), true],
-    ] as const) {
-      expect(await cancel(id, leaseToken, reason)).toEqual({ cancelled });
-    }
-    const audits = await auditActions(ctx, org);
-    const details = (targetId: Id<"webhookDeliveries">) =>
-      audits.find(
-        (a) =>
-          a.action === "webhookDelivery.cancelled" && a.targetId === targetId,
-      )?.details;
-    expect(details(blank)).toBe("booking.created Cancelled");
-    expect(details(long)).toBe(`booking.created ${"r".repeat(300)}`);
+    expect(fetchCalls).toBe(0);
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "pending",
+      attempts: 0,
+    });
   });
-  test("claim and authorize cancel archived-org and missing-org deliveries with exact reasons and audits", async () => {
+
+  test("transport failure containing stale-revision dead-letters instead of cancelling", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 2_600_000;
+    const { org, ep } = await setup(ctx, "W1ab Stale Revision Transport Org");
+    const id = await seed(ctx, org, ep, "stale-revision-transport-evt", now, {
+      revision: 0,
+    });
+    setWebhookDeliveryFetchForTests(async () => {
+      throw new Error("DNS lookup failed for stale-revision.example.test");
+    });
+    const result = await runWebhookJob(ctx, id);
+    expect(result).toMatchObject({
+      kind: "failed",
+      error: expect.stringContaining("stale-revision"),
+    });
+    const row = await getRow(ctx, id);
+    expect(row).not.toBeNull();
+    expect(row).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+    });
+    expect(row?.lastError).toContain(
+      "dead-lettered after 1 attempts: DNS lookup failed for stale-revision",
+    );
+    const audits = await auditActions(ctx.t, org);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === "webhookDelivery.deadLettered" && row.targetId === id,
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" && row.targetId === id,
+      ),
+    ).toBe(false);
+  });
+
+  test("canceled Workpool completion dead-letters the pending delivery with audit", async () => {
+    const ctx = await setupUsers();
+    const now = Date.now() + 2_700_000;
+    const { org, ep } = await setup(ctx, "W1ab Canceled Completion Org");
+    const id = await seed(ctx, org, ep, "canceled-completion-evt", now, {
+      revision: 0,
+    });
+    await ctx.t.mutation(internal.webhooks.delivery.onWebhookDeliveryComplete, {
+      workId: "test-work" as never,
+      context: { deliveryId: id },
+      result: { kind: "canceled" },
+    });
+    expect(await getRow(ctx, id)).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+      lastError:
+        "dead-lettered after 1 attempts: Webhook delivery job canceled",
+    });
+    const audits = await auditActions(ctx.t, org);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === "webhookDelivery.deadLettered" &&
+          row.targetId === id &&
+          row.details?.includes("Webhook delivery job canceled"),
+      ),
+    ).toBe(true);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" && row.targetId === id,
+      ),
+    ).toBe(false);
+  });
+
+  test("inactive, archived, missing, unsubscribed, and stale-revision rows are cancelled with audits", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 2_000_000;
-    const modes = ["archived", "missing"] as const;
-    const reason = (mode: (typeof modes)[number]) =>
-      mode === "archived" ? "Organization archived" : "Organization not found";
-    const breakOrg = (
-      organizationId: Id<"organizations">,
-      mode: (typeof modes)[number],
-    ) =>
-      ctx.t.run((c) =>
-        mode === "archived"
-          ? c.db.patch("organizations", organizationId, { status: "archived" })
-          : c.db.delete("organizations", organizationId),
+    const expectCancelled = async (
+      label: string,
+      setupRow: (
+        org: Id<"organizations">,
+        ep: Id<"webhookEndpoints">,
+      ) => Promise<Id<"webhookDeliveries">>,
+      expectedReason: string | RegExp,
+    ) => {
+      const { org, ep } = await setup(ctx, `${label} Org`);
+      const id = await setupRow(org, ep);
+      await runWebhookJob(ctx, id);
+      expect(await getRow(ctx, id), label).toBeNull();
+      const cancelled = (await auditActions(ctx.t, org)).find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" && row.targetId === id,
       );
-    // 1. Claim cancels archived-org delivery.
-    for (const mode of modes) {
-      const { org, ep } = await setup(
-        ctx,
-        `${mode === "archived" ? "Archived" : "Missing"} Claim Org`,
-      );
-      const id = await seed(ctx, org, ep, `${mode}-claim`, now);
-      await breakOrg(org, mode);
-      expect(await claim(ctx, now)).toEqual({
-        deliveries: [],
-        endpoints: [],
-        cancelled: 1,
-      });
-      expect(await getRow(ctx, id)).toBeNull();
-      const audits = await auditActions(ctx, org);
-      expect(
-        audits.find(
-          (row) =>
-            row.action === "webhookDelivery.cancelled" && row.targetId === id,
-        )?.details,
-      ).toBe(`booking.created ${reason(mode)}`);
-    }
-    // 2. Authorize cancels archived-org and missing-org deliveries after claim.
-    for (const mode of modes) {
-      const { org, ep } = await setup(ctx, `Authorize ${mode} Org`);
-      const id = await seed(ctx, org, ep, `auth-${mode}`, now);
-      const claimed = await claim(ctx, now);
-      const lease = claimed.deliveries[0]?.leaseUntil;
-      if (lease === undefined) throw new Error("claimed delivery missing");
-      await breakOrg(org, mode);
-      expect(await authorize(ctx, id, ep, lease)).toEqual({
-        proceed: false,
-        cancelled: true,
-        stale: false,
-        reason: reason(mode),
-      });
-      expect(await getRow(ctx, id)).toBeNull();
-    }
+      if (typeof expectedReason === "string") {
+        expect(cancelled?.details, label).toBe(
+          `booking.created ${expectedReason}`,
+        );
+      } else {
+        expect(cancelled?.details, label).toMatch(expectedReason);
+      }
+    };
+
+    await expectCancelled(
+      "Inactive Endpoint",
+      async (org, ep) => {
+        await ctx.t.run((c) =>
+          c.db.patch("webhookEndpoints", ep, { active: false }),
+        );
+        return await seed(ctx, org, ep, "inactive-evt", now, { revision: 0 });
+      },
+      "Webhook endpoint is inactive",
+    );
+
+    await expectCancelled(
+      "Unsubscribed Endpoint",
+      async (org, ep) => {
+        await ctx.t.run((c) =>
+          c.db.patch("webhookEndpoints", ep, { events: ["payment.recorded"] }),
+        );
+        return await seed(ctx, org, ep, "unsubscribed-evt", now, {
+          revision: 0,
+        });
+      },
+      "Webhook endpoint is not subscribed to this event",
+    );
+
+    const archived = await setup(ctx, "Archived Org");
+    await ctx.t.run((c) =>
+      c.db.patch("organizations", archived.org, { status: "archived" }),
+    );
+    const archivedId = await seed(
+      ctx,
+      archived.org,
+      archived.ep,
+      "archived-evt",
+      now,
+      { revision: 0 },
+    );
+    await runWebhookJob(ctx, archivedId);
+    expect(await getRow(ctx, archivedId)).toBeNull();
+    expect(
+      (await auditActions(ctx.t, archived.org)).find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" &&
+          row.targetId === archivedId,
+      )?.details,
+    ).toBe("booking.created Organization archived");
+
+    const missingOrg = await setup(ctx, "Missing Org");
+    await ctx.t.run((c) => c.db.delete("organizations", missingOrg.org));
+    const missingOrgId = await seed(
+      ctx,
+      missingOrg.org,
+      missingOrg.ep,
+      "missing-org-evt",
+      now,
+      { revision: 0 },
+    );
+    await runWebhookJob(ctx, missingOrgId);
+    expect(await getRow(ctx, missingOrgId)).toBeNull();
+    expect(
+      (await auditActions(ctx.t, missingOrg.org)).find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" &&
+          row.targetId === missingOrgId,
+      )?.details,
+    ).toBe("booking.created Organization not found");
+
+    await expectCancelled(
+      "Stale Revision",
+      async (org, ep) => {
+        const id = await seed(ctx, org, ep, "stale-revision-evt", now, {
+          revision: 0,
+        });
+        await ctx.t.run((c) =>
+          c.db.patch("webhookEndpoints", ep, { revision: 3 }),
+        );
+        return id;
+      },
+      /stale-revision/,
+    );
   });
 });

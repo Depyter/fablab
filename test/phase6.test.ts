@@ -1,7 +1,14 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
-import { signWebhookPayload, verifyWebhookSignature } from "../shared/webhook";
+import {
+  setWebhookDeliveryFetchForTests,
+  setWebhookDeliveryTimeoutForTests,
+} from "../convex/webhooks/service/delivery";
+import {
+  signWebhookPayload,
+  verifyWebhookSignature,
+} from "../convex/webhooks/service/signing";
 import {
   addMember,
   auditActions,
@@ -21,6 +28,7 @@ import {
   type TestSetup,
 } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
+import { runWebhookAttempt, runWebhookJob } from "./webhookHelper";
 
 // Text moderation is covered fail-closed in phase7ModerationQueue.
 enableUnmoderatedTextForTests();
@@ -207,16 +215,6 @@ const orgNotifs = (ctx: TestSetup, org: OrgId) =>
 
 const processOutbox = (ctx: TestSetup, now: number) =>
   ctx.t.action(internal.bookings.outbox.processDomainEvents, { now });
-
-async function withMockFetch<T>(mock: typeof fetch, fn: () => Promise<T>) {
-  const original = globalThis.fetch;
-  globalThis.fetch = mock;
-  try {
-    return await fn();
-  } finally {
-    globalThis.fetch = original;
-  }
-}
 
 const approve = (ctx: TestSetup, org: OrgId, bookingId: Id<"bookings">) =>
   ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
@@ -1067,7 +1065,7 @@ describe("Phase 6 webhooks", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("outbox fanout to matching endpoints, dedup on replay, signed delivery action, backoff/deadletter", async () => {
+  test("outbox fanout to matching endpoints, dedup on replay, signed delivery jobs, statuses and cascade", async () => {
     const { ctx, org, eventTypeId } = await setupShopLab(
       "Webhook Fanout Lab",
       "fanout-event",
@@ -1076,10 +1074,6 @@ describe("Phase 6 webhooks", () => {
       mkHook(ctx.tMaker, org, url, sec, evs);
     const getD = (id: Id<"webhookDeliveries">) =>
       getDoc(ctx, "webhookDeliveries", id);
-    const patchD = (
-      id: Id<"webhookDeliveries">,
-      p: Partial<Doc<"webhookDeliveries">>,
-    ) => patchDoc(ctx, "webhookDeliveries", id, p);
 
     const { endpointId: allId } = await hook(
       "https://example.org/all",
@@ -1203,83 +1197,51 @@ describe("Phase 6 webhooks", () => {
     await throws(listDeliv(ctx.tAera), /Not a member/);
     await throws(listDeliv(ctx.tMaker, { limit: 0 }), /limit/);
 
-    const claim = (limit: number, now: number) =>
-      ctx.t.mutation(internal.webhooks.delivery.claimDueWebhookDeliveries, {
-        limit,
-        now,
-      });
-    expect((await claim(10, eventNow - 1)).deliveries).toHaveLength(0);
-    const claimed = await claim(10, eventNow + 2000);
-    expect(claimed.deliveries).toHaveLength(4);
-    expect(claimed.endpoints.map((e) => e._id).sort()).toEqual(
-      [allId, matchId, otherId].sort(),
+    const matchBooking = allDelivs.find(
+      (d) => d.endpointId === matchId && d.eventType === "booking.created",
     );
-    expect(claimed.endpoints.find((e) => e._id === allId)?.secret).toBe(
-      "all-secret-0123456789abcdefghijkl",
+    const allBooking = allDelivs.find(
+      (d) => d.endpointId === allId && d.eventType === "booking.created",
     );
-    const due = claimed.deliveries;
-    expect(
-      due.slice(0, 2).every((d) => d.eventType === "booking.created"),
-    ).toBe(true);
-    expect(due.slice(2).every((d) => d.eventType === "payment.recorded")).toBe(
-      true,
+    const allPayment = allDelivs.find(
+      (d) => d.endpointId === allId && d.eventType === "payment.recorded",
     );
-    for (const r of due)
-      expect(r.leaseUntil).toBe(eventNow + 2000 + 60_000 + 10 * 20_000);
-    await throws(claim(0, eventNow), /limit/);
-    for (const r of due) await patchD(r._id, { leaseUntil: undefined });
-    await flushScheduledFunctions(ctx.t);
+    if (!matchBooking || !allBooking || !allPayment) {
+      throw new Error("fanout delivery rows missing");
+    }
 
     const calls: Array<{
       url: string;
       method?: string;
-      headers: Record<string, string>;
+      headers: Headers;
       body: string;
       redirect?: RequestRedirect;
       signal?: AbortSignal | null;
     }> = [];
-    const actionResult = await withMockFetch(
-      (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url;
-        calls.push({
-          url,
-          method: init?.method,
-          headers: (init?.headers ?? {}) as Record<string, string>,
-          body: String(init?.body ?? ""),
-          redirect: init?.redirect,
-          signal: init?.signal ?? null,
-        });
-        const ok = url.includes("/match");
-        return { ok, status: ok ? 200 : 500 } as Response;
-      }) as typeof fetch,
-      () =>
-        ctx.t.action(internal.webhooks.delivery.dispatchDueWebhookDeliveries, {
-          limit: 2,
-          now: eventNow,
-        }),
-    );
-    expect(actionResult).toMatchObject({
-      processed: 2,
-      delivered: 1,
-      failed: 1,
-      deadLettered: 0,
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      const url = typeof input === "string" ? input : String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method,
+        headers,
+        body: String(init?.body ?? ""),
+        redirect: init?.redirect,
+        signal: init?.signal ?? null,
+      });
+      const ok = url.includes("/match");
+      return new Response(null, { status: ok ? 200 : 500 });
     });
-    expect(calls).toHaveLength(2);
-    for (const call of calls) {
-      const callSecret = call.url.includes("/match")
-        ? "match-secret-0123456789abcdefghijk"
-        : "all-secret-0123456789abcdefghijkl";
-      const h = call.headers;
+    try {
+      await runWebhookJob(ctx, matchBooking._id);
+      expect(calls).toHaveLength(1);
+      const call = calls[0];
+      if (!call) throw new Error("missing captured webhook call");
       expect(call.method).toBe("POST");
       expect(call.redirect).toBe("manual");
       expect(call.signal).toBeInstanceOf(AbortSignal);
-      expect(h["content-type"]).toBe("application/json");
-      expect(h["x-fablab-event"]).toBe("booking.created");
+      expect(call.headers.get("content-type")).toBe("application/json");
+      expect(call.headers.get("x-fablab-event")).toBe("booking.created");
       const envelope = JSON.parse(call.body) as {
         eventType: string;
         eventId: string;
@@ -1291,99 +1253,46 @@ describe("Phase 6 webhooks", () => {
         eventId: String(bookingEvent._id),
         data: JSON.parse(bookingEvent.payload),
       });
-      expect(envelope.deliveryId).toBeTruthy();
-      expect(h["x-fablab-event"]).toBe(envelope.eventType);
-      expect(h["x-fablab-event-id"]).toBe(envelope.eventId);
-      expect(h["x-fablab-delivery"]).toBe(envelope.deliveryId);
-      expect(h["x-fablab-signature"]).toBe(
-        signWebhookPayload(callSecret, Math.floor(eventNow / 1000), call.body),
+      expect(envelope.deliveryId).toBe(matchBooking._id);
+      expect(call.headers.get("x-fablab-event-id")).toBe(envelope.eventId);
+      expect(call.headers.get("x-fablab-delivery")).toBe(envelope.deliveryId);
+      const secret = "match-secret-0123456789abcdefghijk";
+      const signature = call.headers.get("x-fablab-signature") ?? "";
+      const timestamp = Number(/^t=(\d+),/.exec(signature)?.[1]);
+      expect(signature).toBe(
+        await signWebhookPayload(secret, timestamp, call.body),
       );
-      expect(
-        verifyWebhookSignature(
-          callSecret,
-          h["x-fablab-signature"] as string,
-          call.body,
-          { nowSeconds: Math.floor(eventNow / 1000) },
-        ),
-      ).toBe(true);
-    }
+      await expect(
+        verifyWebhookSignature(secret, signature, call.body, {
+          nowSeconds: timestamp,
+        }),
+      ).resolves.toBe(true);
 
-    const afterAction = await orgDeliveries(ctx, org);
-    const failRow = afterAction.find(
-      (d) => d.endpointId === allId && d.eventType === "booking.created",
-    );
-    const matchRow = afterAction.find(
-      (d) => d.endpointId === matchId && d.eventType === "booking.created",
-    );
-    expect(matchRow).toMatchObject({ status: "delivered", attempts: 1 });
-    expect(matchRow?.leaseUntil).toBeUndefined();
-    expect(failRow).toMatchObject({
-      status: "failed",
-      attempts: 1,
-      lastError: "HTTP 500",
-      nextAttemptAt: eventNow + 30_000,
-    });
-    expect(failRow?.leaseUntil).toBeUndefined();
-
-    if (!failRow) throw new Error("failed delivery missing");
-    const failId = failRow._id;
-    const dueAfterClaim = await claim(10, eventNow + 2000);
-    expect(dueAfterClaim.deliveries.map((d) => d.eventType)).toEqual([
-      "payment.recorded",
-      "payment.recorded",
-    ]);
-    for (const r of dueAfterClaim.deliveries)
-      await patchD(r._id, { leaseUntil: undefined });
-
-    const recordRes = (success: boolean, now: number, statusCode?: number) =>
-      ctx.t.mutation(internal.webhooks.delivery.recordWebhookDeliveryResult, {
-        deliveryId: failId,
-        success,
-        ...(statusCode !== undefined ? { statusCode } : {}),
-        ...(success ? {} : { error: "Service unavailable" }),
-        now,
-      });
-
-    let failureNow = eventNow + 30_000;
-    for (const [attempt, delay, statusCode] of [
-      [2, 60_000, 503],
-      [3, 120_000, undefined],
-      [4, 240_000, undefined],
-    ] as const) {
-      expect(await recordRes(false, failureNow, statusCode)).toMatchObject({
-        attempt,
+      await runWebhookAttempt(ctx, allBooking._id);
+      expect(await getD(allBooking._id)).toMatchObject({
         status: "failed",
-        ...(attempt === 2 ? { deadLettered: false } : {}),
+        attempts: 1,
+        lastError: "HTTP 500",
       });
-      expect((await getD(failId))?.nextAttemptAt).toBe(failureNow + delay);
-      failureNow += delay;
-    }
-    expect(await recordRes(false, failureNow)).toMatchObject({
-      attempt: 5,
-      status: "deadLetter",
-      deadLettered: true,
-    });
-    const deadRow = await getD(failId);
-    expect(deadRow).toMatchObject({
-      status: "deadLetter",
-      attempts: 5,
-      nextAttemptAt: failureNow,
-    });
-    expect(deadRow?.lastError).toMatch(
-      /dead-lettered after 5 attempts: Service unavailable/,
-    );
-    expect(await recordRes(true, failureNow + 1)).toMatchObject({
-      status: "deadLetter",
-      finalized: true,
-    });
-
-    const audit = await auditActions(ctx.t, org);
-    for (const action of [
-      "webhookDelivery.delivered",
-      "webhookDelivery.failed",
-      "webhookDelivery.deadLettered",
-    ]) {
-      expect(audit.some((a) => a.action === action)).toBe(true);
+      await runWebhookJob(ctx, allPayment._id);
+      expect(await getD(allPayment._id)).toMatchObject({
+        status: "deadLetter",
+        attempts: 1,
+      });
+      expect(await getD(matchBooking._id)).toMatchObject({
+        status: "delivered",
+        attempts: 1,
+      });
+      const audit = await auditActions(ctx.t, org);
+      for (const action of [
+        "webhookDelivery.delivered",
+        "webhookDelivery.failed",
+        "webhookDelivery.deadLettered",
+      ]) {
+        expect(audit.some((a) => a.action === action)).toBe(true);
+      }
+    } finally {
+      setWebhookDeliveryFetchForTests(null);
     }
 
     expect(await delHook(ctx.tMaker, org, allId)).toEqual({
@@ -2088,187 +1997,67 @@ describe("Phase 6 review regression fixes", () => {
     const dId = (await orgDeliveries(ctx, org))[0]?._id;
     if (!dId) throw new Error("delivery missing");
     const getD = () => getDoc(ctx, "webhookDeliveries", dId);
+    const resetPending = () =>
+      patchDoc(ctx, "webhookDeliveries", dId, {
+        status: "pending",
+        attempts: 0,
+        nextAttemptAt: eventNow,
+        leaseUntil: undefined,
+        lastError: undefined,
+      });
 
     const calls: Array<{
       url: string;
       redirect?: RequestRedirect;
       signal?: AbortSignal | null;
     }> = [];
-    let scenario: "reject" | "redirect" | "timeout" = "reject";
-    await withMockFetch(
-      (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url;
-        calls.push({
-          url,
-          redirect: init?.redirect,
-          signal: init?.signal ?? null,
-        });
-        if (scenario === "timeout") {
-          const err = new Error("The operation was aborted due to timeout");
-          err.name = "TimeoutError";
-          throw err;
-        }
-        return (
-          scenario === "redirect"
-            ? { ok: false, status: 302 }
-            : { ok: true, status: 200 }
-        ) as Response;
-      }) as typeof fetch,
-      async () => {
-        const dispatch = () =>
-          ctx.t.action(
-            internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-            {
-              limit: 5,
-              now: eventNow,
-            },
-          );
-        await patchDoc(ctx, "webhookEndpoints", epId, {
-          url: "http://127.0.0.1/hook",
-        });
-        expect(await dispatch()).toMatchObject({ processed: 1, failed: 1 });
-        expect(calls).toHaveLength(0);
-        let row = await getD();
-        expect(row).toMatchObject({ status: "failed", attempts: 1 });
-        expect(row?.lastError).toMatch(/Invalid webhook URL/);
+    let scenario: "redirect" | "timeout" = "redirect";
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      calls.push({
+        url: String(input),
+        redirect: init?.redirect,
+        signal: init?.signal ?? null,
+      });
+      if (scenario === "timeout") {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return new Response(null, { status: 302 });
+    });
+    try {
+      await patchDoc(ctx, "webhookEndpoints", epId, {
+        url: "http://127.0.0.1/hook",
+      });
+      await runWebhookAttempt(ctx, dId);
+      expect(calls).toHaveLength(0);
+      expect(await getD()).toMatchObject({
+        status: "failed",
+        attempts: 1,
+        lastError: expect.stringMatching(/Invalid webhook URL/),
+      });
 
-        await patchDoc(ctx, "webhookEndpoints", epId, {
-          url: "https://example.org/redirect",
-        });
-        for (const [mode, idx, rx] of [
-          ["redirect", 0, /Redirect not allowed \(HTTP 302\)/],
-          ["timeout", 1, /timeout/i],
-        ] as const) {
-          await patchDoc(ctx, "webhookDeliveries", dId, {
-            status: "pending",
-            attempts: 0,
-            nextAttemptAt: eventNow,
-            leaseUntil: undefined,
-            lastError: undefined,
-          });
-          scenario = mode;
-          expect(await dispatch()).toMatchObject({ processed: 1, failed: 1 });
-          expect(calls).toHaveLength(idx + 1);
-          expect(calls[idx]?.redirect).toBe("manual");
-          expect(calls[idx]?.signal).toBeInstanceOf(AbortSignal);
-          row = await getD();
-          expect(row?.lastError).toMatch(rx);
-        }
-      },
-    );
-    await flushScheduledFunctions(ctx.t);
-  });
-
-  test("webhook claims lease rows, enforce fair pending/failed quotas, ignore stale leases, and no-op after endpoint delete", async () => {
-    const ctx = await setupUsers();
-    const org = await setupOrg(ctx, "Lease Lab");
-    const { endpointId: epId } = await mkHook(
-      ctx.tMaker,
-      org,
-      "https://example.org/lease",
-      "lease-secret-0123456789abcdefghijkl",
-    );
-    const getD = (id: Id<"webhookDeliveries">) =>
-      getDoc(ctx, "webhookDeliveries", id);
-    const now = Date.now() + 1_000_000;
-    const seeded = await ctx.t.run(async (c) => {
-      const pendingIds = await Promise.all(
-        [0, 1].map((i) =>
-          mkDelivery(c, org, epId, `lease-p-${i}`, {
-            nextAttemptAt: now - 20 + i * 10,
-          }),
-        ),
+      await patchDoc(ctx, "webhookEndpoints", epId, {
+        url: "https://example.org/redirect",
+      });
+      await resetPending();
+      await runWebhookAttempt(ctx, dId);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.redirect).toBe("manual");
+      expect(calls[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect((await getD())?.lastError).toMatch(
+        /Redirect not allowed \(HTTP 302\)/,
       );
-      const failedIds = await Promise.all(
-        [0, 1, 2].map((i) =>
-          mkDelivery(c, org, epId, `lease-f-${i}`, {
-            status: "failed",
-            attempts: 1,
-            nextAttemptAt: now - 300 + i * 100,
-          }),
-        ),
-      );
-      const leasedId = await mkDelivery(c, org, epId, "lease-active", {
-        nextAttemptAt: now - 5,
-        leaseUntil: now + 5000,
-      });
-      return { pendingIds, failedIds, leasedId };
-    });
 
-    const claim = (limit: number, ts: number) =>
-      ctx.t.mutation(internal.webhooks.delivery.claimDueWebhookDeliveries, {
-        limit,
-        now: ts,
-      });
-    const claimed = await claim(4, now);
-    expect(claimed.deliveries).toHaveLength(4);
-    const claimedIds = claimed.deliveries.map((d) => d._id);
-    expect(seeded.pendingIds.every((id) => claimedIds.includes(id))).toBe(true);
-    expect(
-      seeded.failedIds.filter((id) => claimedIds.includes(id)),
-    ).toHaveLength(2);
-    expect(claimedIds).not.toContain(seeded.leasedId);
-    for (const r of claimed.deliveries)
-      expect(r.leaseUntil).toBe(now + 140_000);
-    expect(claimed.endpoints.find((e) => e._id === epId)?.secret).toBe(
-      "lease-secret-0123456789abcdefghijkl",
-    );
-
-    expect((await claim(10, now)).deliveries.map((d) => d._id)).toEqual([
-      seeded.failedIds[2],
-    ]);
-
-    const expiredAt = now + 260_000;
-    const expiredClaim = await claim(10, expiredAt);
-    expect(expiredClaim.deliveries).toHaveLength(6);
-    const expiredLeaseUntil = expiredAt + 260_000;
-    for (const r of expiredClaim.deliveries)
-      expect(r.leaseUntil).toBe(expiredLeaseUntil);
-
-    const cId = claimed.deliveries.find((d) =>
-      seeded.pendingIds.includes(d._id),
-    )?._id;
-    const cLease = claimed.deliveries.find((d) => d._id === cId)?.leaseUntil;
-    if (!cId) throw new Error("claimed pending delivery missing");
-    const rec = (deliveryId: Id<"webhookDeliveries">, leaseToken?: number) =>
-      ctx.t.mutation(internal.webhooks.delivery.recordWebhookDeliveryResult, {
-        deliveryId,
-        success: true,
-        now: expiredAt,
-        ...(leaseToken !== undefined ? { leaseToken } : {}),
-      });
-
-    expect(await rec(cId, cLease)).toMatchObject({
-      stale: true,
-      finalized: false,
-    });
-    expect(await getD(cId)).toMatchObject({
-      status: "pending",
-      attempts: 0,
-      leaseUntil: expiredLeaseUntil,
-    });
-    expect(await rec(cId)).toMatchObject({ stale: true });
-    expect(await rec(cId, expiredLeaseUntil)).toMatchObject({
-      stale: false,
-      status: "delivered",
-      attempt: 1,
-      finalized: false,
-    });
-    const deliveredRow = await getD(cId);
-    expect(deliveredRow).toMatchObject({ status: "delivered", attempts: 1 });
-    expect(deliveredRow?.leaseUntil).toBeUndefined();
-
-    const delId = claimed.deliveries[2]?._id;
-    if (!delId) throw new Error("claimed delivery missing");
-    await delHook(ctx.tMaker, org, epId);
+      scenario = "timeout";
+      await resetPending();
+      await runWebhookAttempt(ctx, dId);
+      expect((await getD())?.lastError).toMatch(/TimeoutError|timeout/i);
+    } finally {
+      setWebhookDeliveryFetchForTests(null);
+      setWebhookDeliveryTimeoutForTests(null);
+    }
     await flushScheduledFunctions(ctx.t);
-    expect(await getD(delId)).toBeNull();
-    expect(await rec(delId, expiredLeaseUntil)).toBeNull();
   });
 
   test("webhook endpoint delete cascades >100 deliveries via scheduled batches", async () => {

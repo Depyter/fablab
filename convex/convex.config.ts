@@ -11,5 +11,6 @@ app.use(presence);
 app.use(rateLimiter);
 app.use(resend);
 app.use(workpool, { name: "moderationWorkpool" });
+app.use(workpool, { name: "webhookWorkpool" });
 
 export default app;

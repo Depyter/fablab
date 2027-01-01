@@ -878,7 +878,6 @@ export default defineSchema({
     // after the endpoint's first revision bump.
     revision: v.optional(v.number()),
   })
-    .index("by_status_next", ["status", "nextAttemptAt"])
     .index("by_org", ["organizationId"])
     .index("by_endpoint", ["endpointId"])
     .index("by_status_endpoint", ["status", "endpointId"])

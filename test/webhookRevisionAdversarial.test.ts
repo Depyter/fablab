@@ -1,19 +1,19 @@
 import { afterEach, describe, expect, test } from "vitest";
-import { api, internal } from "../convex/_generated/api";
+import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
 import { enqueueWebhookDeliveriesForEvent } from "../convex/webhooks/service/endpoints";
-import {
-  verifyWebhookSignature,
-  WEBHOOK_SIGNATURE_HEADER,
-} from "../shared/webhook";
-import { addMember, insertOrg } from "./fixtures";
+import { verifyWebhookSignature } from "../convex/webhooks/service/signing";
+import { WEBHOOK_SIGNATURE_HEADER } from "../shared/webhook";
+import { addMember, auditActions, insertOrg } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
+import { runWebhookJob } from "./webhookHelper";
 
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 const SECRET = "revision-secret-0123456789abcdef";
 const URL_V1 = "https://example.org/revision-v1";
 const URL_V2 = "https://example.org/revision-v2";
+
 interface CapturedFetch {
   url: string;
   body: string;
@@ -101,11 +101,6 @@ const enqueueEvent = (
       now,
     }),
   );
-const dispatchDue = (ctx: Ctx, now: number, limit = 10) =>
-  ctx.t.action(internal.webhooks.delivery.dispatchDueWebhookDeliveries, {
-    limit,
-    now,
-  });
 function installFetchCapture(): CapturedFetch[] {
   const calls: CapturedFetch[] = [];
   setWebhookDeliveryFetchForTests(async (input, init) => {
@@ -119,8 +114,9 @@ function installFetchCapture(): CapturedFetch[] {
   return calls;
 }
 afterEach(() => setWebhookDeliveryFetchForTests(null));
+
 describe("webhook endpoint revision adversarial interleavings", () => {
-  test("(a) update -> enqueue new -> flush continuation: old rows gone, new row survives and delivers to the new URL", async () => {
+  test("(a) update -> enqueue new -> cleanup continuation flush: old rows gone, new row delivers to new URL", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 10_000_000;
     const { org, ep } = await setupRev(
@@ -148,33 +144,30 @@ describe("webhook endpoint revision adversarial interleavings", () => {
       _id: newRow?._id,
       status: "pending",
     });
+    if (!newRow) throw new Error("missing new delivery row");
     const calls = installFetchCapture();
-    expect(await dispatchDue(ctx, now + 60_000)).toMatchObject({
-      processed: 1,
-      delivered: 1,
-      failed: 0,
-      cancelled: 0,
-    });
+    await runWebhookJob(ctx, newRow._id);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(URL_V2);
     const body = calls[0]?.body ?? "";
     expect(JSON.parse(body)).toMatchObject({
       eventType: "booking.created",
       eventId: "post-update-1",
-      deliveryId: newRow?._id,
+      deliveryId: newRow._id,
       data: { fresh: true },
     });
     const sig = calls[0]?.headers.get(WEBHOOK_SIGNATURE_HEADER);
     expect(sig).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
     if (!sig) throw new Error("missing signature header");
-    expect(
+    await expect(
       verifyWebhookSignature(SECRET, sig, body, {
         nowSeconds: Number(/^t=(\d+),/.exec(sig)?.[1]),
       }),
-    ).toBe(true);
+    ).resolves.toBe(true);
     expect((await deliveryRows(ctx, ep))[0]?.status).toBe("delivered");
   });
-  test("(b) update -> dispatch before continuation flush: no old row POSTs to the new URL, only new rows deliver", async () => {
+
+  test("(b) update -> new rows deliver to new URL while old rows are deleted, never posted", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 20_000_000;
     const { org, ep } = await setupRev(
@@ -194,12 +187,12 @@ describe("webhook endpoint revision adversarial interleavings", () => {
     }
     expect(await deliveryRows(ctx, ep)).toHaveLength(53);
     const calls = installFetchCapture();
-    expect(await dispatchDue(ctx, now + 60_000)).toMatchObject({
-      processed: 3,
-      delivered: 3,
-      failed: 0,
-      cancelled: 50,
-    });
+    const newRows = (await deliveryRows(ctx, ep)).filter((r) =>
+      r.eventId.startsWith("new-"),
+    );
+    for (const row of newRows) {
+      await runWebhookJob(ctx, row._id);
+    }
     expect(calls).toHaveLength(3);
     for (const call of calls) {
       expect(call.url).toBe(URL_V2);
@@ -207,16 +200,14 @@ describe("webhook endpoint revision adversarial interleavings", () => {
         /^new-\d$/,
       );
     }
-    const afterDispatch = await deliveryRows(ctx, ep);
-    expect(afterDispatch).toHaveLength(3);
-    expect(afterDispatch.every((r) => r.status === "delivered")).toBe(true);
-    expect(afterDispatch.some((r) => r.eventId.startsWith("old-"))).toBe(false);
     await flushScheduledFunctions(ctx.t);
     const afterFlush = await deliveryRows(ctx, ep);
     expect(afterFlush).toHaveLength(3);
     expect(afterFlush.every((r) => r.status === "delivered")).toBe(true);
+    expect(afterFlush.some((r) => r.eventId.startsWith("old-"))).toBe(false);
   });
-  test("(c) deactivate -> reactivate: pre-deactivation rows never execute, post-reactivation rows deliver", async () => {
+
+  test("(c) deactivate -> reactivate: pre-deactivation rows deleted, post-reactivation row delivers", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 30_000_000;
     const { org, ep } = await setupRev(
@@ -233,13 +224,7 @@ describe("webhook endpoint revision adversarial interleavings", () => {
     await updateEndpoint(ctx, org, ep, { active: true });
     expect((await endpointRow(ctx, ep))?.revision).toBe(2);
     expect(await deliveryRows(ctx, ep)).toHaveLength(50);
-    const calls = installFetchCapture();
-    expect(await dispatchDue(ctx, now + 60_000)).toMatchObject({
-      processed: 0,
-      delivered: 0,
-      cancelled: 50,
-    });
-    expect(calls).toHaveLength(0);
+    await flushScheduledFunctions(ctx.t);
     expect(await deliveryRows(ctx, ep)).toHaveLength(0);
     expect(
       await enqueueEvent(
@@ -250,22 +235,19 @@ describe("webhook endpoint revision adversarial interleavings", () => {
         now + 120_000,
       ),
     ).toBe(1);
-    expect((await deliveryRows(ctx, ep))[0]?.revision).toBe(2);
-    expect(await dispatchDue(ctx, now + 120_000)).toMatchObject({
-      processed: 1,
-      delivered: 1,
-    });
+    const row = (await deliveryRows(ctx, ep))[0];
+    expect(row?.revision).toBe(2);
+    if (!row) throw new Error("missing new delivery row");
+    const calls = installFetchCapture();
+    await runWebhookJob(ctx, row._id);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(URL_V1);
-    await flushScheduledFunctions(ctx.t);
-    const afterFlush = await deliveryRows(ctx, ep);
-    expect(afterFlush).toHaveLength(1);
-    expect(afterFlush[0]?.status).toBe("delivered");
+    expect((await deliveryRows(ctx, ep))[0]?.status).toBe("delivered");
   });
-  test("(d) legacy undefined-revision rows deliver pre-bump and are stale after the first update (claim and authorize)", async () => {
+
+  test("(d) legacy undefined-revision rows deliver pre-bump and cancel stale after the first update", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 40_000_000;
-    const now2 = now + 60_000;
     const { org, ep } = await setupRev(
       ctx,
       "Revision Legacy Lab",
@@ -274,14 +256,15 @@ describe("webhook endpoint revision adversarial interleavings", () => {
       now,
     );
     const calls = installFetchCapture();
-    expect(await dispatchDue(ctx, now, 5)).toMatchObject({
-      processed: 1,
-      delivered: 1,
-    });
+    const existingRows = await deliveryRows(ctx, ep);
+    const firstRow = existingRows[0];
+    if (!firstRow) throw new Error("missing legacy delivery row");
+    await runWebhookJob(ctx, firstRow._id);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe(URL_V1);
+    expect((await deliveryRows(ctx, ep))[0]?.status).toBe("delivered");
     calls.length = 0;
-    await seedPending(ctx, org, ep, "legacy-old-", 150, now2);
+    await seedPending(ctx, org, ep, "legacy-old-", 150, now);
     await updateEndpoint(ctx, org, ep, { url: URL_V2 });
     expect((await endpointRow(ctx, ep))?.revision).toBe(1);
     const remaining = (await deliveryRows(ctx, ep)).filter((r) =>
@@ -289,17 +272,14 @@ describe("webhook endpoint revision adversarial interleavings", () => {
     );
     expect(remaining).toHaveLength(50);
     expect(remaining.every((r) => r.revision === undefined)).toBe(true);
-    expect(await dispatchDue(ctx, now2)).toMatchObject({
-      processed: 0,
-      delivered: 0,
-      cancelled: 50,
-    });
-    expect(calls).toHaveLength(0);
+    await flushScheduledFunctions(ctx.t);
     expect(
       (await deliveryRows(ctx, ep)).some((r) =>
         r.eventId.startsWith("legacy-old-"),
       ),
     ).toBe(false);
+    expect(calls).toHaveLength(0);
+
     for (const revision of [undefined, 0] as const) {
       const deliveryId = await ctx.t.run((c) =>
         c.db.insert("webhookDeliveries", {
@@ -310,31 +290,21 @@ describe("webhook endpoint revision adversarial interleavings", () => {
           payload: JSON.stringify({ ok: true }),
           status: "pending",
           attempts: 0,
-          nextAttemptAt: now2,
-          leaseUntil: 424242,
+          nextAttemptAt: now,
           ...(revision !== undefined ? { revision } : {}),
         }),
       );
-      const authorized = await ctx.t.mutation(
-        internal.webhooks.delivery.authorizeWebhookDelivery,
-        {
-          deliveryId,
-          endpointId: ep,
-          eventType: "booking.created",
-          snapshotUrl: URL_V2,
-          snapshotSecret: SECRET,
-          leaseToken: 424242,
-        },
-      );
-      expect(authorized).toMatchObject({
-        proceed: false,
-        cancelled: true,
-        stale: false,
-      });
-      expect(authorized.reason).toContain("stale-revision");
+      await runWebhookJob(ctx, deliveryId);
       expect(
         await ctx.t.run((c) => c.db.get("webhookDeliveries", deliveryId)),
       ).toBeNull();
+      const audit = (await auditActions(ctx.t, org)).find(
+        (row) =>
+          row.action === "webhookDelivery.cancelled" &&
+          row.targetId === deliveryId,
+      );
+      expect(audit?.details).toContain("stale-revision");
     }
+    expect(calls).toHaveLength(0);
   });
 });

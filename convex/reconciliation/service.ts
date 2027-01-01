@@ -54,7 +54,6 @@ import {
 import { truncateUtf16SafeWithSuffix } from "../lib/text";
 import { hasDueNotifications, hasDueReminders } from "../notify/service";
 import { listDueDomainEventIdsService } from "../outbox/service";
-import { hasDueWebhookDeliveries } from "../webhooks/service";
 export const DEFAULT_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_LIMIT = 500;
 export const MAX_RECONCILIATION_PAGES_PER_RUN = 25;
@@ -1798,7 +1797,6 @@ export interface SweepDueQueuesReport {
   outbox: boolean;
   notifications: boolean;
   reminders: boolean;
-  webhooks: boolean;
 }
 /** Hourly O(1) safety-net probe per queue; schedules only overdue workers. */
 export async function sweepDueQueues(
@@ -1806,11 +1804,10 @@ export async function sweepDueQueues(
   args: { now?: number } = {},
 ): Promise<SweepDueQueuesReport> {
   const now = args.now === undefined ? Date.now() : assertEpochMs(args.now);
-  const [outboxDue, notifications, reminders, webhooks] = await Promise.all([
+  const [outboxDue, notifications, reminders] = await Promise.all([
     listDueDomainEventIdsService(ctx, { limit: 1, now }),
     hasDueNotifications(ctx, now),
     hasDueReminders(ctx, now),
-    hasDueWebhookDeliveries(ctx, now),
   ]);
   const outbox = outboxDue.length > 0;
   if (outbox) {
@@ -1834,12 +1831,5 @@ export async function sweepDueQueues(
       {},
     );
   }
-  if (webhooks) {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      {},
-    );
-  }
-  return { outbox, notifications, reminders, webhooks };
+  return { outbox, notifications, reminders };
 }

@@ -10,6 +10,7 @@ import {
   normalizeOptionalDescription,
   resolveScanLimit,
 } from "../../lib/invariants";
+import { webhookWorkpool } from "./webhookWorkpool";
 
 const MAX_WEBHOOK_URL_LENGTH = 2000;
 const MAX_DESCRIPTION_LENGTH = 500;
@@ -221,7 +222,7 @@ export function sanitizeWebhookEventPayload(
 }
 
 export async function enqueueWebhookDeliveriesForEvent(
-  ctx: WriteDbCtx,
+  ctx: MutationCtx,
   args: {
     organizationId: Id<"organizations">;
     eventId: string;
@@ -250,7 +251,7 @@ export async function enqueueWebhookDeliveriesForEvent(
       )
       .first();
     if (existing) continue;
-    await ctx.db.insert("webhookDeliveries", {
+    const deliveryId = await ctx.db.insert("webhookDeliveries", {
       organizationId: args.organizationId,
       endpointId: endpoint._id,
       eventId: args.eventId,
@@ -261,14 +262,16 @@ export async function enqueueWebhookDeliveriesForEvent(
       nextAttemptAt: args.now,
       revision: endpoint.revision,
     });
-    enqueued++;
-  }
-  if (enqueued > 0 && ctx.scheduler) {
-    await ctx.scheduler.runAfter(
-      1_000,
-      internal.webhooks.delivery.dispatchDueWebhookDeliveries,
-      {},
+    await webhookWorkpool.enqueueAction(
+      ctx,
+      internal.webhooks.delivery.runWebhookDelivery,
+      { deliveryId },
+      {
+        onComplete: internal.webhooks.delivery.onWebhookDeliveryComplete,
+        context: { deliveryId },
+      },
     );
+    enqueued++;
   }
   return enqueued;
 }

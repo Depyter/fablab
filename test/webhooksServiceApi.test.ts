@@ -1,13 +1,11 @@
 import { describe, expect, test } from "vitest";
 import type { Id } from "../convex/_generated/dataModel";
 import {
-  claimDueWebhookDeliveries,
   enqueueWebhookDeliveriesForEvent,
   getWebhookDeliveryFailureProjection,
   isFailedWebhookDelivery,
   listActiveWebhookEndpointsForOrg,
   sanitizeWebhookEventPayload,
-  WEBHOOK_DELIVERY_CONFIG,
 } from "../convex/webhooks/service";
 import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
@@ -268,14 +266,14 @@ describe("webhooks service API", () => {
     expect(await deliveriesForOrg(ctx, orgB)).toEqual([]);
     expect(await enqueue()).toBe(0);
     expect(await deliveriesForOrg(ctx, orgA)).toHaveLength(2);
-    const claimed = await ctx.t.run((c) =>
-      claimDueWebhookDeliveries(c, { limit: 2, now }),
-    );
-    expect(claimed.deliveries).toHaveLength(2);
-    expect(claimed.deliveries[0]?.leaseUntil).toBe(
-      now + WEBHOOK_DELIVERY_CONFIG.minClaimLeaseMs,
-    );
-    expect(claimed.endpoints).toHaveLength(2);
+    expect(
+      (await deliveriesForOrg(ctx, orgA)).every(
+        (delivery) =>
+          delivery.status === "pending" &&
+          delivery.attempts === 0 &&
+          delivery.revision === 0,
+      ),
+    ).toBe(true);
     await expect(
       ctx.t.run((c) =>
         enqueueWebhookDeliveriesForEvent(c, {

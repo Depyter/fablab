@@ -21,11 +21,6 @@ import {
 import { processDomainEventsService } from "../convex/outbox/service/outbox";
 import { sweepDueQueues } from "../convex/reconciliation/service";
 import {
-  claimDueWebhookDeliveries,
-  dispatchDueWebhookDeliveries,
-  recordWebhookDeliveryResult,
-} from "../convex/webhooks/service/delivery";
-import {
   applyQuietHoursZoned,
   wallPartsAt,
   wallTimeToEpoch,
@@ -191,42 +186,6 @@ const seedReminder = (
     referenceTime: 0,
     fireAt: 0,
     ...ov,
-  });
-
-const insertWebhookFixture = (
-  ctx: TestSetup,
-  organizationId: Id<"organizations">,
-  revision: number,
-) =>
-  ctx.t.run((c) =>
-    c.db.insert("webhookEndpoints", {
-      organizationId,
-      url: "https://example.org/final-review-hook",
-      secret: "final-review-webhook-secret-0123456789abcdef",
-      active: true,
-      events: ["booking.created"],
-      revision,
-    }),
-  );
-
-type NewWebhookDelivery = Omit<
-  Doc<"webhookDeliveries">,
-  "_id" | "_creationTime"
->;
-const insertWebhookDelivery = (
-  db: Db,
-  args: Partial<NewWebhookDelivery> &
-    Pick<
-      NewWebhookDelivery,
-      "organizationId" | "endpointId" | "eventId" | "nextAttemptAt"
-    >,
-) =>
-  db.insert("webhookDeliveries", {
-    eventType: "booking.created",
-    payload: "{}",
-    status: "pending",
-    attempts: 0,
-    ...args,
   });
 
 const deliver = (
@@ -565,96 +524,6 @@ describe("final review scheduling regressions", () => {
     expect((await dbGet(ctx, "reminders", dueId))?.attempts).toBe(1);
   });
 
-  test("P2/P3: stale-revision webhook cancellation continues past the candidate pool", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(ctx, "Final Review Webhook Stale Lab");
-    const endpointId = await insertWebhookFixture(ctx, orgId, 1);
-    const now = Date.now() + 120_000;
-    const freshIds = await ctx.t.run(async (c) => {
-      const fresh: Array<Id<"webhookDeliveries">> = [];
-      for (let i = 0; i < 5; i++)
-        fresh.push(
-          await insertWebhookDelivery(c.db, {
-            organizationId: orgId,
-            endpointId,
-            eventId: `fresh-${i}`,
-            nextAttemptAt: now,
-            revision: 1,
-          }),
-        );
-      for (let i = 0; i < 100; i++)
-        await insertWebhookDelivery(c.db, {
-          organizationId: orgId,
-          endpointId,
-          eventId: `stale-${i}`,
-          nextAttemptAt: now,
-          revision: 0,
-        });
-      return fresh;
-    });
-    const spy = makeSchedulerSpy();
-    const dispatchOk = (dispatchSpy = makeSchedulerSpy()) =>
-      withActionScheduler(ctx, dispatchSpy, (actionCtx) =>
-        dispatchDueWebhookDeliveries(
-          actionCtx,
-          { limit: 10, now },
-          { fetchImpl: async () => new Response(null, { status: 204 }) },
-        ),
-      );
-    expect(await dispatchOk(spy)).toMatchObject({
-      processed: 5,
-      delivered: 5,
-      failed: 0,
-      deadLettered: 0,
-      cancelled: 55,
-    });
-    expect(spy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-    expect(await dispatchOk()).toMatchObject({
-      processed: 0,
-      delivered: 0,
-      cancelled: 45,
-    });
-    const remaining = await ctx.t.run((c) =>
-      c.db
-        .query("webhookDeliveries")
-        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
-        .collect(),
-    );
-    expect(remaining.map((r) => r._id).sort()).toEqual(freshIds.slice().sort());
-    expect(remaining.every((r) => r.status === "delivered")).toBe(true);
-  });
-
-  test("P2: full failing webhook batch schedules bounded continuation for later due rows", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(
-      ctx,
-      "Final Review Webhook Failure Lab",
-    );
-    const endpointId = await insertWebhookFixture(ctx, orgId, 0);
-    const now = Date.now() + 180_000;
-    await ctx.t.run(async (c) => {
-      for (let i = 0; i < 3; i++)
-        await insertWebhookDelivery(c.db, {
-          organizationId: orgId,
-          endpointId,
-          eventId: `failure-${i}`,
-          nextAttemptAt: now,
-          revision: 0,
-        });
-    });
-    const spy = makeSchedulerSpy();
-    expect(
-      await withActionScheduler(ctx, spy, (actionCtx) =>
-        dispatchDueWebhookDeliveries(
-          actionCtx,
-          { limit: 2, now },
-          { fetchImpl: async () => new Response(null, { status: 503 }) },
-        ),
-      ),
-    ).toMatchObject({ processed: 2, delivered: 0, failed: 2, deadLettered: 0 });
-    expect(spy.runAfter.some((call) => call.delay === 1_000)).toBe(true);
-  });
-
   test("P2: full blocked/failed outbox batch schedules bounded continuation", async () => {
     const ctx = await setupUsers();
     const now = Date.now() + 60_000;
@@ -808,63 +677,6 @@ describe("final review scheduling regressions", () => {
     await flushScheduledFunctions(ctx.t);
   });
 
-  test("P3: leased due prefix beyond the bounded scan is parked forward so later eligible rows are claimed", async () => {
-    const ctx = await setupUsers();
-    const orgId = await createOrgFixture(ctx, "Final Review Leased Prefix Lab");
-    const endpointId = await insertWebhookFixture(ctx, orgId, 0);
-    const now = Date.now() + 300_000;
-    const leasedFuture = now + 60_000;
-    const { leasedIds, eligibleIds } = await ctx.t.run(async (c) => {
-      const leasedIds: Array<Id<"webhookDeliveries">> = [];
-      for (let i = 0; i < 25; i++)
-        leasedIds.push(
-          await insertWebhookDelivery(c.db, {
-            organizationId: orgId,
-            endpointId,
-            eventId: `leased-${i}`,
-            nextAttemptAt: now - 5_000 + i,
-            leaseUntil: leasedFuture,
-            revision: 0,
-          }),
-        );
-      const eligibleIds: Array<Id<"webhookDeliveries">> = [];
-      for (let i = 0; i < 2; i++)
-        eligibleIds.push(
-          await insertWebhookDelivery(c.db, {
-            organizationId: orgId,
-            endpointId,
-            eventId: `eligible-${i}`,
-            nextAttemptAt: now - 1_000 + i,
-            revision: 0,
-          }),
-        );
-      return { leasedIds, eligibleIds };
-    });
-
-    const first = await ctx.t.run((c) =>
-      claimDueWebhookDeliveries(c, { limit: 2, now }, { scanMaxRows: 20 }),
-    );
-    expect(first.deliveries).toEqual([]);
-    expect(first.truncated).toBe(true);
-    expect(first.parkedLeased).toBe(20);
-    const parkedRows = await Promise.all(
-      leasedIds.slice(0, 20).map((id) => dbGet(ctx, "webhookDeliveries", id)),
-    );
-    expect(
-      parkedRows.every(
-        (row) =>
-          row?.nextAttemptAt === leasedFuture &&
-          row.leaseUntil === leasedFuture &&
-          row.status === "pending",
-      ),
-    ).toBe(true);
-
-    const second = await ctx.t.run((c) =>
-      claimDueWebhookDeliveries(c, { limit: 2, now }, { scanMaxRows: 20 }),
-    );
-    expect(second.deliveries.map((d) => d._id)).toEqual(eligibleIds);
-  });
-
   test("P3: boundary scheduling clamps wakes/retries to MAX_DATE_MS and terminates non-progressing retries", async () => {
     const ctx = await setupUsers();
     const orgId = await createOrgFixture(
@@ -949,29 +761,6 @@ describe("final review scheduling regressions", () => {
         now: MAX_DATE_MS,
       }),
     ).toMatchObject({ recorded: true, attempts: 1, deadLettered: true });
-
-    const endpointId = await insertWebhookFixture(ctx, orgId, 0);
-    const deliveryId = await ctx.t.run((c) =>
-      insertWebhookDelivery(c.db, {
-        organizationId: orgId,
-        endpointId,
-        eventId: "final-review-boundary-webhook",
-        nextAttemptAt: MAX_DATE_MS,
-        revision: 0,
-      }),
-    );
-    expect(
-      await ctx.t.run((c) =>
-        recordWebhookDeliveryResult(c, {
-          deliveryId,
-          success: false,
-          statusCode: 503,
-          error: "boundary failure",
-          now: MAX_DATE_MS,
-          leaseToken: undefined,
-        }),
-      ),
-    ).toMatchObject({ attempt: 1, status: "deadLetter", deadLettered: true });
   });
 
   test("head-of-line stale future-fire reminders cannot hide a due reminder from hasDueReminders, sweep, or dispatch", async () => {
