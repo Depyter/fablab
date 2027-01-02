@@ -1,736 +1,129 @@
 # Convex Backend Guide
 
-This directory contains the server-side data model and business logic for the app.
-Convex code here is the source of truth for:
-
-- database schema and indexes
-- authenticated queries and mutations
-- internal-only jobs and background work
-- file tracking and storage ownership
-- auth bootstrap and HTTP route registration
-- presence state
-- cron jobs
-- email delivery actions
-
-The frontend imports these functions through the generated API in `convex/_generated/api`.
-The files in `_generated/` are produced by the Convex CLI and should not be edited by hand.
-
-## How Convex Works Here
-
-Convex functions are plain TypeScript modules that export query, mutation, action, or internal variants.
-Each function gets a server context and reads or writes the database through that context.
-
-The main execution models in this repository are:
-
-- `publicQuery` and `publicMutation` for functions that do not require the local auth wrapper.
-- `authQuery` and `authMutation` for authenticated functions that need the current user profile.
-- `internalMutation` and `internalAction` for server-only jobs that are called from Convex itself.
-- `query`, `mutation`, and `action` from `convex/_generated/server` for low-level exports when needed.
-
-The auth helpers in `convex/helper.ts` wrap Convex functions so the handler receives both:
-
-- `ctx.user`: the authenticated identity from Convex auth
-- `ctx.profile`: the matching row in `userProfile`
-
-That pattern is the backbone of the app. Almost every protected feature depends on `userProfile` as the canonical app-user record.
-
-## Folder Map
-
-| Path                    | Purpose                                                                          |
-| ----------------------- | -------------------------------------------------------------------------------- |
-| `convex/schema.ts`      | Defines every table, index, and search index.                                    |
-| `convex/helper.ts`      | Shared auth, file, and utility helpers.                                          |
-| `convex/auth.ts`        | Better Auth integration and user bootstrap.                                      |
-| `convex/auth.config.ts` | Auth provider configuration for Convex auth.                                     |
-| `convex/http.ts`        | Registers HTTP routes for auth and other webhooks.                               |
-| `convex/crons.ts`       | Scheduled background jobs.                                                       |
-| `convex/presence.ts`    | Realtime presence wrapper backed by the Convex Presence component.               |
-| `convex/files.ts`       | Upload URL generation, upload tracking, and storage URL access.                  |
-| `convex/users.ts`       | Profile reads and profile updates.                                               |
-| `convex/chat/`          | Chat threads, rooms, messages, membership, unread counts.                        |
-| `convex/projects/`      | Project creation, updates, pricing, lifecycle, and related room/thread creation. |
-| `convex/services/`      | Service catalog reads and mutations.                                             |
-| `convex/materials/`     | Material inventory reads and mutations.                                          |
-| `convex/resource/`      | Bookable resource reads, bookings, and resource usage edits.                     |
-| `convex/emails/`        | Email templates and Resend delivery action.                                      |
-| `convex/constants.ts`   | Shared enums, labels, and constant lists used by the schema and helpers.         |
-
-## Data Model Overview
-
-The schema in `convex/schema.ts` is organized around a few core domains.
-
-### Authentication and Users
-
-`userProfile` is the app-level user record. It stores:
-
-- `userId`: the auth-provider subject
-- `name`, `email`
-- `role`: `admin`, `maker`, or `client`
-- `profilePic`: optional storage file ID
-
-The auth trigger in `convex/auth.ts` creates a `userProfile` row when a user is created in Better Auth.
-
-### File Tracking
-
-`files` tracks every uploaded file that enters Convex storage.
-It stores:
-
-- `originalName`
-- `storageId`
-- `type`
-- `status`: `claimed` or `orphaned`
-- `uploadedBy`
-
-This table is what allows the app to distinguish between a raw storage object and a file that belongs to a project, message, profile, or service.
-
-### Catalog and Booking Data
-
-`services` describes the offerings.
-`resources` describes physical assets.
-`materials` describes consumable inventory.
-`resourceUsage` captures actual sessions and ties a project to the service and optional resource/material snapshot used for that session.
-
-### Projects
-
-`projects` is the main business object for fabrication and workshop requests.
-It stores:
-
-- the request itself
-- who submitted it
-- which service is being requested
-- current status
-- pricing choice
-- attachments
-- free-text notes
-- `searchText` for full-text search
-
-Projects create downstream records:
-
-- a `resourceUsage` row for the booked session
-- a `rooms` row if the project needs a client chat room
-- a `threads` row for the project conversation
-- an initial message in that thread
-
-### Chat
-
-`rooms` groups conversations.
-`roomMembers` defines access to rooms.
-`threads` groups a conversation inside a room.
-`threadReads` stores unread tracking.
-`messages` stores the actual message bodies and attachments.
-
-The chat system is intentionally denormalized:
-
-- `threads` keep `lastMessageText`, `lastMessageAt`, and `messageCount`
-- `rooms` keep `lastMessageText`, `lastMessageAt`, and unread totals
-- `messages` keep the actual text and files
-
-This makes list views fast and keeps the UI from needing to recompute conversation summaries from scratch.
-
-## Schema Relationships
-
-The relationships below are the important ones to keep in mind when making changes.
-
-| Parent        | Child                                     | Relationship                                                                                |
-| ------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `userProfile` | `projects`                                | A client owns projects through `projects.userId`.                                           |
-| `userProfile` | `rooms`                                   | A room has a `creator`.                                                                     |
-| `userProfile` | `roomMembers`                             | Membership is stored by participant profile ID.                                             |
-| `userProfile` | `threadReads`                             | Read state is per user per thread.                                                          |
-| `services`    | `projects`                                | Each project is tied to one service.                                                        |
-| `services`    | `resourceUsage`                           | A usage row records which service was consumed.                                             |
-| `resources`   | `resourceUsage`                           | Optional resource assignment is stored on usage.                                            |
-| `materials`   | `projects` / `services` / `resourceUsage` | Materials are referenced from project requests, service definitions, and session snapshots. |
-| `rooms`       | `threads`                                 | A room contains many threads.                                                               |
-| `rooms`       | `roomMembers`                             | Room access is controlled by membership rows.                                               |
-| `threads`     | `messages`                                | Every message belongs to one thread.                                                        |
-| `rooms`       | `messages`                                | Messages also store the parent room for quick filtering.                                    |
-| `projects`    | `resourceUsage`                           | Usage rows point back to the project that created them.                                     |
-| `projects`    | `rooms` / `threads`                       | Project creation can bootstrap messaging.                                                   |
-| `_storage`    | `files`                                   | Storage objects are tracked in the `files` table before being claimed.                      |
-
-## Schema Tables and Indexes
-
-### `files`
-
-Purpose:
-
-- track uploaded storage objects
-- enforce ownership/claiming
-- support lookup by `storageId`
-
-Indexes:
-
-- `by_storageId`
-- `status`
-
-### `services`
-
-Purpose:
-
-- define the lab’s offerings
-- store workshop or fabrication-specific pricing and scheduling data
-- link services to images, samples, materials, and resources
-
-Indexes:
-
-- `by_slug`
-
-### `resources`
-
-Purpose:
-
-- define rooms, machines, tools, or miscellaneous assets
-- store image attachments and availability state
-
-Indexes:
-
-- `by_category`
-
-### `materials`
-
-Purpose:
-
-- inventory management for consumables
-- stock, unit, thresholds, cost, and optional image
-
-Indexes:
-
-- `by_category`
-- `by_status`
-
-### `resourceUsage`
-
-Purpose:
-
-- immutable-ish historical record of a project session
-- links a project to the booked service and optional resource
-- stores a snapshot of cost and optionally consumed materials
-
-Indexes:
-
-- `by_project`
-- `by_service`
-- `by_resource_startTime`
-
-### `projects`
-
-Purpose:
-
-- central business entity
-- client request, lifecycle, and billing summary
-- search-enabled by `searchText`
-
-Indexes:
-
-- `by_userProfile`
-- `by_status`
-- `search_body` search index on `searchText`
-
-### `receipts`
-
-Purpose:
-
-- payment receipt metadata and proof
-- links project payment records to uploaded files
-
-No explicit indexes are defined yet.
-
-### `rooms`
-
-Purpose:
-
-- top-level chat container
-- stores summary fields for sidebar ordering and unread display
-
-Indexes:
-
-- `by_creator`
-
-### `roomMembers`
-
-Purpose:
-
-- many-to-many membership table between rooms and user profiles
-
-Indexes:
-
-- `by_participantId`
-- `by_roomId_participantId`
-
-### `threads`
-
-Purpose:
-
-- channel-like conversation under a room
-- stores last-message metadata and message count
-
-Indexes:
-
-- `by_roomId`
-- `projectId`
-
-### `threadReads`
-
-Purpose:
-
-- per-user thread read cursor
-- powers unread badge math
-
-Indexes:
-
-- `by_userId_threadId`
-
-### `messages`
-
-Purpose:
-
-- actual chat messages
-- stores room, thread, sender, content, and attached files
-
-Indexes:
-
-- `by_room_and_thread`
-- `search_content` search index on `content`
-
-The message search index is what the chat search feature uses. It filters by `room`, `threadId`, and `sender`, while full-text searching the `content` field.
-
-### `userProfile`
-
-Purpose:
-
-- app-level user identity
-- authorization and membership source of truth
-
-Indexes:
-
-- `by_userId`
-- `by_role`
-
-## Helper Files
-
-### `convex/helper.ts`
-
-This file contains shared behavior that nearly every feature depends on.
-
-Main responsibilities:
-
-- `ensureAuthentication(ctx)`: fails fast if there is no auth identity
-- `authQuery` / `authMutation`: wrappers that inject `{ user, profile }` into handlers
-- optional role checks for protected queries and mutations
-- rate-limit support for mutations
-- `claimFiles(ctx, storageIds)`: marks uploaded files as claimed
-- `deleteFiles(ctx, storageIds)`: deletes storage objects and their `files` rows
-- `slugify(str)`: utility for stable service slugs
-
-Why it matters:
-
-- it prevents every feature from re-implementing auth lookup
-- it keeps `userProfile` as the canonical app-user record
-- it centralizes file ownership rules so uploads cannot be duplicated or leaked
-
-### `convex/chat/helper.ts`
-
-Chat-specific membership checks live here.
-
-Main responsibilities:
-
-- `checkRoomMembership(roomId, ctx, user)`: ensures the current user has a `roomMembers` row for the room
-
-Why it matters:
-
-- chat read/write operations must be locked to room members
-- the helper is reused by both chat queries and mutations
-
-### `convex/projects/helper.ts`
-
-Project orchestration logic is split here so the mutation file stays readable.
-
-Main responsibilities:
-
-- build project search text
-- validate file types against service rules
-- validate booking time windows
-- validate fabrication availability
-- compute cost breakdowns
-- create workshop and fabrication usage rows
-- create project rooms and project threads
-- apply status changes, assignments, and snapshots
-- send system messages and schedule project emails
-
-Why it matters:
-
-- project creation is the most coupled workflow in the app
-- the helper keeps the mutation code focused on orchestration instead of every low-level rule
-
-### `convex/resource/helper.ts`
-
-Main responsibilities:
-
-- `checkOverlap(a, b)`: time-range overlap utility
-
-Why it matters:
-
-- resource booking logic relies on consistent time overlap checks
-
-## Feature Modules
-
-### `convex/auth.ts`
-
-This file wires Better Auth into Convex.
-
-It does three important things:
-
-- creates the auth client component
-- registers auth HTTP routes through `httpRouter`
-- defines the user creation trigger that inserts a `userProfile`
-
-The auth create trigger is important because many queries assume a profile exists.
-Without it, `authQuery` and `authMutation` will throw `User profile not found`.
-
-### `convex/auth.config.ts`
-
-This provides Convex auth configuration.
-
-It currently registers the auth config provider from Better Auth.
-
-### `convex/http.ts`
-
-This file exports the HTTP router.
-
-It currently registers the Better Auth routes so sign-in and callback requests can reach Convex.
-
-If you add webhooks or custom endpoints later, they belong here.
-
-### `convex/crons.ts`
-
-This file defines scheduled jobs.
-
-Current job:
-
-- hourly cleanup of orphaned uploads through `internal.services.mutate.cleanOrphanedFiles`
-
-This is the safety net for files that were uploaded but never fully claimed by a mutation.
-
-### `convex/presence.ts`
-
-This file wraps the Convex Presence component.
-
-Current endpoints:
-
-- `heartbeat`: updates presence for a room/session/user
-- `list`: reads present users for a room token
-- `disconnect`: removes a session
-
-The frontend chat UI uses this to display live presence in threads.
-
-### `convex/files.ts`
-
-This module manages upload lifecycle.
-
-Current functions:
-
-- `generateUploadUrl`: returns a pre-signed upload URL
-- `trackUpload`: stores metadata for a new upload in `files`
-- `getUrl`: returns a storage URL after authorization checks
-
-Important behavior:
-
-- upload metadata is validated before being accepted
-- oversized files are rejected and deleted from storage
-- unsupported MIME types are rejected and deleted from storage
-- `uploadedBy` is enforced when a user requests a file URL
-
-This module is the bridge between raw Convex storage and the app’s file-tracking table.
-
-### `convex/users.ts`
-
-This module handles profile access and profile editing.
-
-Current functions:
-
-- `getUserProfile`: returns the current user profile plus a resolved image URL
-- `updateProfile`: updates name and/or profile picture
-- `getRole`: returns the current profile role
-- `createUserProfile`: internal bootstrap for new auth users
-- `createAdmin` and `createMaker`: internal bootstrap helpers for privileged accounts
-- `getMakers`: returns makers for admin/maker workflows
-
-This module is the primary consumer of `userProfile` and the place where avatar URLs are resolved.
-
-### `convex/chat/query.ts`
-
-This is the chat read API.
-
-Current functions:
-
-- `getRoom`: returns a room after membership validation
-- `getRoomMessages`: paginated messages for a room/thread, with optional search
-- `getRooms`: returns the current user’s rooms, threads, and unread counts
-- `getThreads`: returns threads for a room
-- `getRoomMembers`: returns room member profiles
-- `getAddableUsers`: returns users not already in the room
-
-Important patterns:
-
-- room access is checked with `checkRoomMembership`
-- message pagination is newest-first for the normal timeline
-- message search uses the `messages.search_content` index when `searchText` is provided
-- list endpoints enrich data with profile and storage URLs so the frontend does not need to stitch them together
-
-### `convex/chat/mutate.ts`
-
-This is the chat write API.
-
-Current functions:
-
-- `sendMessage`: inserts a message and updates room/thread summary fields
-- `createThread`: creates a thread and seeds it with an initial system message
-- `markThreadRead`: stores the latest read count per user/thread
-- `updateRoomName`: renames a room after authorization checks
-- `addNewMember`: adds a participant to a room
-- `removeMember`: removes a participant from a room
-
-Important relationships:
-
-- `sendMessage` updates both `rooms.lastMessageAt` and `threads.lastMessageAt`
-- `sendMessage` also updates `threads.messageCount`, which drives unread math
-- `markThreadRead` uses `thread.messageCount` rather than message timestamps
-- `addNewMember` and `removeMember` operate on `roomMembers`
-
-### `convex/projects/query.ts`
-
-This module powers project browsing.
-
-Current functions:
-
-- `getProjects`: paginated projects with search, filters, and sort modes
-- `getProject`: fetches a single project with all related details
-
-Important patterns:
-
-- search uses the `projects.search_body` index
-- non-privileged users only see their own projects
-- list results are enriched with service, client, maker, booking, and pricing information
-
-### `convex/projects/mutate.ts`
-
-This module owns the project lifecycle.
-
-Current responsibilities include:
-
-- creating projects
-- updating project status
-- assigning makers/resources/materials
-- syncing usage, stock, and notifications
-- managing project-linked chat threads and system messages
-
-Important flow for `createProject`:
-
-1. resolve and validate the service
-2. validate uploaded files against service rules
-3. validate booking time and availability
-4. compute provisional pricing
-5. insert the `projects` row with `searchText`
-6. create `resourceUsage`
-7. ensure a client room exists
-8. create a project thread and initial message
-9. claim uploaded files
-10. schedule the project email
-
-This is the highest-coupling workflow in the backend.
-
-### `convex/services/query.ts`
-
-This module exposes public catalog reads.
-
-Current functions:
-
-- `getServices`: list all services and resolve image URLs
-- `getService`: fetch a service by slug, with samples and material details
-- `getBookedTimeSlots`: list service bookings for a given day
-
-### `convex/services/mutate.ts`
-
-This module manages the service catalog and related uploads.
-
-Current functions:
-
-- `addService`
-- `updateService`
-- `deleteService`
-- `deleteOrphanedFiles`
-- `cleanOrphanedFiles`
-
-Important behavior:
-
-- service slugs are normalized with `slugify`
-- images and samples are claimed with `claimFiles`
-- orphan cleanup deletes unclaimed `files` rows and storage blobs
-- workshop schedules preserve used slot counts when updated
-
-### `convex/materials/query.ts`
-
-This module exposes inventory reads for admins and makers.
-
-Current function:
-
-- `getMaterials`
-
-It resolves each material’s image URL before returning the records.
-
-### `convex/materials/mutate.ts`
-
-This module manages consumable inventory.
-
-Current functions:
-
-- `addMaterial`
-- `updateMaterial`
-- `deleteMaterial`
-
-Important behavior:
-
-- material images are claimed when attached
-- replacing an image deletes the previous storage object
-- deleting a material also deletes its tracked image
-
-### `convex/resource/query.ts`
-
-This module exposes resource and booking reads.
-
-Current functions:
-
-- `getResources`
-- `getBookings`
-
-Important behavior:
-
-- `getBookings` is role-aware
-- clients only get enough information to see their own project bookings
-- it intentionally strips private fields from other users’ bookings
-
-### `convex/resource/mutate.ts`
-
-This module manages resources and resource usage.
-
-Current functions:
-
-- `addResource`
-- `updateResource`
-- `deleteResource`
-- `addImageToResource`
-- `deleteImageFromResource`
-- `updateUsage`
-- `deleteUsage`
-
-Important behavior:
-
-- resource images are claimed or deleted in sync with the resource
-- usage updates are protected by ownership or privileged role checks
-- non-privileged users cannot modify restricted usage fields
-
-### `convex/emails/`
-
-This folder contains the outbound email pipeline.
-
-Files:
-
-- `emails.tsx`: internal Convex action that renders and sends email
-- `FabLabEmail.tsx`: React email template
-- `send.ts`: Resend client configuration
-
-How it works:
-
-- server logic builds the payload
-- the React email component renders the HTML
-- Resend sends the final message
-
-This keeps the visual template separate from the delivery mechanism.
-
-## Common Data Flows
-
-### New User Signup
-
-1. Better Auth creates the auth user.
-2. The trigger in `convex/auth.ts` calls `internal.users.createUserProfile`.
-3. `userProfile` becomes the canonical app identity.
-4. Protected queries and mutations use `authQuery` / `authMutation` and read `ctx.profile`.
-
-### File Upload
-
-1. The frontend asks for an upload URL with `files.generateUploadUrl`.
-2. The browser uploads directly to Convex storage.
-3. The app records metadata with `files.trackUpload`.
-4. A later mutation claims the file with `claimFiles`.
-5. If a file is never claimed, the cron job removes it later.
-
-### Project Creation
-
-1. A client submits a project mutation.
-2. The backend validates the service, files, booking, and pricing.
-3. The project row is inserted with a denormalized search string.
-4. The relevant `resourceUsage` row is created.
-5. A room and thread are created if needed.
-6. The initial message is seeded into chat.
-7. Files are claimed and the confirmation email is scheduled.
-
-### Chat Messaging
-
-1. The UI loads messages through the paginated `chat.query.getRoomMessages`.
-2. The query checks room membership.
-3. The normal timeline loads newest-first.
-4. If a search term is present, the search index is used.
-5. `chat.mutate.sendMessage` stores the message and updates room/thread summaries.
-6. `chat.mutate.markThreadRead` updates unread tracking.
-
-### Presence
-
-1. The frontend sends heartbeats through `presence.heartbeat`.
-2. The component tracks active sessions by room token.
-3. The chat UI reads and renders live presence.
-
-## Indexing Strategy
-
-Convex queries are fast when they use the right index. This repo uses indexes in three main ways:
-
-- equality filters on exact lookup fields like `by_userId`, `by_slug`, `by_roomId`
-- ordered pagination on common timelines like messages and threads
-- search indexes for full-text search over `projects.searchText` and `messages.content`
-
-Important rule:
-
-- if a query needs full-text search, it should use a search index
-- if a query needs stable chronological ordering, it should use a normal index or the default creation-time order
-
-The chat search path uses the message search index, while the default chat timeline uses indexed room/thread pagination ordered by recency.
-
-## Adding New Backend Code
-
-When adding a new Convex feature:
-
-1. Add or update the table/index in `schema.ts` first.
-2. Put shared logic in the relevant `helper.ts` file if more than one function needs it.
-3. Use `authQuery` or `authMutation` unless the function is explicitly public or internal.
-4. Prefer enriching data in Convex when the frontend would otherwise need many round-trips.
-5. Claim uploaded files when they become attached to durable records.
-6. Update the frontend to call the new function through `api`.
-
-## Practical Notes
-
-- `_generated/` is build output from the Convex CLI.
-- If you change `schema.ts`, regenerate the Convex types before relying on the new shapes in TypeScript.
-- Some modules return denormalized objects on purpose to reduce frontend complexity.
-- Many mutations write summary fields so list views can stay fast.
-- Role checks are enforced in backend helpers, not only in the UI.
-
-## Key Entry Points
-
-- `convex/schema.ts` for the data model
-- `convex/helper.ts` for auth and file ownership rules
-- `convex/auth.ts` for user bootstrap
-- `convex/chat/query.ts` and `convex/chat/mutate.ts` for messaging
-- `convex/projects/mutate.ts` for project lifecycle orchestration
-- `convex/files.ts` for storage lifecycle
-- `convex/http.ts` for auth routes
-- `convex/crons.ts` for cleanup jobs
+The generic-first Convex backend for FabLab lives in this directory. It runs on Convex (database, storage, scheduler, crons, actions, HTTP routes) and is consumed by the TanStack Start frontend in `src/` through the generated API in `convex/_generated/api`. Better Auth lives in `convex/betterAuth/`; generated files are never hand-edited.
+
+The backend reclamation (Phases 0–9) is complete: legacy modules/tables, the legacy event-bus and repair VM, shared pagination codecs, speculative presets, and the old `service.ts`/`service/*` layering have been removed.
+
+## Architecture
+
+- **Bounded contexts & flat domains** (`docs/contexts.md`): each schema table has one owning context (`identity`, `events`, `catalog`, `filesGateway`, `bookings`, `comms`, `notify`, `webhooks`, `content`, plus `lib/audit.ts` for `auditEvents`). Every domain uses flat modules — `queries.ts` / `mutations.ts` / optional `actions.ts` for thin authz → validate → helper → DTO wrappers (no direct `ctx.db` access), `helpers.ts` plus cohesive helper siblings for business rules and table access. Cross-context code imports only the owner's `helpers.ts` or an allowlisted flat helper sibling (sole pinned transport exemption: root `http.ts → notify/resend`). Read models (`publishing`, `calendar`, `admin`, `reporting`) compose provider helpers and own no tables. Enforced by the semantic TypeScript-AST guard `test/contextBoundaries.test.ts` (ownership/imports, table-qualified dead indexes, query-builder dataflow for bounded reads, relationship-helper ownership, and helper authz isolation); storage, `process.env`, and syntax rules are enforced by Biome/ESLint and `@convex-dev/eslint-plugin`. The dev-only `convex/admin/dummyData.ts` table exemption is pinned.
+- **Shared pure kernel** (`shared/`): generic TS modules with no React, Convex APIs, I/O, or hidden clocks: money, pricing, availability, zoned time, policy, webhook, iCal, CSV, forms, media, notifications, and primitive helpers. Both `src/` and `convex/` import `shared/`.
+- **Convex components** (`convex.config.ts`): `betterAuth`, `presence` (`@convex-dev/presence` for chat presence), `rateLimiter`, `migrations`, `resend`, and `workpool` (`moderationWorkpool` and `webhookWorkpool`).
+- **HTTP routes** (`http.ts`): Better Auth component routes (`/api/auth/*`) plus `POST /resend-webhook` for signed Resend delivery events (verified via `RESEND_WEBHOOK_SECRET`; returns generic 404 when unconfigured, 413 for oversized bodies, generic 400 on verification errors). Organization webhooks are outbound Workpool deliveries.
+- **Background work**:
+  - Booking and occurrence side effects are emitted transactionally as scheduled internal mutations (`bookings/effects.ts`, `events/effects.ts`) with deterministic idempotency keys; moderation-deferred effects reschedule until the target leaves pending.
+  - Moderation and webhook delivery run through Workpool components with retries/backoff and terminal outcomes.
+  - Notifications and reminders are scheduled directly with `ctx.scheduler.runAt` / native scheduled-function cancellation; aggregate cancellations self-continue in bounded batches.
+  - `convex/crons.ts` contains only two daily retention purges (off minute 0): orphaned file cleanup at 03:05 UTC and expired moderation-task purge at 04:15 UTC.
+- **Migrations**: `convex/migrations.ts` configures `@convex-dev/migrations`; `backfillProfilePlatformAdminFlags` heals legacy `userProfile.platformAdmin` booleans from the source `privileges` array.
+
+### Environment variables
+
+Runtime environment variables are declared in `convex/convex.config.ts` via `defineApp({ env })` and read call-time through typed `env` from `convex/_generated/server`. `convex/lib/config.ts` contains only Better Auth OAuth origin validation helpers over that typed env. `.env.example` documents each key; `test/envInventory.test.ts` pins `convex/convex.config.ts` declarations against `.env.example` and verifies every documented key has a real reader (and removed keys have none). In tests, `test/testEnv.ts` strips inherited provider/moderation/deployment values and suites opt in explicitly via `withEnv`/helpers.
+
+| Variable                                    | Use                                                                                                                                                                                                 |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CURRENT_SITE_URL`                          | Better Auth base URL (HTTPS required in production and hosted `VITE_ENV=preview`; `http://` allowed only in `VITE_ENV=development`)                                                                 |
+| `OAUTH_PROXY_PRODUCTION_URL`                | Optional HTTPS production origin for Better Auth's `oAuthProxy` plugin on hosted previews; defaults to `CURRENT_SITE_URL` in production                                                             |
+| `OAUTH_PROXY_SECRET`                        | Optional dedicated encryption secret for `oAuthProxy`; falls back to `BETTER_AUTH_SECRET` when unset                                                                                                |
+| `OAUTH_PROXY_ALLOWED_ORIGINS`               | Optional comma-separated allowlist of preview origins or `*` host-label wildcards permitted as production `oAuthProxy` redirect targets                                                             |
+| `BETTER_AUTH_SECRET`                        | Better Auth secret (fail closed when missing)                                                                                                                                                       |
+| `VITE_ENV`                                  | `preview`/`development` enable preview auth flows/features; only `development` plus non-prod enables dev-only features                                                                              |
+| `PLATFORM_ADMIN_EMAILS`                     | Comma-separated **verified** emails allowed to bootstrap `platform.admin` + `org.create` on profile create/sync (idempotent, audited `profile.bootstrapAdmin`); unset/empty/unverified fails closed |
+| `CONVEX_DEPLOYMENT`                         | Injected by the Convex runtime; `prod:` deployments are fail-closed for preview/dev features                                                                                                        |
+| `ENABLE_DUMMY_SEEDER`                       | Must be exactly `"true"` (with `VITE_ENV=development`, non-prod deployment, and owner/platform-admin caller) to enable dev-only `admin.dummyData` wipe/seed mutations                               |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Google OAuth provider (production, and preview deployments using `oAuthProxy`)                                                                                                                      |
+| `OPENAI_API_KEY`                            | Chat/catalog/booking moderation through the Workpool pipeline; absence leaves files `skipped` (ineligible) and text moderation tasks fail closed                                                    |
+| `ALLOW_UNMODERATED_FILES`                   | Only explicit bypass when exactly `"true"`; makes `skipped` files eligible (does not bypass text moderation)                                                                                        |
+| `ALLOW_UNMODERATED_TEXT`                    | Explicit non-prod bypass for queued catalog/booking/comms text moderation                                                                                                                           |
+| `RESEND_API_KEY` / `RESEND_TEST_MODE`       | Resend email delivery via the component (test mode supported)                                                                                                                                       |
+| `RESEND_WEBHOOK_SECRET`                     | Svix secret verifying `POST /resend-webhook` delivery events                                                                                                                                        |
+
+### Configuration, providers, and outbound webhooks
+
+External provider adapters live under `convex/lib/providers/` (`openai.ts` for moderation plus `errors.ts` for error classification/sanitization); Resend client construction lives in `convex/notify/resend.ts` using typed env per call. OpenAI moderation inputs/outputs are validated all-results/fail-closed with bounded samples and sanitized errors.
+
+Outbound webhook SSRF defense uses a two-layer boundary: primary network-level egress controls (Docker/host firewall or egress proxy blocking loopback/RFC1918/link-local/metadata IPs and DNS rebinding), backed by app-level defense-in-depth (`validateWebhookUrl` in `shared/webhook.ts`, `redirect: "manual"` with 3xx treated as permanent failure, 10s timeout, and sanitized errors that redact endpoint secrets in `webhooks/helpers.ts`). Deliveries run through `webhookWorkpool` with revision checks, retries/backoff, and dead-lettering; endpoint/delivery `revision` fields make deliveries captured before a delivery-affecting config change stale and skipped.
+
+## Files gateway flow
+
+1. `generateUploadUrl` → client uploads bytes directly to Convex storage.
+2. `trackUpload` is an `authzAction` (rate-limited `uploadFiles` bucket; two-phase): phase 1 `beginUploadIntent` commits/reuses an `uploadIntents` row `(storageId, uploadedBy)`; the action validates authoritative server storage metadata (never client-reported size/type; 100 MB cap, allowlisted MIME, bounded control-character-safe name), durably deletes rejected blobs outside any throwing transaction, and resolves the intent `rejected`; phase 2 inserts `fileRecords` and resolves the intent `tracked`. When `OPENAI_API_KEY` is configured a `moderationTasks` row (`targetType: fileRecord`) is enqueued to `moderationWorkpool`; otherwise `moderationStatus: skipped`.
+3. `evaluateFileModerationTask` checks the task id still matches the record before reading storage or calling OpenAI, sniffs magic bytes from a bounded 64 KiB sample (`shared/media.ts`), validates complete all-results moderation responses (`omni-moderation-latest`), and returns clean/flagged/failed/skipped/superseded verdicts. The Workpool action applies results transactionally through the shared moderation completion handler; permanent MIME/oversize mismatches fail without a provider call. Flagged blobs are deleted unless another non-flagged record references the same storage blob. Staff `filesGateway/queries.ts` and `filesGateway/mutations.ts` list org-scoped records and retry failed/skipped/pending records through a fresh task via `filesGateway/helpers.ts`.
+4. Feature mutations claim files in-transaction through `filesGateway/helpers.ts` (`claimGatewayFileIds` / `claimGatewayFiles`). `fileClaims` is the sole claim source of truth (keyed by `(fileId, claimedByType, claimedById)`, ref-counted, with org/uploader/allowed-uploader ownership and moderation eligibility checks); no legacy owner projection fields are read or reconciled. Release helpers delete only matching claim rows and reset the record to `pending` when no claims remain. Read queries resolve DTO URLs through `resolveFileRef*` helpers: every bounded `by_storage` sibling must be present, eligible, and in the same expected organization (any flagged sibling or >200 siblings fails closed to `null`, any ineligible sibling returns `url: null`); `getFileStatuses` dedupes IDs, caps at 500 unique IDs, and aligns `eligible` with actual storage resolvability.
+5. `purgeOrphanedFiles` (daily cron, 03:05 UTC) deletes `pending` uploads older than 24 hours (including moderation-failed rows still pending status) and stale `flagged` rows older than 30 days; unclaimed blobs only. It also expires stale pending `uploadIntents` and deletes only blobs owned by a stale pending intent with no bound `fileRecord`.
+
+## Auth, organizations, and authorization
+
+- **Authentication**: Better Auth lives in `convex/betterAuth/` and is wired in `auth.ts` via `@convex-dev/better-auth`. Triggers (`onCreate`/`onUpdate`/`onDelete`) idempotently sync `userProfile` rows; `user.banned` / ban expiry mirror into `userProfile.accountStatus`, `banReason`, and `banExpiresAt`. Platform bans in `identity/mutations.ts`/`identity/helpers.ts` also mirror to Better Auth and revoke sessions. Preview/development (`VITE_ENV=preview|development`) enables email+password and can also use Google OAuth via Better Auth's `oAuthProxy` plugin; production uses Google OAuth only. Better Auth is authentication only: its admin plugin is not registered and Better Auth roles never grant app privileges. Platform-admin bootstrap is the explicit `PLATFORM_ADMIN_EMAILS` allowlist of **verified** emails (trimmed/lowercased, fail closed when unset/empty/unverified, idempotent, audited `profile.bootstrapAdmin`). The derived `userProfile.platformAdmin` flag + `by_platformAdmin` index back bounded admin counting; `convex/migrations.ts` provides `backfillProfilePlatformAdminFlags` for legacy rows.
+- **Organizations**: all business data is org-scoped (`organizationId`). Org roles are `owner`, `admin`, `staff`, `member`; platform privileges are `platform.admin` (implies all privileges) and `org.create` (gates `createOrganization`). Authorization and DTOs use the canonical org roles directly; no display-only legacy role mapping exists. Auto-join active organizations are processed in bounded scheduled batches so signups scale past per-transaction limits and 10,000 organizations.
+- **Authz wrappers** (`lib/authz.ts`):
+  - `authzQuery` / `authzMutation` load the actor from `ctx.auth.getUserIdentity()`, resolve `userProfile` by `userId` (= auth subject), reject deleted-account tombstones and suspended profiles (skipping `Date.now()` for active users and indefinite bans so those `authzQuery` subscriptions stay deterministic/cacheable; timed bans read the clock and schedule `identity.profiles.liftExpiredBanInternal` via `ctx.scheduler.runAt`), and resolve an organization membership. Every timed-ban writer routes through one scheduling helper, and `liftExpiredBan` handles early fires/mirror failures with a persisted retry schedule while preserving tombstones and expected-expiry OCC guards. They produce the canonical `Actor` shape (`effectiveOrgRole`/`orgRole`, derived `platformAdmin`, membership, organization). An optional `organizationId` argument overrides the default org. Without it, `resolveDefaultOrganizationMembership` picks the oldest active membership (by `_creationTime`, then `_id`) whose organization is active. Explicit orgs reject archived orgs, non-members, and suspended memberships.
+  - `authzAction` resolves the same actor context through `getActorContextInternal` (actions have no `db`) and applies rate limits when configured.
+  - `publicQuery` is the raw `query` wrapper for intentionally unauthenticated endpoints; public handlers return strict DTOs only.
+  - Fine-grained decisions use shared policy helpers from `lib/authz.ts`/`shared/policy.ts`: `requirePolicy(ctx.actor, action, relationship)`, `requireStaffTier`, `actorIsPlatformAdmin`, and role predicates. `platformAdmin` is derived once from profile privileges and platform admins keep all privileges only inside organizations they belong to — membership is still required, never a cross-org bypass. Domain helper functions still check resource ownership/relationship directly.
+  - **Endpoint surface verification:** `bun run verify:endpoints` (`scripts/verify-endpoints.mjs`) is a lean TypeScript guard that compares every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts` against exported `authzQuery`/`authzMutation`/`authzAction`/`publicQuery` wrappers in source, verifies the compact invariant contract in `test/authMatrixContract.ts`, and enforces `PUBLIC_ENDPOINT_ALLOWLIST` parity. Source-level Convex rules are enforced by `@convex-dev/eslint-plugin`; the runtime matrix in `test/authMatrix.test.ts` exercises representative endpoints across tiers and actor states.
+  - `writeAudit` (`lib/audit.ts`) writes bounded `auditEvents` rows on privileged mutations (the only shared `auditEvents` writer outside the identity ownership map).
+- **Rate limits**: `ratelimit.ts` configures per-user buckets for chat, uploads/presence, registration ops, announcements/preferences, payments, bookings, profile updates, member management, catalog/stock, moderation preflight/retries, and webhook secret rotation. Exact buckets/rates live in `convex/ratelimit.ts`.
+- **Chat presence**: `comms/helpers.ts` delegates room/session presence to `@convex-dev/presence` under `components.presence`, namespacing session ids per org/conversation/user; no app presence table exists.
+
+## Schema tables (`convex/schema.ts`)
+
+The schema contains the rebuilt generic tables only. All tables are indexed for their querying call sites; explicit table ids (`db.get("table", id)`, `db.patch("table", id, …)`) are the house style.
+
+| Group               | Tables                                                                                                                                                                                                                                                                 |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tenancy / identity  | `organizations`, `memberships`, `invitations`, `auditEvents`, `userProfile`                                                                                                                                                                                            |
+| Events / scheduling | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                                                                                                                               |
+| Catalog / inventory | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                                                                                                                                   |
+| Files               | `fileRecords`, `fileClaims`, `uploadIntents`                                                                                                                                                                                                                           |
+| Bookings / payments | `bookings`, `bookingLines`, `bookingMaterials`, `payments`                                                                                                                                                                                                             |
+| Comms               | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`                                                                                                                                                                                    |
+| Notifications       | `notificationTemplates`, `notificationSettings`, `notifications`, `reminders`, `commsAnnouncements`, `notificationPreferences`                                                                                                                                         |
+| Webhooks            | `webhookEndpoints`, `webhookDeliveries`                                                                                                                                                                                                                                |
+| Moderation          | `moderationTasks` (Workpool-driven durable queue; six target types; terminal clean/flagged/failed/skipped/superseded; retention purge); moderation pointers/status on `eventTypes`, `catalogResources`, `catalogMaterials`, `bookings`, `commsMessages`, `fileRecords` |
+
+## Directory map
+
+- `identity/` (`queries.ts`, `mutations.ts`, `helpers.ts`): organizations, memberships/invitations, profiles, bans, platform admin bootstrap/counting, auto-join batches.
+- `events/` (`queries.ts`, `mutations.ts`, `helpers.ts`, `effects.ts`): event types, series/occurrences, registrations/waitlist/feedback, occurrence reschedule/cancel effects.
+- `catalog/` (`queries.ts`, `mutations.ts`, `helpers.ts`): catalog resources/materials, stock ledger, price books.
+- `filesGateway/` (`queries.ts`, `mutations.ts`, `actions.ts`, `helpers.ts`, `moderationPolicy.ts`): uploads, moderation Workpool tasks, ref-counted claims, URL resolution, purge.
+- `bookings/` (`queries.ts`, `mutations.ts`, `helpers.ts` + `bookingsCreate.ts`, `bookingsManage.ts`, `bookingQueries.ts`, `bookingLines.ts`, `bookingPayments.ts`, `lifecycle.ts`, `workflow.ts`, `paymentMath.ts`, `paymentDto.ts`, `resourceCapacity.ts`, `effects.ts`): bookings/lines, pricing, lifecycle transition map, payments, scheduled transactional effects.
+- `comms/` (`queries.ts`, `mutations.ts`, `helpers.ts`): conversations/members/threads/messages/reads, authenticated presence via component.
+- `notify/` (`queries.ts`, `mutations.ts`, `helpers.ts`, `templateData.ts`, `resend.ts`): notification enqueue/delivery/deferred scheduling, templates/settings, reminders, announcements, Resend delivery and webhook status events.
+- `webhooks/` (`queries.ts`, `mutations.ts`, `actions.ts`, `helpers.ts`): endpoint management with revisions, Workpool delivery with signing, URL validation, sanitization.
+- `content/` (`queries.ts`, `mutations.ts`, `actions.ts`, `helpers.ts`): text moderation preflight and Workpool-driven `moderationTasks` for all six targets with direct target helper adapters.
+- `publishing/`, `calendar/`, `admin/`, `reporting/`: read models with no owned tables; `admin/dummyData.ts` is the dev-only seeder exemption.
+- `lib/`: `authz.ts`, `config.ts` (OAuth origin helpers), `audit.ts`, `boundedRows.ts`, `invariants.ts`, `text.ts`, `profileHelpers.ts`, `moderationState.ts`, `scheduling.ts`, `ledger.ts`, `notifications.ts`, `providers/{openai,errors}.ts`.
+- `schema.ts`, `constants.ts`, `auth.ts`, `auth.config.ts`, `http.ts`, `crons.ts`, `convex.config.ts`, `ratelimit.ts`, `migrations.ts`.
+
+## Invariants and conventions
+
+1. **Generic-first kernel**: reusable rules live in `shared/`; no FabLab preset layer exists. `convex/` must not import `src/` or React.
+2. **Table ownership and explicit ids**: each table is accessed only by its owning context's flat helpers (`docs/contexts.md`, enforced by `test/contextBoundaries.test.ts`); endpoint wrappers do no direct `ctx.db` work. Use explicit table ids, indexed queries only, and never edit generated `_generated/` files.
+3. **Authz first**: every endpoint goes through `authzQuery`/`authzMutation`/`authzAction` (or `publicQuery` for strict public DTOs) and enforces org isolation + resource relationship. Wrappers enforce suspension and org membership before handlers; canonical `Actor` and shared policy helpers are used rather than ad-hoc role checks.
+4. **Money and quantities**: all money is integer minor units — centavos for PHP (`*Cents` fields); material quantities are integer milli-units. No float money; rounding uses `mulDivRoundHalfUp` (BigInt) and checked safe-integer helpers.
+5. **Single lifecycle engine**: all booking status changes go through `bookings/lifecycle.ts` (plain transition map per kind); side effects (stock, seats, notifications, system messages, reminders, webhooks, archival) are scheduled transactionally from the owning mutation and handled by idempotent internal effect mutations in `bookings/effects.ts`/`events/effects.ts`, never fire-and-forget writes.
+6. **Transactional capacity/counters**: seats, stock ledger writes, occurrence seats, booking invoice lines, and payment caps are checked and written in the same mutation (OCC-safe).
+7. **Files gateway only**: upload tracking, Workpool file moderation, ref-counted `fileClaims` claim/release/resolution, and purge go through `filesGateway/helpers.ts` (and gateway queries/mutations/actions); no direct storage URLs or `_storage` IDs in feature modules/DTOs.
+8. **Events are data**: templates, workflows, price books, form fields, recurrence, quiet hours, and policy rules are stored/parameterized data where practical.
+9. **Audit and rate limits**: privileged mutations write `auditEvents`; sensitive endpoints use `ratelimit.ts` buckets after authn.
+10. **Crons** must not run at minute 0; schedules are off top-of-hour.
+11. **No legacy modules/tables**: legacy modules and legacy client compatibility paths are gone; `constants.ts` keeps only shared constants.
+12. **Bounded reads and allowlist DTOs**: every production query chain is indexed and bounded — zero unindexed scans and zero unbounded `.collect()` calls. Client-facing list/read models use cursor/keyed pagination with `+1` look-ahead truncation envelopes where appropriate; internal mutations/aggregates fail closed with `convex/lib/boundedRows.ts` when silent truncation would corrupt a ledger/cascade. Read models/endpoints return strict allowlist DTOs.
+13. **Single strict moderation visibility gate**: only `clean` is visible through `isModerationVisible`; `pending`/`flagged`/`failed`/`skipped`/unknown rows stay hidden. File eligibility uses the explicit `ALLOW_UNMODERATED_FILES=true` skipped bypass only; all six targets share the direct target helper switch and Workpool-driven queue.
+
+## Crons (`convex/crons.ts`)
+
+- Daily 03:05 UTC: `filesGateway.mutations.purgeOrphanedFiles` (pending uploads older than 24h including failed moderation rows; flagged rows older than 30d; stale upload intents).
+- Daily 04:15 UTC: `content.mutations.purgeModerationTasks` (terminal moderation tasks older than 30 days, batches of 200).
+
+No other periodic workers exist; side effects, notifications, reminders, moderation, and webhooks are scheduler/Workpool driven.
+
+## Testing, verification, and gates
+
+- **Test hygiene**: Vitest `setupFiles` (`test/setupTestEnv.ts`) sanitizes inherited env before every test file and `test/testEnv.ts` strips inherited provider/moderation/deployment values so tests start fail-closed; suites opt in explicitly (`withUnmoderatedText`, `enableUnmoderatedTextForTests`, `withEnv`). `test/envInventory.test.ts` pins declared typed env in `convex/convex.config.ts` against `.env.example` and verifies readers.
+- **Test layers**: pure kernel tests (`shared/*.test.ts`), pure frontend helper tests (`src/**/*.test.ts`), and `convex-test` (`transactionLimits: true`) integration/adversarial/guard suites (`test/*.test.ts`); run together with `bun run test:once`. Lean endpoint surface guard: `bun run verify:endpoints`.
+- **CI & repo gates**: `bun run ci:checks` (`typecheck` + `verify:endpoints` + `check` + `test:once`), `bun run build`, and `bunx convex dev --once` when schema/functions change. `.github/workflows/verify.yml` runs those gates on pushes/PRs and serves as the reusable release gate for `preview.yml` and `deploy.yml`.
+- **Sync/generation**: `bun run convex` (`bunx convex dev --once`) pushes schema/functions and regenerates `convex/_generated/`; never hand-edit generated files.

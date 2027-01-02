@@ -1,0 +1,158 @@
+// Delivery failures rail; workers retry automatically, dead-letter after 5.
+import type { api } from "@convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
+import { AlertTriangle, X } from "lucide-react";
+import { useSyncExternalStore } from "react";
+import { plural, relativeLabel } from "@/components/admin/shared/format";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+
+const DELIVERY_DISMISSED_KEY = "today-delivery-dismissed-signature";
+const dismissalListeners = new Set<() => void>();
+let usingMemoryFallback = false;
+let memoryDismissedSignature: string | null = null;
+function subscribeDismissedSignature(onStoreChange: () => void) {
+  dismissalListeners.add(onStoreChange);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== DELIVERY_DISMISSED_KEY) return;
+    usingMemoryFallback = false;
+    memoryDismissedSignature = null;
+    onStoreChange();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    dismissalListeners.delete(onStoreChange);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+function getDismissedSignatureSnapshot(): string | null {
+  if (usingMemoryFallback) return memoryDismissedSignature;
+  try {
+    return localStorage.getItem(DELIVERY_DISMISSED_KEY);
+  } catch {
+    return memoryDismissedSignature;
+  }
+}
+function getServerDismissedSignatureSnapshot(): string | null {
+  return null;
+}
+function setStoredDismissedSignature(signature: string) {
+  try {
+    localStorage.setItem(DELIVERY_DISMISSED_KEY, signature);
+    usingMemoryFallback = false;
+    memoryDismissedSignature = null;
+  } catch {
+    // Fall back to session-only dismissal if storage is unavailable.
+    usingMemoryFallback = true;
+    memoryDismissedSignature = signature;
+  }
+  for (const listener of dismissalListeners) listener();
+}
+type DeliveryFailures = FunctionReturnType<
+  typeof api.admin.queries.getStaffInbox
+>["deliveryFailures"];
+export function DeliveryIssuesSection({
+  failures,
+  now,
+}: {
+  failures: DeliveryFailures;
+  now: number;
+}) {
+  const total = failures.webhooks.count + failures.notifications.count;
+  // Dismissed until the failure set changes, then resurface.
+  const signature = [
+    failures.webhooks.count,
+    failures.notifications.count,
+    ...failures.webhooks.recent.map((delivery) => delivery.deliveryId),
+    ...failures.notifications.recent.map((n) => n.notificationId),
+  ].join("|");
+  const dismissedSignature = useSyncExternalStore(
+    subscribeDismissedSignature,
+    getDismissedSignatureSnapshot,
+    getServerDismissedSignatureSnapshot,
+  );
+  if (total === 0 || dismissedSignature === signature) return null;
+  const rows = [
+    ...failures.webhooks.recent.map((delivery) => ({
+      key: delivery.deliveryId,
+      title: delivery.eventType,
+      kind: `Webhook · ${delivery.status}`,
+      meta: `${delivery.attempts} attempts · ${relativeLabel(delivery.createdAt, now)}`,
+      error: delivery.lastError,
+    })),
+    ...failures.notifications.recent.map((notification) => ({
+      key: notification.notificationId,
+      title: notification.templateKey,
+      kind: `Notification (${notification.channel})`,
+      meta: `${notification.attempts} attempts · ${relativeLabel(notification.createdAt, now)}`,
+      error: notification.lastError,
+    })),
+  ];
+  return (
+    <section aria-labelledby="delivery-heading" className="min-w-0">
+      <div className="rounded-2xl border border-destructive/20 bg-card p-4 sm:p-5">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+          <h2
+            id="delivery-heading"
+            className="inline-flex items-center gap-1.5 text-[15px] font-semibold tracking-[-0.01em] text-destructive"
+          >
+            <AlertTriangle aria-hidden="true" className="size-4" />
+            Delivery issues
+          </h2>
+          <Badge variant="destructive">{total} failing</Badge>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Dismiss delivery issues"
+            title="Dismiss"
+            className="ml-auto shrink-0"
+            onClick={() => setStoredDismissedSignature(signature)}
+          >
+            <X aria-hidden="true" />
+          </Button>
+        </div>
+        <p className="mt-1.5 text-[13px] leading-snug text-muted-foreground">
+          Retries continue automatically up to 5 attempts. Dead-lettered items
+          stay here until the cause is fixed.
+        </p>
+        <ul className="mt-3 divide-y divide-destructive/20">
+          {rows.map((row) => (
+            <li key={row.key} className="py-2.5 first:pt-0.5">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-[13px] font-semibold [overflow-wrap:anywhere]">
+                  {row.title}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {row.kind}
+                </span>
+                <span className="ml-auto text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                  {row.meta}
+                </span>
+              </div>
+              {row.error ? (
+                <p className="mt-0.5 text-xs leading-snug text-destructive [overflow-wrap:anywhere]">
+                  {row.error}
+                </p>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2.5 border-t border-destructive/20 pt-2.5 text-xs leading-snug text-muted-foreground">
+          {plural(
+            failures.webhooks.count,
+            "failing webhook delivery",
+            "failing webhook deliveries",
+          )}{" "}
+          ·{" "}
+          {plural(
+            failures.notifications.count,
+            "dead-lettered notification",
+            "dead-lettered notifications",
+          )}
+          {failures.countsCapped ? " (recent window scanned)" : ""}
+        </p>
+      </div>
+    </section>
+  );
+}

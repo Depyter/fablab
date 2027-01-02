@@ -1,0 +1,15 @@
+language js(typescript)
+
+or {
+  `ctx.storage` as $expr,
+  `ctx["storage"]` as $expr,
+  `ctx['storage']` as $expr,
+  `$obj.storage.getUrl($_)` as $expr where { not $obj <: `ctx` },
+  `$obj.storage.delete($_)` as $expr where { not $obj <: `ctx` },
+  `$obj.storage.generateUploadUrl($_)` as $expr where { not $obj <: `ctx` },
+  `$obj.storage.get($_)` as $expr where { not $obj <: `ctx` },
+  `$obj.storage.store($_)` as $expr where { not $obj <: `ctx` },
+  `$obj.storage.getMetadata($_)` as $expr where { not $obj <: `ctx` }
+} where {
+  register_diagnostic(span=$expr, message="Direct ctx.storage access is forbidden outside convex/filesGateway/**.", severity="error")
+}

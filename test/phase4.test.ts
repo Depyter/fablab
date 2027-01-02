@@ -1,0 +1,1423 @@
+import { describe, expect, test } from "vitest";
+import { api, internal } from "../convex/_generated/api";
+import type { Id, TableNames } from "../convex/_generated/dataModel";
+import type { MutationCtx } from "../convex/_generated/server";
+import { enqueueNotification } from "../convex/notify/helpers";
+import {
+  DEFAULT_NOTIFICATION_TEMPLATES,
+  renderTemplate,
+} from "../convex/notify/templateData";
+import {
+  applyQuietHoursZoned,
+  wallPartsAt,
+  wallTimeToEpoch,
+} from "../shared/zonedTime";
+import {
+  createEventType,
+  DAY_MS,
+  HOUR_MS,
+  insertBooking,
+  insertNotification,
+  nextMonday9am,
+  profileIdBySubject,
+  setupOrg,
+  type TestActor,
+  type TestSetup,
+} from "./fixtures";
+import { flushScheduledFunctions, setupUsers } from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+
+// Phase 4 outbox/notify fixtures create benign booking/event text; moderation
+// behavior itself is covered fail-closed in phase7ModerationQueue.test.ts.
+enableUnmoderatedTextForTests();
+
+type DbWriter = MutationCtx["db"];
+
+const fail = (p: Promise<unknown>, pat: RegExp) =>
+  expect(p).rejects.toThrow(pat);
+const doc = <T extends TableNames>(ctx: TestSetup, table: T, id: Id<T>) =>
+  ctx.t.run((c) => c.db.get(table, id));
+
+async function mkShop(ctx: TestSetup, orgId: Id<"organizations">) {
+  const { priceBookId } = await ctx.tMaker.mutation(
+    api.catalog.mutations.createPriceBook,
+    { organizationId: orgId, name: "Shop", currency: "PHP" },
+  );
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
+    organizationId: orgId,
+    priceBookId,
+    itemId: "fab",
+    kind: "time",
+    setupFeeCents: 15_000,
+    timeRateCents: 30_000,
+    unitName: "hour",
+  });
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
+    organizationId: orgId,
+    priceBookId,
+    itemId: "ticket",
+    kind: "flat",
+    amountCents: 10_000,
+  });
+  const eventTypeId = await createEventType(ctx, {
+    organizationId: orgId,
+    name: "Fabrication",
+    slug: "fab",
+    priceBookId,
+  });
+  return { priceBookId, eventTypeId };
+}
+
+function manila(hour: number, minute: number): number {
+  const today = wallPartsAt(Date.now(), "Asia/Manila");
+  return wallTimeToEpoch(
+    {
+      year: today.year,
+      month: today.month,
+      day: today.day,
+      hour,
+      minute,
+      second: 0,
+    },
+    "Asia/Manila",
+    { onGap: "shift-forward" },
+  );
+}
+
+const conv = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  title: string,
+  extra: {
+    visibility?: "private" | "org";
+    kind?: "channel" | "linked";
+    linkedType?: "booking";
+    linkedId?: string;
+  } = {},
+) =>
+  actor.mutation(api.comms.mutations.createConversation, {
+    organizationId: orgId,
+    title,
+    ...extra,
+  });
+
+const thread = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  title: string,
+) =>
+  actor.mutation(api.comms.mutations.createThread, {
+    organizationId: orgId,
+    conversationId,
+    title,
+  });
+
+const msg = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  threadId: Id<"commsThreads">,
+  content: string,
+  clientRequestId?: string,
+) =>
+  actor.mutation(api.comms.mutations.sendMessage, {
+    organizationId: orgId,
+    conversationId,
+    threadId,
+    content,
+    ...(clientRequestId !== undefined ? { clientRequestId } : {}),
+  });
+
+const convs = (actor: TestActor, orgId: Id<"organizations">) =>
+  actor.query(api.comms.queries.listConversations, { organizationId: orgId });
+
+const threads = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+  limit?: number,
+) =>
+  actor.query(api.comms.queries.listThreads, {
+    organizationId: orgId,
+    conversationId,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+
+const msgs = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  threadId: Id<"commsThreads">,
+) =>
+  actor.query(api.comms.queries.listMessages, {
+    organizationId: orgId,
+    threadId,
+  });
+
+const read = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  threadId: Id<"commsThreads">,
+  extra: { seenMessageCount?: number; readUpToCount?: number } = {},
+) =>
+  actor.mutation(api.comms.mutations.markThreadRead, {
+    organizationId: orgId,
+    threadId,
+    ...extra,
+  });
+
+const beat = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+) =>
+  actor.mutation(api.comms.mutations.heartbeat, {
+    organizationId: orgId,
+    conversationId,
+  });
+
+const pres = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  conversationId: Id<"commsConversations">,
+) =>
+  actor.query(api.comms.queries.listPresence, {
+    organizationId: orgId,
+    conversationId,
+  });
+
+const saveSet = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  args: { quietHoursEnabled: boolean; reminderOffsetsMinutes: number[] },
+) =>
+  actor.mutation(api.notify.mutations.upsertNotificationSettings, {
+    organizationId: orgId,
+    quietHoursStartMinute: 22 * 60,
+    quietHoursEndMinute: 7 * 60,
+    ...args,
+  });
+
+const notifs = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  extra: {
+    status?: "pending" | "sent" | "deadLetter" | "cancelled";
+  } = {},
+) =>
+  ctx.t.run(async (c) => {
+    const rows = await c.db
+      .query("notifications")
+      .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+      .order("desc")
+      .collect();
+    return extra.status ? rows.filter((n) => n.status === extra.status) : rows;
+  });
+
+const myNotifs = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  recipientProfileId: Id<"userProfile">,
+) =>
+  ctx.t.run(async (c) =>
+    (
+      await c.db
+        .query("notifications")
+        .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+        .order("desc")
+        .collect()
+    ).filter((n) => n.recipientProfileId === recipientProfileId),
+  );
+
+const rems = (ctx: TestSetup, orgId: Id<"organizations">) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("reminders")
+      .withIndex("by_aggregate", (q) => q.eq("organizationId", orgId))
+      .collect(),
+  );
+
+const setStatus = (
+  actor: TestActor,
+  orgId: Id<"organizations">,
+  bookingId: Id<"bookings">,
+  to: "pending" | "approved" | "cancelled",
+) =>
+  actor.mutation(api.bookings.mutations.transitionBookingStatus, {
+    organizationId: orgId,
+    bookingId,
+    to,
+  });
+
+const enqueue = (
+  ctx: TestSetup,
+  args: {
+    organizationId: Id<"organizations">;
+    recipientProfileId: Id<"userProfile">;
+    channel?: "email" | "inApp";
+    aggregateType?: string;
+    aggregateId?: string;
+    payload: Record<string, string | number | boolean>;
+    idempotencyKey: string;
+    now: number;
+  },
+) =>
+  ctx.t.run((c) =>
+    enqueueNotification(c, {
+      channel: "email",
+      templateKey: "booking.created",
+      eventType: "booking.created",
+      ...args,
+    }),
+  );
+
+const outbox = async (ctx: TestSetup, _now?: number) => {
+  await flushScheduledFunctions(ctx.t);
+};
+
+const fire = (ctx: TestSetup, reminderId: Id<"reminders">, now: number) =>
+  ctx.t.mutation(internal.notify.mutations.fireReminder, { reminderId, now });
+
+const rows = (
+  ctx: TestSetup,
+  table:
+    | "commsConversations"
+    | "commsMembers"
+    | "commsThreads"
+    | "commsMessages"
+    | "notifications"
+    | "reminders",
+) => ctx.t.run(async (c) => (await c.db.query(table).collect()).length);
+
+async function authProfile(
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  authUserId: string,
+  name: string,
+  email: string,
+  addMembership = true,
+) {
+  const profileId = await ctx.t.mutation(
+    internal.identity.mutations.upsertProfileFromAuthUser,
+    { authUserId, name, email },
+  );
+  const membershipId = addMembership
+    ? await ctx.t.run((c) =>
+        c.db.insert("memberships", {
+          organizationId: orgId,
+          userProfileId: profileId,
+          role: "member",
+          status: "active",
+        }),
+      )
+    : undefined;
+  return { profileId, membershipId };
+}
+
+const remRow = (
+  db: DbWriter,
+  args: {
+    organizationId: Id<"organizations">;
+    recipientProfileId: Id<"userProfile">;
+    aggregateId: string;
+    referenceTime: number;
+    offsetMinutesBefore?: number;
+    fireAt: number;
+    idempotencyKey: string;
+    context: string;
+    attempts?: number;
+  },
+) =>
+  db.insert("reminders", {
+    organizationId: args.organizationId,
+    recipientProfileId: args.recipientProfileId,
+    aggregateType: "booking",
+    aggregateId: args.aggregateId,
+    reminderKey: "booking.upcoming",
+    referenceTime: args.referenceTime,
+    offsetMinutesBefore: args.offsetMinutesBefore ?? 0,
+    fireAt: args.fireAt,
+    channel: "email",
+    status: "scheduled",
+    idempotencyKey: args.idempotencyKey,
+    context: args.context,
+    ...(args.attempts !== undefined ? { attempts: args.attempts } : {}),
+  });
+
+describe("Phase 4 comms + notify", () => {
+  test("template renderer is strict about missing placeholders", () => {
+    expect(renderTemplate("Hi {{name}}", { name: "Ada" })).toBe("Hi Ada");
+    expect(renderTemplate("{{a}}-{{ b }}", { a: 1, b: true })).toBe("1-true");
+    expect(() => renderTemplate("{{missing}}", { name: "Ada" })).toThrow(
+      /Missing notification template variable: missing/,
+    );
+    const tpl = DEFAULT_NOTIFICATION_TEMPLATES["booking.created"];
+    if (!tpl) throw new Error("default template missing");
+    expect(
+      renderTemplate(tpl.subjectTemplate, { bookingTitle: "Bracket" }),
+    ).toBe("Booking received: Bracket");
+    expect(
+      renderTemplate(tpl.bodyTemplate, {
+        bookingTitle: "Bracket",
+        participantName: "Ada",
+        totalCents: 100,
+        bookingId: "b1",
+      }),
+    ).toContain("100 minor units");
+  });
+
+  test("comms: awaited membership, private visibility, DTO privacy, unread cursors, presence", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+
+    const { conversationId } = await conv(ctx.tMaker, orgId, "Private channel");
+    const { threadId } = await thread(
+      ctx.tMaker,
+      orgId,
+      conversationId,
+      "General",
+    );
+
+    expect(await convs(ctx.tHarley, orgId)).toEqual([]);
+    for (const call of [
+      () => thread(ctx.tHarley, orgId, conversationId, "Nope"),
+      () => threads(ctx.tHarley, orgId, conversationId),
+      () => msgs(ctx.tHarley, orgId, threadId),
+      () => msg(ctx.tHarley, orgId, conversationId, threadId, "intruder"),
+    ]) {
+      await fail(call(), /not-a-room-member/);
+    }
+    await fail(convs(ctx.tAera, orgId), /Not a member of this organization/);
+
+    await msg(ctx.tMaker, orgId, conversationId, threadId, "Welcome");
+    await ctx.tMaker.mutation(api.comms.mutations.addConversationMember, {
+      organizationId: orgId,
+      conversationId,
+      userProfileId: harleyId,
+    });
+
+    const harleyConversations = await convs(ctx.tHarley, orgId);
+    expect(harleyConversations).toHaveLength(1);
+    expect(harleyConversations[0]).toMatchObject({
+      title: "Private channel",
+      visibility: "private",
+      isMember: true,
+      unreadCount: 1,
+    });
+    expect(
+      (await threads(ctx.tHarley, orgId, conversationId))[0]?.unreadCount,
+    ).toBe(1);
+
+    const memberView = await ctx.tHarley.query(
+      api.comms.queries.listConversationMembers,
+      { organizationId: orgId, conversationId },
+    );
+    const harleyMember = memberView.find((m) => m.userProfileId === harleyId);
+    expect(harleyMember?.name).toBe("Harley");
+    expect(harleyMember).not.toHaveProperty("email");
+    const staffView = await ctx.tMaker.query(
+      api.comms.queries.listConversationMembers,
+      { organizationId: orgId, conversationId },
+    );
+    expect(staffView.find((m) => m.userProfileId === harleyId)?.email).toBe(
+      "delivered+harley@resend.dev",
+    );
+
+    const messages = await msgs(ctx.tHarley, orgId, threadId);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      senderKind: "user",
+      senderName: "Maker",
+      content: "Welcome",
+    });
+    for (const hidden of ["email", "organizationId", "idempotencyKey"]) {
+      expect(messages[0]).not.toHaveProperty(hidden);
+    }
+
+    await read(ctx.tHarley, orgId, threadId);
+    expect(
+      (await threads(ctx.tHarley, orgId, conversationId))[0]?.unreadCount,
+    ).toBe(0);
+
+    const firstSend = await msg(
+      ctx.tMaker,
+      orgId,
+      conversationId,
+      threadId,
+      "Second",
+      "req-1",
+    );
+    const replaySend = await msg(
+      ctx.tMaker,
+      orgId,
+      conversationId,
+      threadId,
+      "Second",
+      "req-1",
+    );
+    expect(firstSend.deduplicated).toBe(false);
+    expect(replaySend).toMatchObject({
+      deduplicated: true,
+      messageId: firstSend.messageId,
+    });
+    expect(
+      (await threads(ctx.tHarley, orgId, conversationId))[0]?.unreadCount,
+    ).toBe(1);
+
+    await beat(ctx.tHarley, orgId, conversationId);
+    const presence = await pres(ctx.tMaker, orgId, conversationId);
+    expect(presence).toHaveLength(1);
+    expect(presence[0]).toMatchObject({
+      userProfileId: harleyId,
+      name: "Harley",
+    });
+    expect(presence[0]).not.toHaveProperty("email");
+
+    const { conversationId: privateTwo } = await conv(
+      ctx.tMaker,
+      orgId,
+      "Maker only",
+    );
+    await fail(beat(ctx.tHarley, orgId, privateTwo), /not-a-room-member/);
+    await fail(
+      pres(ctx.tAera, orgId, conversationId),
+      /Not a member of this organization/,
+    );
+
+    const { conversationId: orgWide } = await conv(
+      ctx.tMaker,
+      orgId,
+      "Announcements",
+      { visibility: "org" },
+    );
+    const orgThread = await thread(ctx.tHarley, orgId, orgWide, "News");
+    await msg(ctx.tHarley, orgId, orgWide, orgThread.threadId, "Hello org");
+    expect(
+      (await convs(ctx.tHarley, orgId)).some((c) => c._id === orgWide),
+    ).toBe(true);
+
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
+    const harleyMembership = members.find((m) => m.userProfileId === harleyId);
+    if (!harleyMembership) throw new Error("harley membership missing");
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
+      organizationId: orgId,
+      membershipId: harleyMembership.membershipId,
+    });
+    await fail(convs(ctx.tHarley, orgId), /suspended/);
+    await ctx.tMaker.mutation(api.identity.mutations.unsuspendMember, {
+      organizationId: orgId,
+      membershipId: harleyMembership.membershipId,
+    });
+    await expect(convs(ctx.tHarley, orgId)).resolves.toBeDefined();
+
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
+      profileId: harleyId,
+      suspended: true,
+      reason: "phase4 test",
+    });
+    await fail(convs(ctx.tHarley, orgId), /suspended/);
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
+      profileId: harleyId,
+      suspended: false,
+    });
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("comms: sendMessage is rate-limited via authzMutation", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const { conversationId } = await conv(ctx.tMaker, orgId, "Rate limited");
+    const { threadId } = await thread(
+      ctx.tMaker,
+      orgId,
+      conversationId,
+      "General",
+    );
+    for (let i = 0; i < 10; i++) {
+      await msg(ctx.tMaker, orgId, conversationId, threadId, `message ${i}`);
+    }
+    await fail(
+      msg(ctx.tMaker, orgId, conversationId, threadId, "overflow"),
+      /RateLimited/,
+    );
+  });
+
+  test("notify: templates, quiet hours, idempotency, direct resend delivery", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+
+    expect(
+      await ctx.tMaker.query(api.notify.queries.getNotificationSettings, {
+        organizationId: orgId,
+      }),
+    ).toMatchObject({
+      quietHoursEnabled: false,
+      reminderOffsetsMinutes: [60],
+    });
+    await fail(
+      saveSet(ctx.tHarley, orgId, {
+        quietHoursEnabled: false,
+        reminderOffsetsMinutes: [30],
+      }),
+      /Forbidden/,
+    );
+    await fail(
+      ctx.tHarley.query(api.notify.queries.listNotificationTemplates, {
+        organizationId: orgId,
+      }),
+      /Forbidden/,
+    );
+
+    const saved = await saveSet(ctx.tMaker, orgId, {
+      quietHoursEnabled: true,
+      reminderOffsetsMinutes: [120, 30],
+    });
+    expect(saved.reminderOffsetsMinutes).toEqual([30, 120]);
+
+    await ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
+      organizationId: orgId,
+      key: "booking.created",
+      channel: "email",
+      subjectTemplate: "Custom: {{bookingTitle}}",
+      bodyTemplate: "Hi {{participantName}}, your booking is in.",
+    });
+    const templates = await ctx.tMaker.query(
+      api.notify.queries.listNotificationTemplates,
+      { organizationId: orgId },
+    );
+    expect(templates).toHaveLength(1);
+    expect(templates[0]).toMatchObject({ key: "booking.created" });
+
+    const quietAt = manila(23, 30);
+    const expectedFireAt = applyQuietHoursZoned(quietAt, {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 7 * 60,
+      timeZone: "Asia/Manila",
+    });
+
+    const enqueued = await enqueue(ctx, {
+      organizationId: orgId,
+      recipientProfileId: harleyId,
+      aggregateType: "booking",
+      aggregateId: "b1",
+      payload: { bookingTitle: "Laser", participantName: "Harley" },
+      idempotencyKey: "quiet-1",
+      now: quietAt,
+    });
+    expect(
+      await enqueue(ctx, {
+        organizationId: orgId,
+        recipientProfileId: harleyId,
+        payload: { bookingTitle: "Laser", participantName: "Harley" },
+        idempotencyKey: "quiet-1",
+        now: quietAt,
+      }),
+    ).toMatchObject({
+      deduplicated: true,
+      notificationId: enqueued.notificationId,
+    });
+
+    const quietRow = await doc(ctx, "notifications", enqueued.notificationId);
+    expect(quietRow).toMatchObject({
+      subject: "Custom: Laser",
+      body: "Hi Harley, your booking is in.",
+      status: "pending",
+      fireAt: expectedFireAt,
+    });
+    expect(quietRow?.scheduledFunctionId).toBeTruthy();
+    expect(expectedFireAt).toBeGreaterThan(quietAt);
+    expect(wallPartsAt(expectedFireAt, "Asia/Manila")).toMatchObject({
+      hour: 7,
+      minute: 0,
+    });
+    expect(
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqueued.notificationId,
+          now: expectedFireAt,
+        },
+      ),
+    ).toEqual({ status: "sent" });
+    const sentQuiet = await doc(ctx, "notifications", enqueued.notificationId);
+    expect(sentQuiet).toMatchObject({
+      status: "sent",
+      attempts: 1,
+      sentAt: expectedFireAt,
+    });
+    expect(sentQuiet?.providerMessageId).toBeTruthy();
+
+    const { profileId: blankProfileId } = await authProfile(
+      ctx,
+      orgId,
+      "blank-user",
+      "Blank",
+      "",
+    );
+    const baseNow = expectedFireAt + 1000;
+    const blankEnqueue = await enqueue(ctx, {
+      organizationId: orgId,
+      recipientProfileId: blankProfileId,
+      payload: { bookingTitle: "Retry", participantName: "Blank" },
+      idempotencyKey: "blank-1",
+      now: baseNow,
+    });
+    const afterBlank = await doc(
+      ctx,
+      "notifications",
+      blankEnqueue.notificationId,
+    );
+    expect(afterBlank).toMatchObject({ status: "deadLetter", attempts: 1 });
+    expect(afterBlank?.lastError).toMatch(/email is missing/);
+    expect(afterBlank?.providerMessageId).toBeUndefined();
+
+    await ctx.t.run((c) =>
+      c.db.patch("userProfile", blankProfileId, {
+        email: "delivered+blank@resend.dev",
+      }),
+    );
+    const sentEnqueue = await enqueue(ctx, {
+      organizationId: orgId,
+      recipientProfileId: blankProfileId,
+      payload: { bookingTitle: "Direct", participantName: "Blank" },
+      idempotencyKey: "direct-send-1",
+      now: baseNow,
+    });
+    const sentRow = await doc(ctx, "notifications", sentEnqueue.notificationId);
+    expect(sentRow).toMatchObject({
+      status: "sent",
+      attempts: 1,
+      sentAt: baseNow,
+    });
+    expect(sentRow?.providerMessageId).toBeTruthy();
+
+    expect(await notifs(ctx, orgId, { status: "sent" })).toHaveLength(2);
+    const mine = await myNotifs(ctx, orgId, harleyId);
+    expect(mine.some((n) => n.subject === "Custom: Laser")).toBe(true);
+  });
+
+  test("outbox consumers: system messages, notifications, reminders, retry idempotency, dead-letter", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const { eventTypeId } = await mkShop(ctx, orgId);
+    await saveSet(ctx.tMaker, orgId, {
+      quietHoursEnabled: false,
+      reminderOffsetsMinutes: [60, 1440],
+    });
+
+    const start = nextMonday9am() + 7 * DAY_MS;
+    const { seriesId } = await ctx.tMaker.mutation(
+      api.events.mutations.createEventSeries,
+      {
+        organizationId: orgId,
+        eventTypeId,
+        firstStartTime: start,
+        firstEndTime: start + HOUR_MS,
+      },
+    );
+    const occurrence = (
+      await ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
+        organizationId: orgId,
+        seriesId,
+      })
+    )[0];
+    if (!occurrence) throw new Error("occurrence missing");
+
+    const { bookingId } = await ctx.tHarley.mutation(
+      api.bookings.mutations.createBooking,
+      {
+        organizationId: orgId,
+        kind: "event",
+        occurrenceId: occurrence._id,
+        title: "Outbox seat",
+        description: "x",
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+      },
+    );
+    await outbox(ctx);
+
+    const conversations = await convs(ctx.tHarley, orgId);
+    expect(conversations).toHaveLength(1);
+    expect(conversations[0]).toMatchObject({
+      title: "Booking: Outbox seat",
+      kind: "linked",
+    });
+    const threadList = await threads(
+      ctx.tHarley,
+      orgId,
+      conversations[0]?._id as Id<"commsConversations">,
+    );
+    expect(threadList).toHaveLength(1);
+    const threadId = threadList[0]?._id;
+    if (!threadId) throw new Error("thread missing");
+    const createdMessages = await msgs(ctx.tHarley, orgId, threadId);
+    expect(createdMessages).toHaveLength(1);
+    expect(createdMessages[0]).toMatchObject({
+      senderKind: "system",
+      senderName: "System",
+    });
+    expect(createdMessages[0]?.content).toMatch(/Booking created/);
+
+    const bookingCreated = (await notifs(ctx, orgId)).filter(
+      (n) => n.templateKey === "booking.created",
+    );
+    expect(bookingCreated).toHaveLength(1);
+    expect(bookingCreated[0]?.status).toBe("sent");
+    expect((await myNotifs(ctx, orgId, ctx.harleyId))[0]?.subject).toBe(
+      "Booking received: Outbox seat",
+    );
+
+    const reminders = await rems(ctx, orgId);
+    expect(reminders).toHaveLength(2);
+    const fireAts = reminders.map((r) => r.fireAt).sort((a, b) => a - b);
+    expect(fireAts).toEqual([start - 1440 * 60_000, start - 60 * 60_000]);
+    expect(reminders.every((r) => r.status === "scheduled")).toBe(true);
+
+    const firstFireAt = fireAts[0];
+    if (firstFireAt === undefined) throw new Error("expected reminder fireAt");
+    const firstReminder = reminders.find((r) => r.fireAt === firstFireAt);
+    if (!firstReminder) throw new Error("expected first reminder");
+    expect(await fire(ctx, firstReminder._id, firstFireAt)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
+    });
+    const afterDispatch = await rems(ctx, orgId);
+    expect(afterDispatch.filter((r) => r.status === "dispatched")).toHaveLength(
+      1,
+    );
+    expect(afterDispatch.filter((r) => r.status === "scheduled")).toHaveLength(
+      1,
+    );
+    expect(
+      (await myNotifs(ctx, orgId, ctx.harleyId)).some(
+        (n) => n.templateKey === "reminder.upcoming" && n.status === "sent",
+      ),
+    ).toBe(true);
+
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId,
+    });
+    expect(await msgs(ctx.tHarley, orgId, threadId)).toHaveLength(1);
+    expect(
+      (await notifs(ctx, orgId)).filter(
+        (n) => n.templateKey === "booking.created",
+      ),
+    ).toHaveLength(1);
+    expect(await rems(ctx, orgId)).toHaveLength(2);
+
+    await ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
+      organizationId: orgId,
+      bookingId,
+      staffProfileId: ctx.makerId,
+    });
+    await setStatus(ctx.tMaker, orgId, bookingId, "approved");
+    await outbox(ctx);
+    const payment = await ctx.tMaker.mutation(
+      api.bookings.mutations.recordPayment,
+      {
+        organizationId: orgId,
+        bookingId,
+        amountCents: 5000,
+        mode: "cash",
+        reference: "p4-1",
+      },
+    );
+    await outbox(ctx);
+    await ctx.tMaker.mutation(api.bookings.mutations.refundPayment, {
+      organizationId: orgId,
+      paymentId: payment.paymentId,
+      amountCents: 2000,
+    });
+    await outbox(ctx);
+    await setStatus(ctx.tMaker, orgId, bookingId, "cancelled");
+    await outbox(ctx);
+
+    const contents = (await msgs(ctx.tHarley, orgId, threadId))
+      .map((m) => m.content)
+      .join("\n");
+    for (const pat of [
+      /Booking status changed: pending -> approved/,
+      /Payment recorded: 5000/,
+      /Refund issued: 2000/,
+      /Booking cancelled/,
+    ]) {
+      expect(contents).toMatch(pat);
+    }
+
+    expect((await notifs(ctx, orgId)).map((n) => n.templateKey)).toEqual(
+      expect.arrayContaining([
+        "booking.statusChanged",
+        "payment.recorded",
+        "payment.refunded",
+        "booking.cancelled",
+      ]),
+    );
+    const remindersAfterCancel = await rems(ctx, orgId);
+    expect(remindersAfterCancel.some((r) => r.status === "scheduled")).toBe(
+      false,
+    );
+    expect(
+      remindersAfterCancel.filter((r) => r.status === "cancelled"),
+    ).toHaveLength(1);
+
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("template strictness: malformed placeholders, HTML escaping, validation, no bookingId leak", async () => {
+    for (const [tpl, pat] of [
+      ["{{}}", /Malformed/],
+      ["{{a-b}}", /Malformed/],
+      ["{{ a b }}", /Malformed/],
+      ["Hello {{name", /unclosed/],
+      ["Hello name}}", /Malformed/],
+    ] as const) {
+      expect(() => renderTemplate(tpl, { name: "x" })).toThrow(pat);
+    }
+    expect(renderTemplate("{{name}}", { name: '<b>&"x"\'</b>' })).toBe(
+      "&lt;b&gt;&amp;&quot;x&quot;&#39;&lt;/b&gt;",
+    );
+    const tpl = DEFAULT_NOTIFICATION_TEMPLATES["booking.created"];
+    if (!tpl) throw new Error("default template missing");
+    expect(tpl.bodyTemplate).not.toMatch(/bookingId/);
+    expect(tpl.bodyTemplate).not.toMatch(/Reference:/);
+
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    for (const [args, pat] of [
+      [
+        {
+          key: "booking.created",
+          subjectTemplate: "Leak: {{bookingId}}",
+          bodyTemplate: "Hi {{participantName}}",
+        },
+        /unknown placeholder/,
+      ],
+      [
+        {
+          key: "booking.created",
+          subjectTemplate: "Ok {{bookingTitle}}",
+          bodyTemplate: "Malformed {{a-b}}",
+        },
+        /Malformed/,
+      ],
+      [
+        { key: "constructor", subjectTemplate: "x", bodyTemplate: "x" },
+        /Unknown/,
+      ],
+      [
+        { key: "x".repeat(101), subjectTemplate: "x", bodyTemplate: "x" },
+        /1-100/,
+      ],
+    ] as const) {
+      await fail(
+        ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
+          organizationId: orgId,
+          channel: "email",
+          ...args,
+        }),
+        pat,
+      );
+    }
+  });
+
+  test("comms hardening: squatting rejection, member gate, read race, own-message unread, archived beat, cleanup", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+
+    await fail(
+      conv(ctx.tMaker, orgId, "Squat booking", {
+        linkedType: "booking",
+        linkedId: "forged",
+      }),
+      /system-managed/,
+    );
+    await fail(
+      conv(ctx.tMaker, orgId, "Squat kind", { kind: "linked" }),
+      /system/,
+    );
+
+    const { conversationId } = await conv(ctx.tMaker, orgId, "Managed channel");
+    await ctx.tMaker.mutation(api.comms.mutations.addConversationMember, {
+      organizationId: orgId,
+      conversationId,
+      userProfileId: harleyId,
+    });
+
+    await fail(
+      ctx.tHarley.mutation(api.comms.mutations.addConversationMember, {
+        organizationId: orgId,
+        conversationId,
+        userProfileId: ctx.makerId,
+      }),
+      /Forbidden/,
+    );
+    await fail(
+      ctx.tHarley.mutation(api.comms.mutations.removeConversationMember, {
+        organizationId: orgId,
+        conversationId,
+        userProfileId: ctx.makerId,
+      }),
+      /Forbidden/,
+    );
+
+    const { threadId } = await thread(
+      ctx.tMaker,
+      orgId,
+      conversationId,
+      "General",
+    );
+    const unread = async (actor: TestActor) =>
+      (await threads(actor, orgId, conversationId))[0]?.unreadCount;
+
+    await msg(ctx.tMaker, orgId, conversationId, threadId, "one");
+    expect(await unread(ctx.tMaker)).toBe(0);
+    expect(await unread(ctx.tHarley)).toBe(1);
+
+    expect(
+      (await read(ctx.tHarley, orgId, threadId, { seenMessageCount: 1 }))
+        .lastReadMessageCount,
+    ).toBe(1);
+
+    await msg(ctx.tMaker, orgId, conversationId, threadId, "two");
+    const readAuditCount = () =>
+      ctx.t.run(
+        async (c) =>
+          (
+            await c.db
+              .query("auditEvents")
+              .withIndex("by_org", (q) => q.eq("organizationId", orgId))
+              .collect()
+          ).filter((a) => a.action === "thread.read").length,
+      );
+    const auditBefore = await readAuditCount();
+    expect(
+      (await read(ctx.tHarley, orgId, threadId, { seenMessageCount: 1 }))
+        .lastReadMessageCount,
+    ).toBe(1);
+    expect(await unread(ctx.tHarley)).toBe(1);
+    expect(await readAuditCount()).toBe(auditBefore);
+
+    await read(ctx.tHarley, orgId, threadId, { readUpToCount: 2 });
+    expect(await unread(ctx.tHarley)).toBe(0);
+
+    await beat(ctx.tHarley, orgId, conversationId);
+    expect(
+      (await pres(ctx.tMaker, orgId, conversationId)).some(
+        (p) => p.userProfileId === harleyId,
+      ),
+    ).toBe(true);
+    await ctx.tMaker.mutation(api.comms.mutations.removeConversationMember, {
+      organizationId: orgId,
+      conversationId,
+      userProfileId: harleyId,
+    });
+    expect(
+      (await pres(ctx.tMaker, orgId, conversationId)).some(
+        (p) => p.userProfileId === harleyId,
+      ),
+    ).toBe(false);
+    const remainingReads = await ctx.t.run(
+      async (c) =>
+        (
+          await c.db
+            .query("commsReads")
+            .withIndex("by_thread_user", (q) => q.eq("threadId", threadId))
+            .collect()
+        ).filter((r) => r.userProfileId === harleyId).length,
+    );
+    expect(remainingReads).toBe(0);
+
+    await ctx.t.run((c) =>
+      c.db.patch("commsConversations", conversationId, { archived: true }),
+    );
+    await fail(beat(ctx.tMaker, orgId, conversationId), /archived/);
+  });
+
+  test("notify queue: quiet-hours delivery recheck, inApp no email, offboarded skip", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+
+    const quietAt = manila(23, 30);
+    const quietEnd = applyQuietHoursZoned(quietAt, {
+      startMinuteOfDay: 22 * 60,
+      endMinuteOfDay: 7 * 60,
+      timeZone: "Asia/Manila",
+    });
+
+    await saveSet(ctx.tMaker, orgId, {
+      quietHoursEnabled: true,
+      reminderOffsetsMinutes: [60],
+    });
+    const enqId = await insertNotification(ctx, {
+      organizationId: orgId,
+      recipientProfileId: harleyId,
+      payload: JSON.stringify({
+        bookingTitle: "Quiet",
+        participantName: "Harley",
+        totalCents: 100,
+        kind: "event",
+      }),
+      idempotencyKey: "quiet-recheck-1",
+      fireAt: quietAt,
+      nextAttemptAt: quietAt,
+    });
+    expect(
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqId,
+          now: quietAt,
+        },
+      ),
+    ).toEqual({ status: "deferred" });
+    const deferredRow = await doc(ctx, "notifications", enqId);
+    expect(deferredRow).toMatchObject({
+      status: "pending",
+      fireAt: quietEnd,
+      attempts: 0,
+    });
+    expect(deferredRow?.scheduledFunctionId).toBeTruthy();
+    expect(
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqId,
+          now: quietEnd,
+        },
+      ),
+    ).toEqual({ status: "sent" });
+
+    const { profileId: blankProfileId } = await authProfile(
+      ctx,
+      orgId,
+      "inapp-blank",
+      "Blank",
+      "",
+    );
+    const afterQuiet = quietEnd + 1000;
+    const inApp = await enqueue(ctx, {
+      organizationId: orgId,
+      recipientProfileId: blankProfileId,
+      channel: "inApp",
+      payload: {
+        bookingTitle: "InApp",
+        participantName: "Blank",
+        totalCents: 100,
+        kind: "event",
+      },
+      idempotencyKey: "inapp-no-email",
+      now: afterQuiet,
+    });
+    const inAppRow = await doc(ctx, "notifications", inApp.notificationId);
+    expect(inAppRow).toMatchObject({
+      channel: "inApp",
+      status: "sent",
+      attempts: 1,
+    });
+    expect(inAppRow?.providerMessageId).toBeUndefined();
+
+    const { profileId: offId, membershipId: offMembershipId } =
+      await authProfile(
+        ctx,
+        orgId,
+        "offboarded",
+        "Offboarded",
+        "off@example.com",
+      );
+    if (!offMembershipId) throw new Error("membership missing");
+    await ctx.t.run((c) => c.db.delete("memberships", offMembershipId));
+    const offNotif = await enqueue(ctx, {
+      organizationId: orgId,
+      recipientProfileId: offId,
+      payload: {
+        bookingTitle: "Off",
+        participantName: "Offboarded",
+        totalCents: 100,
+        kind: "event",
+      },
+      idempotencyKey: "offboarded-1",
+      now: afterQuiet,
+    });
+    const offRow = await doc(ctx, "notifications", offNotif.notificationId);
+    expect(offRow).toMatchObject({ status: "cancelled", attempts: 0 });
+    expect(offRow?.lastError).toMatch(/active member/);
+    expect(offRow?.providerMessageId).toBeUndefined();
+  });
+
+  test("threads limit validation", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const limitConv = await conv(ctx.tMaker, orgId, "Limits");
+    await fail(
+      threads(ctx.tMaker, orgId, limitConv.conversationId, 0),
+      /limit/,
+    );
+  });
+
+  test("reminders: poison pill isolation/dead-letter, offboarded cancel, quiet stale skip", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const now = Date.now() + 10 * DAY_MS;
+    const { profileId: offId } = await authProfile(
+      ctx,
+      orgId,
+      "no-membership",
+      "Gone",
+      "gone@example.com",
+      false,
+    );
+    const validContext = JSON.stringify({
+      bookingTitle: "Valid",
+      participantName: "Harley",
+      startsAt: new Date(now + HOUR_MS).toISOString(),
+    });
+    const bookingFor = (
+      title: string,
+      participantProfileId: Id<"userProfile">,
+    ) =>
+      insertBooking(ctx.t, {
+        organizationId: orgId,
+        participantProfileId,
+        title,
+        status: "approved",
+        totalCents: 0,
+      });
+    const validBooking = await bookingFor("Valid", harleyId);
+    const poisonBooking = await bookingFor("Poison", harleyId);
+    const offBooking = await bookingFor("Offboarded", offId);
+    const ids = await ctx.t.run(async (c) => ({
+      valid: await remRow(c.db, {
+        organizationId: orgId,
+        recipientProfileId: harleyId,
+        aggregateId: validBooking,
+        referenceTime: now + HOUR_MS,
+        fireAt: now,
+        idempotencyKey: "valid-rem-1",
+        context: validContext,
+        attempts: 0,
+      }),
+      poison: await remRow(c.db, {
+        organizationId: orgId,
+        recipientProfileId: harleyId,
+        aggregateId: poisonBooking,
+        referenceTime: now + HOUR_MS,
+        fireAt: now,
+        idempotencyKey: "poison-rem-1",
+        context: "not-json",
+        attempts: 0,
+      }),
+      offboarded: await remRow(c.db, {
+        organizationId: orgId,
+        recipientProfileId: offId,
+        aggregateId: offBooking,
+        referenceTime: now + HOUR_MS,
+        fireAt: now,
+        idempotencyKey: "off-rem-1",
+        context: validContext,
+      }),
+    }));
+    expect(await fire(ctx, ids.valid, now)).toEqual({
+      status: "dispatched",
+      notificationsCreated: true,
+    });
+    expect(await fire(ctx, ids.poison, now)).toEqual({ status: "failed" });
+    expect(await fire(ctx, ids.offboarded, now)).toEqual({
+      status: "cancelled",
+    });
+    const rows = await ctx.t.run(async (c) => ({
+      valid: await c.db.get("reminders", ids.valid),
+      poison: await c.db.get("reminders", ids.poison),
+      offboarded: await c.db.get("reminders", ids.offboarded),
+    }));
+    expect(rows.valid?.status).toBe("dispatched");
+    expect(rows.offboarded?.status).toBe("cancelled");
+    expect(rows.offboarded?.lastError).toMatch(/active member/);
+    expect(rows.poison).toMatchObject({ status: "failed", attempts: 1 });
+    expect(rows.poison?.lastError).toMatch(/invalid context/);
+
+    const quietAt = manila(23, 30);
+    await saveSet(ctx.tMaker, orgId, {
+      quietHoursEnabled: true,
+      reminderOffsetsMinutes: [60],
+    });
+    const staleBookingId = await bookingFor("Stale Quiet", harleyId);
+    const staleId = await ctx.t.run((c) =>
+      remRow(c.db, {
+        organizationId: orgId,
+        recipientProfileId: harleyId,
+        aggregateId: staleBookingId,
+        referenceTime: quietAt + 15 * 60_000,
+        fireAt: quietAt,
+        idempotencyKey: "stale-quiet-1",
+        context: validContext,
+        attempts: 0,
+      }),
+    );
+    expect(await fire(ctx, staleId, quietAt)).toEqual({
+      status: "cancelled",
+    });
+    const staleRow = await doc(ctx, "reminders", staleId);
+    expect(staleRow?.status).toBe("cancelled");
+    expect(staleRow?.lastError).toMatch(/Quiet-hours/);
+  });
+
+  test("outbox: cancellation cancels reminders; reactivation reschedules; deterministic replay", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const { eventTypeId } = await mkShop(ctx, orgId);
+    await saveSet(ctx.tMaker, orgId, {
+      quietHoursEnabled: false,
+      reminderOffsetsMinutes: [60, 1440],
+    });
+    const start = nextMonday9am() + 9 * DAY_MS;
+    const { bookingId } = await ctx.tHarley.mutation(
+      api.bookings.mutations.createBooking,
+      {
+        organizationId: orgId,
+        kind: "service_job",
+        eventTypeId,
+        title: "Reactivation job",
+        description: "x",
+        lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
+      },
+    );
+    await outbox(ctx);
+    const remindersBefore = await rems(ctx, orgId);
+    expect(remindersBefore).toHaveLength(2);
+    expect(
+      remindersBefore.every(
+        (r) => r.status === "scheduled" && r.referenceTime === start,
+      ),
+    ).toBe(true);
+
+    const convId = await ctx.t.run(async (c) => {
+      const existingConv = (
+        await c.db.query("commsConversations").collect()
+      ).find((x) => x.linkedId === bookingId);
+      if (!existingConv) throw new Error("booking conversation missing");
+      await c.db.patch("commsConversations", existingConv._id, {
+        visibility: "org",
+        archived: true,
+      });
+      await c.db.insert("commsMembers", {
+        organizationId: orgId,
+        conversationId: existingConv._id,
+        userProfileId: ctx.makerId,
+      });
+      return existingConv._id;
+    });
+
+    const loadConvState = () =>
+      ctx.t.run(async (c) => ({
+        conv: await c.db.get("commsConversations", convId),
+        members: await c.db
+          .query("commsMembers")
+          .withIndex("by_conversation_user", (q) =>
+            q.eq("conversationId", convId),
+          )
+          .collect(),
+      }));
+
+    await setStatus(ctx.tMaker, orgId, bookingId, "cancelled");
+    await outbox(ctx);
+    expect(
+      (await notifs(ctx, orgId)).find(
+        (n) => n.templateKey === "booking.created",
+      )?.status,
+    ).toBe("sent");
+    const remindersAfterCancel = await rems(ctx, orgId);
+    expect(remindersAfterCancel).toHaveLength(2);
+    expect(remindersAfterCancel.every((r) => r.status === "cancelled")).toBe(
+      true,
+    );
+    const repairedAfterCancel = await loadConvState();
+    expect(repairedAfterCancel.conv).toMatchObject({
+      visibility: "private",
+      archived: true,
+      kind: "linked",
+    });
+    expect(repairedAfterCancel.members.map((m) => m.userProfileId)).toEqual([
+      harleyId,
+    ]);
+
+    await setStatus(ctx.tMaker, orgId, bookingId, "pending");
+    await outbox(ctx);
+    const remindersAfterReactivate = await rems(ctx, orgId);
+    expect(remindersAfterReactivate).toHaveLength(2);
+    expect(
+      remindersAfterReactivate.every(
+        (r) => r.status === "scheduled" && r.referenceTime === start,
+      ),
+    ).toBe(true);
+
+    await ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
+      organizationId: orgId,
+      bookingId,
+      staffProfileId: ctx.makerId,
+    });
+    await setStatus(ctx.tMaker, orgId, bookingId, "approved");
+    await outbox(ctx);
+    const repairedAfterAssign = await loadConvState();
+    expect(repairedAfterAssign.conv).toMatchObject({
+      visibility: "private",
+      archived: false,
+    });
+    expect(
+      repairedAfterAssign.members.map((m) => m.userProfileId).sort(),
+    ).toEqual([ctx.makerId, harleyId].sort());
+
+    const messagesBeforeReplay = await rows(ctx, "commsMessages");
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId,
+    });
+    expect(await rows(ctx, "commsMessages")).toBe(messagesBeforeReplay);
+    expect(await rows(ctx, "reminders")).toBe(2);
+  });
+});
+
+describe("Phase 4 review regressions: reminder timing boundaries", () => {
+  test("stale reminders are cancelled at/after reference time; offset 0 rejected", async () => {
+    const ctx = await setupUsers();
+    const orgId = await setupOrg(ctx, "Phase 4 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const now = Date.now() + 10 * DAY_MS;
+
+    await fail(
+      saveSet(ctx.tMaker, orgId, {
+        quietHoursEnabled: false,
+        reminderOffsetsMinutes: [0],
+      }),
+      /positive integers/,
+    );
+
+    const staleId = await ctx.t.run((c) =>
+      remRow(c.db, {
+        organizationId: orgId,
+        recipientProfileId: harleyId,
+        aggregateId: "stale-boundary",
+        referenceTime: now,
+        offsetMinutesBefore: 60,
+        fireAt: now - 60 * 60_000,
+        idempotencyKey: "stale-boundary-1",
+        context: JSON.stringify({
+          bookingTitle: "Valid",
+          participantName: "Harley",
+          startsAt: new Date(now).toISOString(),
+        }),
+        attempts: 0,
+      }),
+    );
+    expect(await fire(ctx, staleId, now)).toEqual({ status: "cancelled" });
+    const row = await doc(ctx, "reminders", staleId);
+    expect(row?.status).toBe("cancelled");
+    expect(row?.lastError).toMatch(/reference time/);
+  });
+});

@@ -1,0 +1,366 @@
+// Occurrence side-effect handlers scheduled transactionally by occurrence mutations.
+import { v } from "convex/values";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
+import { internalMutation } from "../_generated/server";
+import { listBookingDocsByOccurrence } from "../bookings/bookingsManage";
+import { transitionBooking } from "../bookings/lifecycle";
+import { ensureEntityConversation, postSystemMessage } from "../comms/helpers";
+import {
+  getMembershipForOrgUser,
+  getOrganizationById,
+  getProfileById,
+} from "../identity/helpers";
+import { activeMembershipOrgRole, orgActorKindForRole } from "../lib/authz";
+import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";
+import {
+  cancelRemindersForAggregate,
+  enqueueNotification,
+  scheduleReminders,
+} from "../notify/helpers";
+import { enqueueWebhookDeliveriesForEvent } from "../webhooks/helpers";
+import {
+  getEventTypeById,
+  getOccurrenceById,
+  isSeatHoldingStatus,
+  listRegistrationDocsByOccurrence,
+} from "./helpers";
+
+const MAX_LINKED_BOOKINGS_SCAN = 2000;
+const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 2000;
+
+function effectKey(token: string, ...parts: string[]) {
+  return buildIdempotencyKey(["event-effect", token, ...parts]);
+}
+
+async function enqueueWebhook(
+  ctx: MutationCtx,
+  args: {
+    organizationId: Id<"organizations">;
+    eventId: string;
+    eventType: string;
+    payload: Record<string, unknown>;
+  },
+): Promise<void> {
+  await enqueueWebhookDeliveriesForEvent(ctx, {
+    organizationId: args.organizationId,
+    eventId: args.eventId,
+    eventType: args.eventType,
+    payload: JSON.stringify(args.payload),
+    now: Date.now(),
+  });
+}
+
+async function loadLinkedBookings(
+  ctx: MutationCtx,
+  organizationId: Id<"organizations">,
+  occurrenceId: Id<"occurrences">,
+) {
+  const result = await listBookingDocsByOccurrence(ctx, {
+    occurrenceId,
+    organizationId,
+    limit: MAX_LINKED_BOOKINGS_SCAN,
+  });
+  if (result.truncated) {
+    throw new Error("Too many linked bookings for occurrence effect");
+  }
+  return result.rows.filter(
+    (booking) => booking.organizationId === organizationId,
+  );
+}
+
+async function seatHoldingRegistrations(
+  ctx: MutationCtx,
+  occurrence: Doc<"occurrences">,
+) {
+  const result = await listRegistrationDocsByOccurrence(ctx, {
+    occurrenceId: occurrence._id,
+    limit: MAX_OCCURRENCE_REGISTRATIONS_SCAN,
+  });
+  if (result.truncated) {
+    throw new Error("Too many registrations for occurrence effect");
+  }
+  return result.rows.filter(
+    (registration) =>
+      registration.organizationId === occurrence.organizationId &&
+      isSeatHoldingStatus(registration.status),
+  );
+}
+
+async function postBookingMessage(
+  ctx: MutationCtx,
+  booking: Doc<"bookings">,
+  content: string,
+  idempotencyKey: string,
+): Promise<void> {
+  const memberProfileIds = [booking.participantProfileId];
+  if (booking.assignedStaffProfileId) {
+    memberProfileIds.push(booking.assignedStaffProfileId);
+  }
+  const { conversationId, threadId } = await ensureEntityConversation(ctx, {
+    organizationId: booking.organizationId,
+    linkedType: "booking",
+    linkedId: booking._id,
+    title: `Booking: ${booking.title}`,
+    memberProfileIds,
+  });
+  await postSystemMessage(ctx, {
+    organizationId: booking.organizationId,
+    conversationId,
+    threadId,
+    content,
+    moderationStatus: "clean",
+    idempotencyKey,
+  });
+}
+
+export const onOccurrenceRescheduled = internalMutation({
+  args: {
+    organizationId: v.id("organizations"),
+    occurrenceId: v.id("occurrences"),
+    actorProfileId: v.id("userProfile"),
+    startsAt: v.number(),
+    endsAt: v.number(),
+    previousStartsAt: v.number(),
+    previousEndsAt: v.number(),
+    changed: v.array(v.string()),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const organization = await getOrganizationById(ctx, args.organizationId);
+    if (organization?.status !== "active") return;
+    const occurrence = await getOccurrenceById(ctx, {
+      organizationId: args.organizationId,
+      occurrenceId: args.occurrenceId,
+    });
+    if (!occurrence) return;
+    await enqueueWebhook(ctx, {
+      organizationId: args.organizationId,
+      eventId: args.token,
+      eventType: "occurrence.rescheduled",
+      payload: {
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
+        startsAt: args.startsAt,
+        endsAt: args.endsAt,
+        previousStartsAt: args.previousStartsAt,
+        previousEndsAt: args.previousEndsAt,
+        capacity: occurrence.capacity,
+        changed: args.changed,
+        actorProfileId: args.actorProfileId,
+      },
+    });
+    if (
+      args.startsAt === args.previousStartsAt &&
+      args.endsAt === args.previousEndsAt
+    ) {
+      return;
+    }
+    if (
+      occurrence.status !== "scheduled" ||
+      occurrence.startsAt !== args.startsAt ||
+      occurrence.endsAt !== args.endsAt
+    ) {
+      return;
+    }
+    const eventType = await getEventTypeById(ctx, {
+      organizationId: occurrence.organizationId,
+      eventTypeId: occurrence.eventTypeId,
+    });
+    if (!eventType) return;
+    const startsAtIso = new Date(args.startsAt).toISOString();
+    const endsAtIso = new Date(args.endsAt).toISOString();
+    const linkedBookings = await loadLinkedBookings(
+      ctx,
+      occurrence.organizationId,
+      occurrence._id,
+    );
+    const linkedParticipantIds = new Set<Id<"userProfile">>();
+    for (const booking of linkedBookings) {
+      if (booking.status === "cancelled" || booking.status === "rejected") {
+        continue;
+      }
+      if (booking.moderationStatus !== "clean") continue;
+      linkedParticipantIds.add(booking.participantProfileId);
+      await postBookingMessage(
+        ctx,
+        booking,
+        `Occurrence rescheduled to ${startsAtIso}.`,
+        effectKey(args.token, `system-message:${booking._id}`),
+      );
+      const participant = await getProfileById(
+        ctx,
+        booking.participantProfileId,
+      );
+      const participantName = participant?.name ?? "Participant";
+      await cancelRemindersForAggregate(ctx, {
+        organizationId: booking.organizationId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+      });
+      await scheduleReminders(ctx, {
+        organizationId: booking.organizationId,
+        recipientProfileId: booking.participantProfileId,
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        reminderKey: "booking.upcoming",
+        referenceTime: args.startsAt,
+        context: {
+          bookingTitle: booking.title,
+          participantName,
+          startsAt: startsAtIso,
+        },
+      });
+      await enqueueNotification(ctx, {
+        organizationId: booking.organizationId,
+        recipientProfileId: booking.participantProfileId,
+        channel: "email",
+        templateKey: "booking.rescheduled",
+        eventType: "occurrence.rescheduled",
+        aggregateType: "booking",
+        aggregateId: booking._id,
+        payload: {
+          title: booking.title,
+          startsAt: startsAtIso,
+          endsAt: endsAtIso,
+        },
+        idempotencyKey: effectKey(
+          args.token,
+          `notification:booking.rescheduled:${booking._id}`,
+        ),
+        deferDelivery: true,
+      });
+    }
+    const registrations = await seatHoldingRegistrations(ctx, occurrence);
+    for (const registration of registrations) {
+      if (linkedParticipantIds.has(registration.participantProfileId)) continue;
+      await enqueueNotification(ctx, {
+        organizationId: occurrence.organizationId,
+        recipientProfileId: registration.participantProfileId,
+        channel: "email",
+        templateKey: "occurrence.rescheduled",
+        eventType: "occurrence.rescheduled",
+        aggregateType: "occurrence",
+        aggregateId: occurrence._id,
+        payload: {
+          eventTypeName: eventType.name,
+          startsAt: startsAtIso,
+          endsAt: endsAtIso,
+        },
+        idempotencyKey: effectKey(
+          args.token,
+          `notification:occurrence.rescheduled:${registration._id}`,
+        ),
+        deferDelivery: true,
+      });
+    }
+  },
+});
+
+export const onOccurrenceCancelled = internalMutation({
+  args: {
+    organizationId: v.id("organizations"),
+    occurrenceId: v.id("occurrences"),
+    actorProfileId: v.id("userProfile"),
+    notifyProfileIds: v.array(v.id("userProfile")),
+    token: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const organization = await getOrganizationById(ctx, args.organizationId);
+    if (organization?.status !== "active") return;
+    const occurrence = await getOccurrenceById(ctx, {
+      organizationId: args.organizationId,
+      occurrenceId: args.occurrenceId,
+    });
+    if (occurrence?.status !== "cancelled") return;
+    await enqueueWebhook(ctx, {
+      organizationId: args.organizationId,
+      eventId: args.token,
+      eventType: "occurrence.cancelled",
+      payload: {
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
+        actorProfileId: args.actorProfileId,
+        ...(args.notifyProfileIds.length > 0
+          ? { notifyProfileIds: args.notifyProfileIds }
+          : {}),
+      },
+    });
+    const membership = await getMembershipForOrgUser(
+      ctx,
+      occurrence.organizationId,
+      args.actorProfileId,
+    );
+    const roleKind = orgActorKindForRole(activeMembershipOrgRole(membership));
+    const actorKind =
+      roleKind === "owner" || roleKind === "admin" ? roleKind : "staff";
+    const linkedBookings = await loadLinkedBookings(
+      ctx,
+      occurrence.organizationId,
+      occurrence._id,
+    );
+    const updatedStatuses = new Map<
+      Id<"bookings">,
+      Doc<"bookings">["status"]
+    >();
+    for (const booking of linkedBookings) {
+      if (booking.status !== "pending" && booking.status !== "approved") {
+        continue;
+      }
+      const transitioned = await transitionBooking(ctx, {
+        booking,
+        to: "cancelled",
+        actorKind,
+        actorProfileId: args.actorProfileId,
+      });
+      updatedStatuses.set(booking._id, transitioned.to);
+    }
+    const linkedParticipantIds = new Set<Id<"userProfile">>();
+    const recipientIds = new Set<Id<"userProfile">>();
+    for (const booking of linkedBookings) {
+      const status = updatedStatuses.get(booking._id) ?? booking.status;
+      if (status !== "rejected") {
+        linkedParticipantIds.add(booking.participantProfileId);
+      }
+      if (
+        status !== "pending" &&
+        status !== "approved" &&
+        status !== "cancelled" &&
+        status !== "rejected"
+      ) {
+        recipientIds.add(booking.participantProfileId);
+      }
+    }
+    for (const profileId of args.notifyProfileIds) {
+      if (!linkedParticipantIds.has(profileId)) {
+        recipientIds.add(profileId);
+      }
+    }
+    const eventType = await getEventTypeById(ctx, {
+      organizationId: occurrence.organizationId,
+      eventTypeId: occurrence.eventTypeId,
+    });
+    if (!eventType) return;
+    const startsAtIso = new Date(occurrence.startsAt).toISOString();
+    for (const recipientProfileId of recipientIds) {
+      await enqueueNotification(ctx, {
+        organizationId: occurrence.organizationId,
+        recipientProfileId,
+        channel: "email",
+        templateKey: "occurrence.cancelled",
+        eventType: "occurrence.cancelled",
+        aggregateType: "occurrence",
+        aggregateId: occurrence._id,
+        payload: {
+          eventTypeName: eventType.name,
+          startsAt: startsAtIso,
+        },
+        idempotencyKey: effectKey(
+          args.token,
+          `notification:occurrence.cancelled:${recipientProfileId}`,
+        ),
+        deferDelivery: true,
+      });
+    }
+  },
+});

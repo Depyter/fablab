@@ -1,0 +1,45 @@
+import { v } from "convex/values";
+import {
+  actorIsStaffTier,
+  authzQuery,
+  requireOrganization,
+  requirePolicy,
+} from "../lib/authz";
+import {
+  getCalendarBookingsForViewer,
+  getCalendarFrameForViewer,
+} from "./helpers";
+
+export const getCalendarFrame = authzQuery({
+  args: {},
+  handler: async (ctx) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    return await getCalendarFrameForViewer(ctx, {
+      organizationId: org._id,
+      organizationTimeZone: org.timeZone,
+      viewerOrgRole: ctx.actor.orgRole,
+      viewerIsStaff: actorIsStaffTier(ctx.actor),
+    });
+  },
+});
+
+export const getCalendarBookings = authzQuery({
+  args: {
+    startTime: v.number(),
+    endTime: v.number(),
+    tab: v.union(v.literal("services"), v.literal("resources")),
+  },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    return await getCalendarBookingsForViewer(ctx, {
+      organizationId: org._id,
+      viewerProfileId: ctx.actor.profile._id,
+      viewerIsStaff: actorIsStaffTier(ctx.actor),
+      startTime: args.startTime,
+      endTime: args.endTime,
+      tab: args.tab,
+    });
+  },
+});

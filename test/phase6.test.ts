@@ -1,0 +1,1774 @@
+import { describe, expect, test } from "vitest";
+import { api, internal } from "../convex/_generated/api";
+import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
+import { enqueueNotification } from "../convex/notify/helpers";
+import {
+  setWebhookDeliveryFetchForTests,
+  setWebhookDeliveryTimeoutForTests,
+  signWebhookPayload,
+  verifyWebhookSignature,
+} from "../convex/webhooks/helpers";
+import { wallPartsAt } from "../shared/zonedTime";
+import {
+  addMember,
+  auditActions,
+  createEventType,
+  createExtraUser,
+  createOrg,
+  DAY_MS,
+  HOUR_MS,
+  nextMonday9am,
+  profileIdBySubject,
+  setupOrg,
+} from "./fixtures";
+import {
+  flushScheduledFunctions,
+  setupUsers,
+  type TestActor,
+  type TestSetup,
+} from "./helper";
+import { enableUnmoderatedTextForTests } from "./testEnv";
+import { runWebhookAttempt, runWebhookJob } from "./webhookHelper";
+
+// Text moderation is covered fail-closed in phase7ModerationQueue.
+enableUnmoderatedTextForTests();
+
+type MutCtx = Parameters<Parameters<TestSetup["t"]["run"]>[0]>[0];
+type OrgId = Id<"organizations">;
+type Actor = {
+  query: TestSetup["t"]["query"];
+  mutation: TestSetup["t"]["mutation"];
+};
+
+const getDoc = <T extends TableNames>(ctx: TestSetup, table: T, id: Id<T>) =>
+  ctx.t.run((c) => c.db.get(table, id));
+const patchDoc = <T extends TableNames>(
+  ctx: TestSetup,
+  table: T,
+  id: Id<T>,
+  patch: Partial<Doc<T>>,
+) => ctx.t.run((c) => c.db.patch(table, id, patch as never));
+const throws = (p: Promise<unknown>, rx: RegExp) =>
+  expect(p).rejects.toThrow(rx);
+
+async function setupPriceBook(ctx: TestSetup, org: OrgId) {
+  const { priceBookId } = await ctx.tMaker.mutation(
+    api.catalog.mutations.createPriceBook,
+    { organizationId: org, name: "Shop", currency: "PHP" },
+  );
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
+    organizationId: org,
+    priceBookId,
+    itemId: "ticket",
+    kind: "flat",
+    amountCents: 10_000,
+  });
+  return priceBookId;
+}
+
+async function createEvent(
+  ctx: TestSetup,
+  org: OrgId,
+  slug: string,
+  opts: {
+    name?: string;
+    capacity?: number;
+    priceBookId?: Id<"priceBooks">;
+  } = {},
+) {
+  const eventTypeId = await createEventType(ctx, org, {
+    name: opts.name ?? slug,
+    slug,
+    description: "Event description",
+    capacity: opts.capacity ?? 5,
+    ...(opts.priceBookId !== undefined
+      ? { priceBookId: opts.priceBookId }
+      : {}),
+  });
+  const firstStart = nextMonday9am();
+  const { seriesId } = await ctx.tMaker.mutation(
+    api.events.mutations.createEventSeries,
+    {
+      organizationId: org,
+      eventTypeId,
+      firstStartTime: firstStart,
+      firstEndTime: firstStart + HOUR_MS,
+    },
+  );
+  const occurrences = await ctx.tMaker.query(
+    api.events.queries.listOccurrencesBySeries,
+    { organizationId: org, seriesId },
+  );
+  const occurrence = occurrences[0];
+  if (!occurrence) throw new Error("occurrence missing");
+  return { eventTypeId, seriesId, occurrence, occurrences };
+}
+
+async function setupShopLab(name: string, slug: string) {
+  const ctx = await setupUsers();
+  const org = await setupOrg(ctx, name);
+  const priceBookId = await setupPriceBook(ctx, org);
+  const ev = await createEvent(ctx, org, slug, { priceBookId });
+  return { ctx, org, priceBookId, ...ev };
+}
+
+const bookTicket = async (
+  a: TestActor,
+  org: OrgId,
+  eventTypeId: Id<"eventTypes">,
+  title: string,
+  occ?: { _id: Id<"occurrences">; startsAt: number; endsAt: number },
+) => {
+  const start = occ?.startsAt ?? nextMonday9am() + 7 * DAY_MS;
+  const end = occ?.endsAt ?? start + HOUR_MS;
+  return (
+    await a.mutation(api.bookings.mutations.createBooking, {
+      organizationId: org,
+      kind: "event",
+      eventTypeId,
+      ...(occ ? { occurrenceId: occ._id } : {}),
+      title,
+      description: "x",
+      lines: [{ itemId: "ticket", startsAt: start, endsAt: end }],
+    })
+  ).bookingId;
+};
+
+const mkHook = (
+  a: TestActor,
+  org: OrgId,
+  url: string,
+  secret: string,
+  events: string[] = ["*"],
+) =>
+  a.mutation(api.webhooks.mutations.createWebhookEndpoint, {
+    organizationId: org,
+    url,
+    events,
+    secret,
+  });
+
+const updHook = (
+  a: TestActor,
+  org: OrgId,
+  endpointId: Id<"webhookEndpoints">,
+  patch: {
+    url?: string;
+    description?: string;
+    active?: boolean;
+    events?: string[];
+  },
+) =>
+  a.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
+    organizationId: org,
+    endpointId,
+    ...patch,
+  });
+
+const delHook = (
+  a: TestActor,
+  org: OrgId,
+  endpointId: Id<"webhookEndpoints">,
+) =>
+  a.mutation(api.webhooks.mutations.deleteWebhookEndpoint, {
+    organizationId: org,
+    endpointId,
+  });
+
+const listHooks = (a: TestActor, org: OrgId) =>
+  a.query(api.webhooks.queries.listWebhookEndpoints, { organizationId: org });
+
+const mkDelivery = (
+  c: MutCtx,
+  org: OrgId,
+  endpointId: Id<"webhookEndpoints">,
+  eventId: string,
+  extra: Partial<Omit<Doc<"webhookDeliveries">, "_id" | "_creationTime">> = {},
+) =>
+  c.db.insert("webhookDeliveries", {
+    organizationId: org,
+    endpointId,
+    eventId,
+    eventType: "booking.created",
+    payload: "{}",
+    status: "pending",
+    attempts: 0,
+    nextAttemptAt: 0,
+    ...extra,
+  });
+
+const orgDeliveries = (ctx: TestSetup, org: OrgId) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("webhookDeliveries")
+      .withIndex("by_org", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+
+const orgNotifs = (ctx: TestSetup, org: OrgId) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("notifications")
+      .withIndex("by_org_status", (q) => q.eq("organizationId", org))
+      .collect(),
+  );
+
+const approve = (ctx: TestSetup, org: OrgId, bookingId: Id<"bookings">) =>
+  ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
+    organizationId: org,
+    bookingId,
+    to: "approved",
+  });
+
+const pay = (
+  a: TestActor,
+  org: OrgId,
+  bookingId: Id<"bookings">,
+  amountCents: number,
+  mode: "cash" | "bank" | "gcash" | "card" | "other",
+  reference: string,
+) =>
+  a.mutation(api.bookings.mutations.recordPayment, {
+    organizationId: org,
+    bookingId,
+    amountCents,
+    mode,
+    reference,
+  });
+
+const regOcc = (a: TestActor, org: OrgId, occurrenceId: Id<"occurrences">) =>
+  a.mutation(api.events.mutations.registerForOccurrence, {
+    organizationId: org,
+    occurrenceId,
+  });
+
+describe("Phase 6 announcements + notification preferences", () => {
+  test("announcements: staff-only fanout to active seat-holding members, opt-out skip, validation, audit, repeated sends", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Phase 6 Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const dana = await createExtraUser(
+      ctx,
+      "4",
+      "Dana",
+      "delivered+dana@resend.dev",
+    );
+    const sofia = await createExtraUser(
+      ctx,
+      "6",
+      "Sofia",
+      "delivered+sofia@resend.dev",
+    );
+    const eve = await createExtraUser(
+      ctx,
+      "7",
+      "Eve",
+      "delivered+eve@resend.dev",
+    );
+    await addMember(ctx, org, dana.id);
+    await addMember(ctx, org, sofia.id, "staff");
+
+    const { eventTypeId, occurrence } = await createEvent(
+      ctx,
+      org,
+      "announcement-class",
+      { capacity: 3 },
+    );
+    const occId = occurrence._id;
+    await regOcc(ctx.tHarley, org, occId);
+    const danaReg = await regOcc(dana.t, org, occId);
+    await ctx.tMaker.mutation(api.events.mutations.confirmRegistration, {
+      organizationId: org,
+      registrationId: danaReg.registrationId,
+    });
+    const sofiaReg = await regOcc(sofia.t, org, occId);
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
+      organizationId: org,
+      registrationId: sofiaReg.registrationId,
+    });
+    expect((await regOcc(ctx.tMaker, org, occId)).status).toBe("waitlisted");
+    await dana.t.mutation(api.notify.mutations.setMyNotificationPreferences, {
+      organizationId: org,
+      remindersOptOut: false,
+      announcementsOptOut: true,
+    });
+    await ctx.t.run((c) =>
+      c.db.insert("registrations", {
+        organizationId: org,
+        occurrenceId: occId,
+        eventTypeId,
+        participantProfileId: eve.id,
+        status: "registered",
+      }),
+    );
+
+    const sendAnn = (
+      a: TestActor,
+      oId: Id<"occurrences">,
+      t: string,
+      m: string,
+    ) =>
+      a.mutation(api.notify.mutations.sendAnnouncement, {
+        organizationId: org,
+        occurrenceId: oId,
+        title: t,
+        message: m,
+      });
+
+    const title = "  Studio <closed> & update  ";
+    const message = "  Please read: <b>bring</b> tools & masks.  ";
+    const sent = await sendAnn(ctx.tMaker, occId, title, message);
+    expect(sent.recipientCount).toBe(2);
+    const pendingNotifs = await orgNotifs(ctx, org);
+    expect(pendingNotifs).toHaveLength(2);
+    expect(pendingNotifs.every((n) => n.status === "pending")).toBe(true);
+    expect(
+      pendingNotifs.every((n) => n.scheduledFunctionId !== undefined),
+    ).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+
+    const notifs = await orgNotifs(ctx, org);
+    expect(notifs).toHaveLength(2);
+    expect(notifs.map((n) => n.recipientProfileId).sort()).toEqual(
+      [harleyId, sofia.id].sort(),
+    );
+    for (const n of notifs) {
+      expect(n).toMatchObject({
+        organizationId: org,
+        channel: "email",
+        templateKey: "announcement.generic",
+        eventType: "announcement",
+        aggregateType: "occurrence",
+        aggregateId: occId,
+        subject: "Announcement: Studio <closed> & update",
+        body: "Please read: &lt;b&gt;bring&lt;/b&gt; tools &amp; masks.",
+        status: "sent",
+      });
+    }
+    for (const id of [dana.id, eve.id, ctx.makerId]) {
+      expect(notifs.some((n) => n.recipientProfileId === id)).toBe(false);
+    }
+
+    const announcements = await ctx.t.run((c) =>
+      c.db.query("commsAnnouncements").collect(),
+    );
+    expect(announcements).toHaveLength(1);
+    expect(announcements[0]).toMatchObject({
+      organizationId: org,
+      occurrenceId: occId,
+      sentBy: ctx.makerId,
+      title: "Studio <closed> & update",
+      message: "Please read: <b>bring</b> tools & masks.",
+    });
+
+    const sentAudit = (await auditActions(ctx.t, org)).find(
+      (a) => a.action === "announcement.sent",
+    );
+    expect(sentAudit?.targetId).toBe(sent.announcementId);
+    expect(sentAudit?.details).toMatch(/recipients=2/);
+
+    const repeated = await sendAnn(ctx.tMaker, occId, title, message);
+    expect(repeated.announcementId).not.toBe(sent.announcementId);
+    expect(repeated.recipientCount).toBe(2);
+    await flushScheduledFunctions(ctx.t);
+    const afterRepeat = await orgNotifs(ctx, org);
+    expect(afterRepeat).toHaveLength(4);
+    expect(new Set(afterRepeat.map((n) => n.idempotencyKey)).size).toBe(4);
+
+    for (const [badT, badM, rx] of [
+      ["   ", "msg", /title/],
+      ["x".repeat(201), "msg", /title/],
+      ["Title", "   ", /message/],
+      ["Title", "x".repeat(4001), /message/],
+    ] as const) {
+      await throws(sendAnn(ctx.tMaker, occId, badT, badM), rx);
+    }
+    await throws(
+      sendAnn(ctx.tHarley, occId, "Nope", "Nope"),
+      /insufficient-role/,
+    );
+    await throws(sendAnn(ctx.tAera, occId, "Nope", "Nope"), /Not a member/);
+
+    const otherOrg = await createOrg(ctx, "Other Announce Org");
+    const other = await createEvent(ctx, otherOrg, "other-class");
+    await throws(
+      sendAnn(ctx.tMaker, other.occurrence._id, "Cross org", "Nope"),
+      /not found in this organization/,
+    );
+
+    const cancelled = await createEvent(ctx, org, "cancelled-class");
+    const cancOccId = cancelled.occurrence._id;
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
+      organizationId: org,
+      occurrenceId: cancOccId,
+    });
+    await throws(
+      sendAnn(ctx.tMaker, cancOccId, "Cancelled", "Nope"),
+      /Occurrence is cancelled/,
+    );
+
+    const upsertTpl = (subjectTemplate: string) =>
+      ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
+        organizationId: org,
+        key: "announcement.generic",
+        channel: "email",
+        subjectTemplate,
+        bodyTemplate: "{{message}}",
+      });
+    await throws(upsertTpl("{{title}} {{unknown}}"), /unknown placeholder/);
+    await upsertTpl("News: {{title}}");
+    const tpls = await ctx.tMaker.query(
+      api.notify.queries.listNotificationTemplates,
+      { organizationId: org },
+    );
+    expect(
+      tpls.some(
+        (t) => t.key === "announcement.generic" && t.channel === "email",
+      ),
+    ).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("preferences: defaults, upsert, audit, org isolation", async () => {
+    const ctx = await setupUsers();
+    const orgA = await setupOrg(ctx, "Prefs A");
+    const orgB = await createOrg(ctx, "Prefs B");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    await addMember(ctx, orgB, harleyId);
+
+    const getPrefs = (a: TestActor, org: OrgId) =>
+      a.query(api.notify.queries.getMyNotificationPreferences, {
+        organizationId: org,
+      });
+    const setPrefs = (
+      a: TestActor,
+      remindersOptOut: boolean,
+      announcementsOptOut: boolean,
+    ) =>
+      a.mutation(api.notify.mutations.setMyNotificationPreferences, {
+        organizationId: orgA,
+        remindersOptOut,
+        announcementsOptOut,
+      });
+
+    expect(await getPrefs(ctx.tHarley, orgA)).toEqual({
+      remindersOptOut: false,
+      announcementsOptOut: false,
+    });
+    expect(await setPrefs(ctx.tHarley, true, true)).toEqual({
+      remindersOptOut: true,
+      announcementsOptOut: true,
+    });
+    expect(await getPrefs(ctx.tHarley, orgA)).toEqual({
+      remindersOptOut: true,
+      announcementsOptOut: true,
+    });
+    expect(await getPrefs(ctx.tHarley, orgB)).toEqual({
+      remindersOptOut: false,
+      announcementsOptOut: false,
+    });
+
+    await setPrefs(ctx.tHarley, false, true);
+    const rows = await ctx.t.run((c) =>
+      c.db
+        .query("notificationPreferences")
+        .withIndex("by_org_user", (q) =>
+          q.eq("organizationId", orgA).eq("userProfileId", harleyId),
+        )
+        .collect(),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      remindersOptOut: false,
+      announcementsOptOut: true,
+    });
+    const prefAudits = (await auditActions(ctx.t, orgA)).filter(
+      (a) => a.action === "notificationPreferences.updated",
+    );
+    expect(prefAudits).toHaveLength(2);
+    expect(prefAudits[0]?.details).toMatch(
+      /remindersOptOut=true announcementsOptOut=true/,
+    );
+    expect(prefAudits[0]?.targetId).toBe(String(rows[0]?._id));
+    expect(prefAudits[1]?.targetId).toBe(String(rows[0]?._id));
+
+    await throws(getPrefs(ctx.tAera, orgA), /Not a member/);
+    await throws(setPrefs(ctx.tAera, true, true), /Not a member/);
+  });
+
+  test("opt-out enforcement cancels reminder/announcement notifications and reminders before delivery", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx);
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const dana = await createExtraUser(
+      ctx,
+      "4",
+      "Dana",
+      "delivered+dana@resend.dev",
+    );
+    await addMember(ctx, org, dana.id);
+    await ctx.tHarley.mutation(
+      api.notify.mutations.setMyNotificationPreferences,
+      { organizationId: org, remindersOptOut: true, announcementsOptOut: true },
+    );
+
+    const now = Date.now() + 3 * DAY_MS;
+    const enq = (
+      templateKey: string,
+      eventType: string,
+      payload: Record<string, string | number | boolean>,
+      idempotencyKey: string,
+      extra?: { aggregateType: string; aggregateId: string },
+    ) =>
+      ctx.t.run((c) =>
+        enqueueNotification(c, {
+          organizationId: org,
+          recipientProfileId: harleyId,
+          channel: "email",
+          templateKey,
+          eventType,
+          payload,
+          idempotencyKey,
+          now,
+          ...extra,
+        }),
+      );
+
+    const remN = await enq(
+      "reminder.upcoming",
+      "reminder.due",
+      {
+        bookingTitle: "Class",
+        participantName: "Harley",
+        startsAt: new Date(now + HOUR_MS).toISOString(),
+      },
+      "phase6-pref-rem",
+      { aggregateType: "booking", aggregateId: "pref-rem-1" },
+    );
+    const annN = await enq(
+      "announcement.generic",
+      "announcement",
+      { title: "Hello", message: "World" },
+      "phase6-pref-ann",
+    );
+    const normN = await enq(
+      "booking.created",
+      "booking.created",
+      {
+        bookingTitle: "Class",
+        participantName: "Harley",
+        totalCents: 100,
+        kind: "event",
+      },
+      "phase6-pref-book",
+    );
+    const getN = (id: Id<"notifications">) => getDoc(ctx, "notifications", id);
+
+    for (const id of [remN.notificationId, annN.notificationId]) {
+      expect(await getN(id)).toMatchObject({
+        status: "cancelled",
+        lastError: "Recipient opted out",
+      });
+    }
+    expect((await getN(normN.notificationId))?.status).toBe("sent");
+    expect(
+      (await auditActions(ctx.t, org)).filter(
+        (a) => a.action === "notification.cancelledOptOut",
+      ),
+    ).toHaveLength(2);
+
+    const now2 = Date.now() + 4 * DAY_MS;
+    const refTime = now2 + HOUR_MS;
+    const context = JSON.stringify({
+      bookingTitle: "Reminder",
+      participantName: "Someone",
+      startsAt: new Date(refTime).toISOString(),
+    });
+    const reminderIds = await ctx.t.run(async (c) => {
+      const mkRem = async (
+        title: string,
+        participantProfileId: Id<"userProfile">,
+        idempotencyKey: string,
+      ) => {
+        const bookingId = await c.db.insert("bookings", {
+          organizationId: org,
+          kind: "service_job",
+          participantProfileId,
+          title,
+          description: "",
+          notes: "",
+          status: "approved",
+          totalCents: 0,
+          totalPaidCents: 0,
+          stockAllocated: false,
+        });
+        return c.db.insert("reminders", {
+          organizationId: org,
+          recipientProfileId: participantProfileId,
+          aggregateType: "booking",
+          aggregateId: bookingId,
+          reminderKey: "booking.upcoming",
+          referenceTime: refTime,
+          offsetMinutesBefore: 0,
+          fireAt: now2,
+          channel: "email",
+          status: "scheduled",
+          idempotencyKey,
+          context,
+          attempts: 0,
+        });
+      };
+      return {
+        harley: await mkRem("Harley", harleyId, "phase6-rem-harley"),
+        dana: await mkRem("Dana", dana.id, "phase6-rem-dana"),
+      };
+    });
+    expect(
+      await ctx.t.mutation(internal.notify.mutations.fireReminder, {
+        reminderId: reminderIds.harley,
+        now: now2,
+      }),
+    ).toEqual({ status: "cancelled" });
+    expect(
+      await ctx.t.mutation(internal.notify.mutations.fireReminder, {
+        reminderId: reminderIds.dana,
+        now: now2,
+      }),
+    ).toEqual({ status: "dispatched", notificationsCreated: true });
+    expect(await getDoc(ctx, "reminders", reminderIds.harley)).toMatchObject({
+      status: "cancelled",
+      lastError: "Recipient opted out",
+    });
+    expect((await getDoc(ctx, "reminders", reminderIds.dana))?.status).toBe(
+      "dispatched",
+    );
+    expect(
+      (await auditActions(ctx.t, org)).some(
+        (a) =>
+          a.action === "reminder.cancelled" &&
+          a.targetId === reminderIds.harley &&
+          a.details === "Recipient opted out",
+      ),
+    ).toBe(true);
+    await flushScheduledFunctions(ctx.t);
+  });
+});
+
+describe("Phase 6 reporting exports", () => {
+  test("analytics summary + bookings/payments CSV exports: staff-only, org isolation, deterministic, formula-safe", async () => {
+    const { ctx, org, priceBookId, eventTypeId, occurrence } =
+      await setupShopLab("Analytics Lab", "main-event");
+    const dana = await createExtraUser(
+      ctx,
+      "4",
+      "Dana",
+      "delivered+dana@resend.dev",
+    );
+    await addMember(ctx, org, dana.id);
+    const cancelled = await createEvent(ctx, org, "cancelled-event", {
+      priceBookId,
+    });
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
+      organizationId: org,
+      occurrenceId: cancelled.occurrence._id,
+    });
+
+    const b1 = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      '=SUM(A1) "quoted", job',
+    );
+    const b2 = await bookTicket(dana.t, org, eventTypeId, "Second job");
+    await approve(ctx, org, b2);
+    const b2Pay = await pay(ctx.tMaker, org, b2, 6000, "cash", "=1+1,ref");
+    await ctx.tMaker.mutation(api.bookings.mutations.refundPayment, {
+      organizationId: org,
+      paymentId: b2Pay.paymentId,
+      amountCents: 1000,
+    });
+    const b3 = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Paid event",
+      occurrence,
+    );
+    await approve(ctx, org, b3);
+    const b3Pay = await pay(ctx.tMaker, org, b3, 10_000, "bank", "full-1");
+    expect(b3Pay.bookingStatus).toBe("paid");
+
+    await regOcc(dana.t, org, occurrence._id);
+    const makerReg = await regOcc(ctx.tMaker, org, occurrence._id);
+    await ctx.tMaker.mutation(api.events.mutations.cancelRegistration, {
+      organizationId: org,
+      registrationId: makerReg.registrationId,
+    });
+
+    const fb = await createEvent(ctx, org, "feedback-event", { priceBookId });
+    for (const actor of [ctx.tHarley, dana.t]) {
+      const reg = await regOcc(actor, org, fb.occurrence._id);
+      await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
+        organizationId: org,
+        registrationId: reg.registrationId,
+      });
+    }
+    await ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
+      organizationId: org,
+      occurrenceId: fb.occurrence._id,
+    });
+    for (const [actor, rating, comment] of [
+      [ctx.tHarley, 5, "Great"],
+      [dana.t, 4, "Good"],
+    ] as const) {
+      await actor.mutation(api.events.mutations.submitFeedback, {
+        organizationId: org,
+        occurrenceId: fb.occurrence._id,
+        rating,
+        comment,
+      });
+    }
+
+    const summary = (a: TestActor, o: OrgId) =>
+      a.query(api.reporting.queries.getOrgAnalyticsSummary, {
+        organizationId: o,
+      });
+    const bCsv = (a: TestActor, o: OrgId) =>
+      a.query(api.reporting.queries.exportBookingsCsv, { organizationId: o });
+    const pCsv = (a: TestActor, o: OrgId) =>
+      a.query(api.reporting.queries.exportPaymentsCsv, { organizationId: o });
+    const zeros = {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      completed: 0,
+      cancelled: 0,
+      paid: 0,
+      claimed: 0,
+    };
+
+    expect(await summary(ctx.tMaker, org)).toMatchObject({
+      bookingsByStatus: { ...zeros, pending: 1, approved: 1, paid: 1 },
+      totalBookings: 3,
+      totalRevenueCents: 15_000,
+      recordedPaymentsCents: 16_000,
+      refundsCents: 1000,
+      upcomingScheduledOccurrences: 1,
+      activeRegistrations: 4,
+      feedbackCount: 2,
+      averageFeedbackRating: 4.5,
+      notificationsByStatus: {
+        pending: 0,
+        sent: 7,
+        deadLetter: 0,
+        cancelled: 0,
+      },
+      truncated: false,
+    });
+
+    const otherOrg = await createOrg(ctx, "Other Analytics Org");
+    expect(await summary(ctx.tMaker, otherOrg)).toMatchObject({
+      totalBookings: 0,
+      totalRevenueCents: 0,
+      recordedPaymentsCents: 0,
+      refundsCents: 0,
+      upcomingScheduledOccurrences: 0,
+      activeRegistrations: 0,
+      feedbackCount: 0,
+      averageFeedbackRating: null,
+      truncated: false,
+      bookingsByStatus: zeros,
+    });
+
+    const bookingsCsv = await bCsv(ctx.tMaker, org);
+    expect(bookingsCsv.filename).toBe(`bookings-${org}.csv`);
+    expect(bookingsCsv.csv.endsWith("\r\n")).toBe(true);
+    const bLines = bookingsCsv.csv.trimEnd().split("\r\n");
+    expect(bLines).toHaveLength(4);
+    expect(bLines[0]).toBe(
+      "bookingId,title,kind,status,totalCents,totalPaidCents,participantName,createdAt",
+    );
+    expect(bLines[1]).toMatch(
+      new RegExp(
+        `^${b1},"'=SUM\\(A1\\) ""quoted"", job",event,pending,10000,0,Harley,\\d{4}-\\d{2}-\\d{2}T.*Z$`,
+      ),
+    );
+    expect(bLines[2]).toContain(
+      `${b2},Second job,event,approved,10000,5000,Dana,`,
+    );
+    expect(bLines[3]).toContain(
+      `${b3},Paid event,event,paid,10000,10000,Harley,`,
+    );
+    expect((await bCsv(ctx.tMaker, org)).csv).toBe(bookingsCsv.csv);
+    expect((await bCsv(ctx.tMaker, otherOrg)).csv).toBe(
+      "bookingId,title,kind,status,totalCents,totalPaidCents,participantName,createdAt\r\n",
+    );
+
+    const paymentsCsv = await pCsv(ctx.tMaker, org);
+    expect(paymentsCsv.filename).toBe(`payments-${org}.csv`);
+    expect(paymentsCsv.csv.endsWith("\r\n")).toBe(true);
+    const pLines = paymentsCsv.csv.trimEnd().split("\r\n");
+    expect(pLines).toHaveLength(4);
+    expect(pLines[0]).toBe(
+      "paymentId,bookingId,kind,relatedPaymentId,amountCents,mode,reference,status,recordedBy,createdAt",
+    );
+    expect(pLines[1]).toContain(
+      `${b2Pay.paymentId},${b2},payment,,6000,cash,"'=1+1,ref",recorded,`,
+    );
+    expect(pLines[2]).toMatch(
+      new RegExp(
+        `^[^,]+,${b2},refund,${b2Pay.paymentId},1000,cash,"refund:=1\\+1,ref:\\d+:\\d+",recorded,`,
+      ),
+    );
+    expect(pLines[3]).toContain(
+      `${b3Pay.paymentId},${b3},payment,,10000,bank,full-1,recorded,`,
+    );
+    expect((await pCsv(ctx.tMaker, org)).csv).toBe(paymentsCsv.csv);
+    expect((await pCsv(ctx.tMaker, otherOrg)).csv).toBe(
+      "paymentId,bookingId,kind,relatedPaymentId,amountCents,mode,reference,status,recordedBy,createdAt\r\n",
+    );
+
+    for (const [actor, rx] of [
+      [ctx.tHarley, /insufficient-role/],
+      [ctx.tAera, /Not a member/],
+    ] as const) {
+      await throws(summary(actor, org), rx);
+      await throws(bCsv(actor, org), rx);
+      await throws(pCsv(actor, org), rx);
+    }
+  });
+});
+
+describe("Phase 6 webhooks", () => {
+  test("endpoint CRUD: secret returned once, masked/omitted in list, validation, org isolation, audit", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Webhook CRUD Lab");
+    const secret = "phase6-webhook-secret-0123456789";
+
+    const created = await ctx.tMaker.mutation(
+      api.webhooks.mutations.createWebhookEndpoint,
+      {
+        organizationId: org,
+        url: " https://Webhook.Example.COM/hook?b=2&a=1 ",
+        description: "  alerts  ",
+        events: ["payment.recorded", "booking.created"],
+        secret,
+      },
+    );
+    const id1 = created.endpointId;
+    expect(created.secret).toBe(secret);
+    const listed = await listHooks(ctx.tMaker, org);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      _id: id1,
+      url: "https://webhook.example.com/hook?b=2&a=1",
+      description: "alerts",
+      active: true,
+      events: ["booking.created", "payment.recorded"],
+    });
+    expect(listed[0]).not.toHaveProperty("secret");
+    expect(JSON.stringify(listed)).not.toContain(secret);
+    expect(typeof listed[0]?.createdAt).toBe("number");
+
+    const generated = await ctx.tMaker.mutation(
+      api.webhooks.mutations.createWebhookEndpoint,
+      { organizationId: org, url: "https://example.org/hook?token=secret123" },
+    );
+    const id2 = generated.endpointId;
+    expect(generated.secret.length).toBeGreaterThanOrEqual(32);
+    expect(generated.secret).not.toBe(secret);
+    const listedTwo = await listHooks(ctx.tMaker, org);
+    expect(listedTwo).toHaveLength(2);
+    const genDto = listedTwo.find((e) => e._id === id2);
+    expect(genDto).toMatchObject({
+      url: "https://example.org/hook?token=secret123",
+      description: null,
+      active: true,
+      events: ["*"],
+    });
+    expect(genDto).not.toHaveProperty("secret");
+    expect(JSON.stringify(listedTwo)).not.toContain(generated.secret);
+
+    const createdAudit = (await auditActions(ctx.t, org)).find(
+      (a) => a.action === "webhookEndpoint.created",
+    );
+    expect(createdAudit?.targetId).toBe(id1);
+    expect(createdAudit?.details).not.toContain(secret);
+    expect(createdAudit?.details).toContain("https://webhook.example.com/hook");
+    expect(createdAudit?.details).not.toContain("b=2");
+
+    const tryCreate = (args: {
+      url: string;
+      description?: string;
+      events?: string[];
+      secret?: string;
+    }) =>
+      ctx.tMaker.mutation(api.webhooks.mutations.createWebhookEndpoint, {
+        organizationId: org,
+        ...args,
+      });
+
+    for (const [url, rx] of [
+      ["http://example.org/hook", /https/],
+      ["ftp://example.org/hook", /https/],
+      ["https://localhost/hook", /local or private/],
+      ["https://127.0.0.1/hook", /local or private/],
+      ["https://169.254.169.254/latest/meta-data/", /local or private/],
+      ["https://10.0.0.5/hook", /local or private/],
+      ["https://192.168.1.5/hook", /local or private/],
+      ["https://[::1]/hook", /local or private/],
+      ["https://[::ffff:127.0.0.1]/hook", /local or private/],
+      ["https://user:pass@example.org/hook", /credentials/],
+      ["https://example.org/\npath", /control/],
+      ["not a url", /valid https/],
+      [`https://example.org/${"a".repeat(2000)}`, /at most/],
+    ] as const) {
+      await throws(tryCreate({ url }), rx);
+    }
+    await throws(
+      tryCreate({ url: "https://example.org/x", description: "d".repeat(501) }),
+      /description/,
+    );
+    for (const [events, rx] of [
+      [[], /at least one/],
+      [Array.from({ length: 51 }, (_, i) => `e${i}`), /at most 50/],
+      [[""], /events entries/],
+      [["bad event"], /event types/],
+      [["booking.created", "booking.created"], /duplicate webhook event/],
+      [["*", "booking.created"], /only event type/],
+    ] as const) {
+      await throws(
+        tryCreate({ url: "https://example.org/x", events: [...events] }),
+        rx,
+      );
+    }
+    for (const [badSecret, rx] of [
+      ["short", /32-256/],
+      ["a".repeat(31), /32-256/],
+      ["x".repeat(257), /32-256/],
+      ["ab".repeat(16), /entropy/],
+      [`bad\nsecret-${"x".repeat(40)}`, /control/],
+    ] as const) {
+      await throws(
+        tryCreate({ url: "https://example.org/x", secret: badSecret }),
+        rx,
+      );
+    }
+    expect(await listHooks(ctx.tMaker, org)).toHaveLength(2);
+
+    await updHook(ctx.tMaker, org, id1, {
+      url: "https://hooks.example.org/v2",
+      description: "   ",
+      active: false,
+      events: ["booking.created"],
+    });
+    expect(
+      (await listHooks(ctx.tMaker, org)).find((e) => e._id === id1),
+    ).toMatchObject({
+      url: "https://hooks.example.org/v2",
+      description: null,
+      active: false,
+      events: ["booking.created"],
+    });
+    expect(
+      (await auditActions(ctx.t, org)).find(
+        (a) => a.action === "webhookEndpoint.updated",
+      )?.details,
+    ).toBe(
+      "changed=url,description,active,events url=https://hooks.example.org/v2 events=booking.created active=false",
+    );
+    await throws(
+      updHook(ctx.tMaker, org, id1, { url: "http://bad.example.org" }),
+      /https/,
+    );
+
+    const rotated = await ctx.tMaker.mutation(
+      api.webhooks.mutations.rotateWebhookSecret,
+      { organizationId: org, endpointId: id1 },
+    );
+    expect(rotated.endpointId).toBe(id1);
+    expect(rotated.secret.length).toBeGreaterThanOrEqual(32);
+    expect(rotated.secret).not.toBe(secret);
+    expect((await getDoc(ctx, "webhookEndpoints", id1))?.secret).toBe(
+      rotated.secret,
+    );
+    expect(JSON.stringify(await listHooks(ctx.tMaker, org))).not.toContain(
+      rotated.secret,
+    );
+    const rotateAudit = (await auditActions(ctx.t, org)).find(
+      (a) => a.action === "webhookEndpoint.secretRotated",
+    );
+    expect(rotateAudit?.targetId).toBe(id1);
+    expect(rotateAudit?.details).not.toContain(rotated.secret);
+    expect(rotateAudit?.details).not.toContain(secret);
+
+    await throws(listHooks(ctx.tHarley, org), /insufficient-role/);
+    await throws(listHooks(ctx.tAera, org), /Not a member/);
+    await throws(
+      updHook(ctx.tHarley, org, id1, { active: true }),
+      /insufficient-role/,
+    );
+    const otherOrg = await createOrg(ctx, "Other Webhook Org");
+    await throws(
+      updHook(ctx.tMaker, otherOrg, id1, { active: true }),
+      /not found in this organization/,
+    );
+    await throws(
+      delHook(ctx.tMaker, otherOrg, id1),
+      /not found in this organization/,
+    );
+
+    expect(await delHook(ctx.tMaker, org, id2)).toEqual({
+      deleted: true,
+      cascadeScheduled: true,
+    });
+    expect((await listHooks(ctx.tMaker, org)).map((e) => e._id)).toEqual([id1]);
+    const deleteAudit = (await auditActions(ctx.t, org)).find(
+      (a) => a.action === "webhookEndpoint.deleted",
+    );
+    expect(deleteAudit?.targetId).toBe(id2);
+    expect(deleteAudit?.details).not.toContain(generated.secret);
+    expect(deleteAudit?.details).not.toContain("token=secret123");
+    expect(deleteAudit?.details).toContain("https://example.org/hook");
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("outbox fanout to matching endpoints, dedup on replay, signed delivery jobs, statuses and cascade", async () => {
+    const { ctx, org, eventTypeId } = await setupShopLab(
+      "Webhook Fanout Lab",
+      "fanout-event",
+    );
+    const hook = (url: string, sec: string, evs?: string[]) =>
+      mkHook(ctx.tMaker, org, url, sec, evs);
+    const getD = (id: Id<"webhookDeliveries">) =>
+      getDoc(ctx, "webhookDeliveries", id);
+
+    const { endpointId: allId } = await hook(
+      "https://example.org/all",
+      "all-secret-0123456789abcdefghijkl",
+    );
+    const { endpointId: matchId } = await hook(
+      "https://example.org/match",
+      "match-secret-0123456789abcdefghijk",
+      ["booking.created"],
+    );
+    const { endpointId: otherId } = await hook(
+      "https://example.org/payment",
+      "payment-secret-0123456789abcdefghij",
+      ["payment.recorded"],
+    );
+    const { endpointId: inactiveId } = await hook(
+      "https://example.org/inactive",
+      "inactive-secret-0123456789abcdefgh",
+    );
+    await updHook(ctx.tMaker, org, inactiveId, { active: false });
+    const otherOrg = await createOrg(ctx, "Other Fanout Org");
+    const { endpointId: otherOrgEpId } = await mkHook(
+      ctx.tMaker,
+      otherOrg,
+      "https://example.org/other-org",
+      "other-org-secret-0123456789abcdefgh",
+    );
+
+    const bId = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Fanout booking",
+    );
+    await flushScheduledFunctions(ctx.t);
+    const expectedEventId = `booking-created:${bId}`;
+    const bookingPayload = JSON.stringify({
+      bookingId: bId,
+      kind: "event",
+      totalCents: 10_000,
+      registrationStatus: null,
+    });
+
+    const afterCreate = await orgDeliveries(ctx, org);
+    expect(afterCreate).toHaveLength(2);
+    expect(afterCreate.map((d) => d.endpointId).sort()).toEqual(
+      [allId, matchId].sort(),
+    );
+    for (const d of afterCreate) {
+      expect(d).toMatchObject({
+        organizationId: org,
+        eventId: expectedEventId,
+        eventType: "booking.created",
+        payload: bookingPayload,
+        status: "pending",
+        attempts: 0,
+      });
+    }
+    expect(
+      afterCreate.some(
+        (d) => d.endpointId === inactiveId || d.endpointId === otherId,
+      ),
+    ).toBe(false);
+    expect(await orgDeliveries(ctx, otherOrg)).toHaveLength(0);
+
+    // Re-running the effect is idempotent: no duplicate webhook deliveries.
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId: bId,
+    });
+    expect(await orgDeliveries(ctx, org)).toHaveLength(2);
+
+    await pay(ctx.tMaker, org, bId, 5000, "cash", "wh-pay-1");
+    await flushScheduledFunctions(ctx.t);
+    const allDelivs = await orgDeliveries(ctx, org);
+    expect(allDelivs).toHaveLength(4);
+    expect(allDelivs.filter((d) => d.endpointId === allId)).toHaveLength(2);
+    expect(allDelivs.filter((d) => d.endpointId === matchId)).toHaveLength(1);
+    expect(allDelivs.filter((d) => d.endpointId === otherId)).toHaveLength(1);
+
+    const listDeliv = (
+      a: TestActor,
+      extra?: { endpointId?: Id<"webhookEndpoints">; limit?: number },
+    ) =>
+      a.query(api.webhooks.queries.listWebhookDeliveries, {
+        organizationId: org,
+        ...extra,
+      });
+    const listedDelivs = await listDeliv(ctx.tMaker);
+    expect(listedDelivs).toHaveLength(4);
+    for (const row of listedDelivs) {
+      expect(row).not.toHaveProperty("payload");
+      expect(row).not.toHaveProperty("secret");
+    }
+    const matchDelivs = await listDeliv(ctx.tMaker, { endpointId: matchId });
+    expect(matchDelivs).toHaveLength(1);
+    expect(matchDelivs[0]).toMatchObject({
+      endpointId: matchId,
+      eventType: "booking.created",
+      status: "pending",
+    });
+    await throws(
+      listDeliv(ctx.tMaker, { endpointId: otherOrgEpId }),
+      /not found in this organization/,
+    );
+    await throws(listDeliv(ctx.tHarley), /insufficient-role/);
+    await throws(listDeliv(ctx.tAera), /Not a member/);
+    await throws(listDeliv(ctx.tMaker, { limit: 0 }), /limit/);
+
+    const matchBooking = allDelivs.find(
+      (d) => d.endpointId === matchId && d.eventType === "booking.created",
+    );
+    const allBooking = allDelivs.find(
+      (d) => d.endpointId === allId && d.eventType === "booking.created",
+    );
+    const allPayment = allDelivs.find(
+      (d) => d.endpointId === allId && d.eventType === "payment.recorded",
+    );
+    if (!matchBooking || !allBooking || !allPayment) {
+      throw new Error("fanout delivery rows missing");
+    }
+
+    const calls: Array<{
+      url: string;
+      method?: string;
+      headers: Headers;
+      body: string;
+      redirect?: RequestRedirect;
+      signal?: AbortSignal | null;
+    }> = [];
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      const url = typeof input === "string" ? input : String(input);
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method,
+        headers,
+        body: String(init?.body ?? ""),
+        redirect: init?.redirect,
+        signal: init?.signal ?? null,
+      });
+      const ok = url.includes("/match");
+      return new Response(null, { status: ok ? 200 : 500 });
+    });
+    try {
+      await runWebhookJob(ctx, matchBooking._id);
+      expect(calls).toHaveLength(1);
+      const call = calls[0];
+      if (!call) throw new Error("missing captured webhook call");
+      expect(call.method).toBe("POST");
+      expect(call.redirect).toBe("manual");
+      expect(call.signal).toBeInstanceOf(AbortSignal);
+      expect(call.headers.get("content-type")).toBe("application/json");
+      expect(call.headers.get("x-fablab-event")).toBe("booking.created");
+      const envelope = JSON.parse(call.body) as {
+        eventType: string;
+        eventId: string;
+        deliveryId: string;
+        data: unknown;
+      };
+      expect(envelope).toMatchObject({
+        eventType: "booking.created",
+        eventId: expectedEventId,
+        data: JSON.parse(bookingPayload),
+      });
+      expect(envelope.deliveryId).toBe(matchBooking._id);
+      expect(call.headers.get("x-fablab-event-id")).toBe(envelope.eventId);
+      expect(call.headers.get("x-fablab-delivery")).toBe(envelope.deliveryId);
+      const secret = "match-secret-0123456789abcdefghijk";
+      const signature = call.headers.get("x-fablab-signature") ?? "";
+      const timestamp = Number(/^t=(\d+),/.exec(signature)?.[1]);
+      expect(signature).toBe(
+        await signWebhookPayload(secret, timestamp, call.body),
+      );
+      await expect(
+        verifyWebhookSignature(secret, signature, call.body, {
+          nowSeconds: timestamp,
+        }),
+      ).resolves.toBe(true);
+
+      await runWebhookAttempt(ctx, allBooking._id);
+      expect(await getD(allBooking._id)).toMatchObject({
+        status: "failed",
+        attempts: 1,
+        lastError: "HTTP 500",
+      });
+      await runWebhookJob(ctx, allPayment._id);
+      expect(await getD(allPayment._id)).toMatchObject({
+        status: "deadLetter",
+        attempts: 1,
+      });
+      expect(await getD(matchBooking._id)).toMatchObject({
+        status: "delivered",
+        attempts: 1,
+      });
+      const audit = await auditActions(ctx.t, org);
+      for (const action of [
+        "webhookDelivery.delivered",
+        "webhookDelivery.failed",
+        "webhookDelivery.deadLettered",
+      ]) {
+        expect(audit.some((a) => a.action === action)).toBe(true);
+      }
+    } finally {
+      setWebhookDeliveryFetchForTests(null);
+    }
+
+    expect(await delHook(ctx.tMaker, org, allId)).toEqual({
+      deleted: true,
+      cascadeScheduled: true,
+    });
+    expect(await getDoc(ctx, "webhookEndpoints", allId)).toBeNull();
+    await flushScheduledFunctions(ctx.t);
+    const afterCascade = await orgDeliveries(ctx, org);
+    expect(afterCascade).toHaveLength(2);
+    expect(afterCascade.some((d) => d.endpointId === allId)).toBe(false);
+  });
+});
+
+describe("Phase 6 authz wrappers and guards", () => {
+  test("all new endpoints reject anonymous, non-member, suspended actors; member blocked from staff endpoints", async () => {
+    const { ctx, org, occurrence } = await setupShopLab(
+      "Authz Phase 6",
+      "authz-event",
+    );
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const { endpointId: epId } = await mkHook(
+      ctx.tMaker,
+      org,
+      "https://example.org/authz",
+      "authz-secret-0123456789abcdefghijkl",
+    );
+    const o = { organizationId: org };
+    const epArg = { ...o, endpointId: epId };
+    const annArg = {
+      ...o,
+      occurrenceId: occurrence._id,
+      title: "Hi",
+      message: "Body",
+    };
+    const hookArg = {
+      ...o,
+      url: "https://example.org/new",
+      secret: "new-secret-0123456789abcdefghijklmno",
+    };
+    const updArg = { ...epArg, active: false };
+    const prefArg = { ...o, remindersOptOut: true, announcementsOptOut: false };
+    const staffCalls = (a: Actor) => [
+      () => a.mutation(api.notify.mutations.sendAnnouncement, annArg),
+      () => a.query(api.reporting.queries.getOrgAnalyticsSummary, o),
+      () => a.query(api.reporting.queries.exportBookingsCsv, o),
+      () => a.query(api.reporting.queries.exportPaymentsCsv, o),
+      () => a.mutation(api.webhooks.mutations.createWebhookEndpoint, hookArg),
+      () => a.query(api.webhooks.queries.listWebhookEndpoints, o),
+      () => a.mutation(api.webhooks.mutations.updateWebhookEndpoint, updArg),
+      () => a.mutation(api.webhooks.mutations.rotateWebhookSecret, epArg),
+      () => a.mutation(api.webhooks.mutations.deleteWebhookEndpoint, epArg),
+      () => a.query(api.webhooks.queries.listWebhookDeliveries, o),
+    ];
+    const memberCalls = (a: Actor) => [
+      () => a.query(api.notify.queries.getMyNotificationPreferences, o),
+      () =>
+        a.mutation(api.notify.mutations.setMyNotificationPreferences, prefArg),
+    ];
+
+    for (const c of [...staffCalls(ctx.t), ...memberCalls(ctx.t)]) {
+      await throws(c(), /Unauthenticated/);
+    }
+    for (const c of [...staffCalls(ctx.tAera), ...memberCalls(ctx.tAera)]) {
+      await throws(c(), /Not a member/);
+    }
+    for (const c of staffCalls(ctx.tHarley))
+      await throws(c(), /insufficient-role/);
+    for (const profileId of [harleyId, ctx.makerId]) {
+      await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
+        profileId,
+        suspended: true,
+        reason: "phase6 authz test",
+      });
+    }
+    for (const c of staffCalls(ctx.tMaker)) await throws(c(), /suspended/);
+    for (const c of memberCalls(ctx.tHarley)) await throws(c(), /suspended/);
+  });
+
+  test("webhooks.manage is owner/admin only: staff denied, admin allowed", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Webhook Policy Lab");
+    const staff = await createExtraUser(
+      ctx,
+      "8",
+      "Staffer",
+      "delivered+staffer@resend.dev",
+    );
+    const admin = await createExtraUser(
+      ctx,
+      "9",
+      "Admin",
+      "delivered+admin@resend.dev",
+    );
+    await addMember(ctx, org, staff.id, "staff");
+    await addMember(ctx, org, admin.id, "admin");
+    const ep = await mkHook(
+      ctx.tMaker,
+      org,
+      "https://example.org/policy-hook",
+      "policy-secret-0123456789abcdefghijkl",
+    );
+    const o = { organizationId: org };
+    const epArg = { ...o, endpointId: ep.endpointId };
+    for (const c of [
+      () => listHooks(staff.t, org),
+      () =>
+        mkHook(
+          staff.t,
+          org,
+          "https://example.org/staffer",
+          "staffer-secret-0123456789abcdefghijklm",
+        ),
+      () => updHook(staff.t, org, ep.endpointId, { active: false }),
+      () => staff.t.mutation(api.webhooks.mutations.rotateWebhookSecret, epArg),
+      () => staff.t.query(api.webhooks.queries.listWebhookDeliveries, o),
+      () => delHook(staff.t, org, ep.endpointId),
+    ]) {
+      await throws(c(), /insufficient-role/);
+    }
+    expect((await listHooks(admin.t, org)).map((e) => e._id)).toEqual([
+      ep.endpointId,
+    ]);
+    const adminRotated = await admin.t.mutation(
+      api.webhooks.mutations.rotateWebhookSecret,
+      epArg,
+    );
+    expect(adminRotated.secret.length).toBeGreaterThanOrEqual(32);
+    expect(adminRotated.secret).not.toBe(ep.secret);
+    await flushScheduledFunctions(ctx.t);
+  });
+});
+
+describe("Phase 6 review regression fixes", () => {
+  test("payment replay is idempotent after confirm and auto-paid; conflicting amount/booking throws", async () => {
+    const { ctx, org, eventTypeId } = await setupShopLab(
+      "Payment Replay Lab",
+      "replay-event",
+    );
+    const countPay = (bId: Id<"bookings">) =>
+      ctx.t.run((c) =>
+        c.db
+          .query("payments")
+          .withIndex("by_booking", (q) => q.eq("bookingId", bId))
+          .collect(),
+      );
+
+    const b1 = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Replay after confirm",
+    );
+    const first = await pay(
+      ctx.tHarley,
+      org,
+      b1,
+      4000,
+      "gcash",
+      "replay-confirm-1",
+    );
+    expect(first.paymentStatus).toBe("unverified");
+    expect(
+      (
+        await ctx.tMaker.mutation(api.bookings.mutations.confirmPayment, {
+          organizationId: org,
+          paymentId: first.paymentId,
+        })
+      ).totalPaidCents,
+    ).toBe(4000);
+    await expect(
+      pay(ctx.tHarley, org, b1, 4000, "gcash", "replay-confirm-1"),
+    ).resolves.toMatchObject({
+      paymentId: first.paymentId,
+      paymentStatus: "recorded",
+      deduplicated: true,
+    });
+    expect(await countPay(b1)).toHaveLength(1);
+
+    const b2 = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Replay after paid",
+    );
+    await approve(ctx, org, b2);
+    const paid = await pay(
+      ctx.tMaker,
+      org,
+      b2,
+      10_000,
+      "cash",
+      "replay-paid-1",
+    );
+    expect(paid.bookingStatus).toBe("paid");
+    expect(
+      await pay(ctx.tMaker, org, b2, 10_000, "cash", "replay-paid-1"),
+    ).toMatchObject({
+      paymentId: paid.paymentId,
+      totalPaidCents: 10_000,
+      bookingStatus: "paid",
+      paymentStatus: "recorded",
+      deduplicated: true,
+    });
+    expect(await countPay(b2)).toHaveLength(1);
+
+    await throws(
+      pay(ctx.tMaker, org, b2, 5000, "cash", "replay-paid-1"),
+      /Duplicate payment reference/,
+    );
+    const b3 = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Replay conflict booking",
+    );
+    await throws(
+      pay(ctx.tMaker, org, b3, 10_000, "cash", "replay-paid-1"),
+      /Duplicate payment reference/,
+    );
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("occurrence cancel and event-type archive cancel queued announcement notifications", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Occurrence Notify Lab");
+    const current = wallPartsAt(Date.now(), "Asia/Manila");
+    const currentMinute = current.hour * 60 + current.minute;
+    await ctx.tMaker.mutation(api.notify.mutations.upsertNotificationSettings, {
+      organizationId: org,
+      quietHoursEnabled: true,
+      quietHoursStartMinute: (currentMinute + 1440 - 60) % 1440,
+      quietHoursEndMinute: (currentMinute + 60) % 1440,
+      reminderOffsetsMinutes: [60],
+    });
+
+    const verifyCancel = async (
+      slug: string,
+      title: string,
+      triggerCancel: (
+        ev: Awaited<ReturnType<typeof createEvent>>,
+      ) => Promise<unknown>,
+      checkNoDeliveries = false,
+    ) => {
+      const ev = await createEvent(ctx, org, slug);
+      const occId = ev.occurrence._id;
+      await regOcc(ctx.tHarley, org, occId);
+      const sent = await ctx.tMaker.mutation(
+        api.notify.mutations.sendAnnouncement,
+        {
+          organizationId: org,
+          occurrenceId: occId,
+          title,
+          message: "Body",
+        },
+      );
+      expect(sent.recipientCount).toBe(1);
+      const notif = await ctx.t.run(
+        async (c) =>
+          (
+            await c.db
+              .query("notifications")
+              .withIndex("by_org_aggregate", (q) =>
+                q
+                  .eq("organizationId", org)
+                  .eq("aggregateType", "occurrence")
+                  .eq("aggregateId", occId),
+              )
+              .collect()
+          )[0],
+      );
+      if (!notif) throw new Error("announcement notification missing");
+      expect(notif.status).toBe("pending");
+      await triggerCancel(ev);
+      expect(await getDoc(ctx, "notifications", notif._id)).toMatchObject({
+        status: "cancelled",
+        lastError: "Aggregate cancelled",
+        ...(checkNoDeliveries ? { attempts: 0 } : {}),
+      });
+    };
+
+    await verifyCancel(
+      "cancel-ann",
+      "Cancel me",
+      (ev) =>
+        ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
+          organizationId: org,
+          occurrenceId: ev.occurrence._id,
+        }),
+      true,
+    );
+    await verifyCancel("archive-ann", "Archive me", (ev) =>
+      ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
+        organizationId: org,
+        eventTypeId: ev.eventTypeId,
+      }),
+    );
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("announcements reject control chars, allow newline/tab, skip suspended members, cap recipients", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Announcement Bounds Lab");
+    const harleyId = await profileIdBySubject(ctx.t, "1");
+    const dana = await createExtraUser(
+      ctx,
+      "11",
+      "Dana",
+      "delivered+dana-bounds@resend.dev",
+    );
+    await addMember(ctx, org, dana.id);
+    const ev = await createEvent(ctx, org, "ann-bounds");
+    for (const actor of [ctx.tHarley, dana.t])
+      await regOcc(actor, org, ev.occurrence._id);
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
+      profileId: dana.id,
+      suspended: true,
+      reason: "announcement regression test",
+    });
+
+    const send = (
+      occurrenceId: Id<"occurrences">,
+      title: string,
+      message: string,
+    ) =>
+      ctx.tMaker.mutation(api.notify.mutations.sendAnnouncement, {
+        organizationId: org,
+        occurrenceId,
+        title,
+        message,
+      });
+
+    for (const [title, message] of [
+      ["Bad\u0000Title", "Body"],
+      ["Title", "Line\rBreak"],
+    ] as const) {
+      await throws(send(ev.occurrence._id, title, message), /control/);
+    }
+
+    expect(
+      (await send(ev.occurrence._id, "Line1\nLine2\tTab", "Hello\nWorld\tTab"))
+        .recipientCount,
+    ).toBe(1);
+    const notifs = await orgNotifs(ctx, org);
+    expect(notifs).toHaveLength(1);
+    expect(notifs[0]?.recipientProfileId).toBe(harleyId);
+    expect(notifs.some((n) => n.recipientProfileId === dana.id)).toBe(false);
+
+    const evCap = await createEvent(ctx, org, "ann-cap", { capacity: 600 });
+    await ctx.t.run(async (c) => {
+      for (let i = 0; i < 501; i++) {
+        await c.db.insert("registrations", {
+          organizationId: org,
+          occurrenceId: evCap.occurrence._id,
+          eventTypeId: evCap.eventTypeId,
+          participantProfileId: harleyId,
+          status: "registered",
+        });
+      }
+    });
+    await throws(
+      send(evCap.occurrence._id, "Too many", "Body"),
+      /too many recipients for a single announcement/,
+    );
+    expect(
+      (await ctx.t.run((c) => c.db.query("commsAnnouncements").collect())).some(
+        (a) => a.occurrenceId === evCap.occurrence._id,
+      ),
+    ).toBe(false);
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("webhook delivery revalidates endpoint URL, rejects redirects, and records timeout errors", async () => {
+    const { ctx, org, eventTypeId } = await setupShopLab(
+      "Delivery Safety Lab",
+      "delivery-safe",
+    );
+    const { endpointId: epId } = await mkHook(
+      ctx.tMaker,
+      org,
+      "https://example.org/safe",
+      "delivery-secret-0123456789abcdefghij",
+      ["booking.created"],
+    );
+    await bookTicket(ctx.tHarley, org, eventTypeId, "Safety booking");
+    const eventNow = Date.now() + 60_000;
+    await flushScheduledFunctions(ctx.t);
+    const dId = (await orgDeliveries(ctx, org))[0]?._id;
+    if (!dId) throw new Error("delivery missing");
+    const getD = () => getDoc(ctx, "webhookDeliveries", dId);
+    const resetPending = () =>
+      patchDoc(ctx, "webhookDeliveries", dId, {
+        status: "pending",
+        attempts: 0,
+        nextAttemptAt: eventNow,
+        leaseUntil: undefined,
+        lastError: undefined,
+      });
+
+    const calls: Array<{
+      url: string;
+      redirect?: RequestRedirect;
+      signal?: AbortSignal | null;
+    }> = [];
+    let scenario: "redirect" | "timeout" = "redirect";
+    setWebhookDeliveryFetchForTests(async (input, init) => {
+      calls.push({
+        url: String(input),
+        redirect: init?.redirect,
+        signal: init?.signal ?? null,
+      });
+      if (scenario === "timeout") {
+        const err = new Error("The operation was aborted due to timeout");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return new Response(null, { status: 302 });
+    });
+    try {
+      await patchDoc(ctx, "webhookEndpoints", epId, {
+        url: "http://127.0.0.1/hook",
+      });
+      await runWebhookAttempt(ctx, dId);
+      expect(calls).toHaveLength(0);
+      expect(await getD()).toMatchObject({
+        status: "failed",
+        attempts: 1,
+        lastError: expect.stringMatching(/Invalid webhook URL/),
+      });
+
+      await patchDoc(ctx, "webhookEndpoints", epId, {
+        url: "https://example.org/redirect",
+      });
+      await resetPending();
+      await runWebhookAttempt(ctx, dId);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.redirect).toBe("manual");
+      expect(calls[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect((await getD())?.lastError).toMatch(
+        /Redirect not allowed \(HTTP 302\)/,
+      );
+
+      scenario = "timeout";
+      await resetPending();
+      await runWebhookAttempt(ctx, dId);
+      expect((await getD())?.lastError).toMatch(/TimeoutError|timeout/i);
+    } finally {
+      setWebhookDeliveryFetchForTests(null);
+      setWebhookDeliveryTimeoutForTests(null);
+    }
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("webhook endpoint delete cascades >100 deliveries via scheduled batches", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Batch Delete Lab");
+    const { endpointId: epId } = await mkHook(
+      ctx.tMaker,
+      org,
+      "https://example.org/batch",
+      "batch-secret-0123456789abcdefghijkl",
+    );
+    await ctx.t.run(async (c) => {
+      for (let i = 0; i < 150; i++)
+        await mkDelivery(c, org, epId, `batch-${i}`);
+    });
+    expect(await delHook(ctx.tMaker, org, epId)).toEqual({
+      deleted: true,
+      cascadeScheduled: true,
+    });
+    expect(await getDoc(ctx, "webhookEndpoints", epId)).toBeNull();
+    const remaining = () =>
+      ctx.t.run((c) =>
+        c.db
+          .query("webhookDeliveries")
+          .withIndex("by_endpoint", (q) => q.eq("endpointId", epId))
+          .collect(),
+      );
+    expect((await remaining()).length).toBe(150);
+    await flushScheduledFunctions(ctx.t);
+    expect((await remaining()).length).toBe(0);
+  });
+
+  test("fully-paid pending event booking auto-transitions to paid on approval", async () => {
+    const { ctx, org, eventTypeId } = await setupShopLab(
+      "Auto Paid Approval Lab",
+      "prepaid-event",
+    );
+    const bId = await bookTicket(
+      ctx.tHarley,
+      org,
+      eventTypeId,
+      "Prepaid booking",
+    );
+    expect(
+      await pay(ctx.tMaker, org, bId, 10_000, "cash", "prepaid-1"),
+    ).toMatchObject({
+      totalPaidCents: 10_000,
+      bookingStatus: "pending",
+      paymentStatus: "recorded",
+    });
+    expect(await approve(ctx, org, bId)).toMatchObject({
+      from: "pending",
+      to: "paid",
+    });
+    expect(await getDoc(ctx, "bookings", bId)).toMatchObject({
+      status: "paid",
+      totalPaidCents: 10_000,
+    });
+    await flushScheduledFunctions(ctx.t);
+  });
+
+  test("setMyNotificationPreferences is rate limited", async () => {
+    const ctx = await setupUsers();
+    const org = await setupOrg(ctx, "Rate Limit Lab");
+    const setPref = (remindersOptOut: boolean, announcementsOptOut: boolean) =>
+      ctx.tHarley.mutation(api.notify.mutations.setMyNotificationPreferences, {
+        organizationId: org,
+        remindersOptOut,
+        announcementsOptOut,
+      });
+    for (let i = 0; i < 10; i++) await setPref(i % 2 === 0, false);
+    await throws(setPref(true, true), /rate|too many|limit/i);
+    await flushScheduledFunctions(ctx.t);
+  });
+});

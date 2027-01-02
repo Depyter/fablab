@@ -1,0 +1,75 @@
+name: Verify
+
+on:
+  # Pushes to main are verified via workflow_call from deploy.yml so we do
+  # not run the same suite twice on main.
+  push:
+    branches-ignore:
+      - main
+  # Keep pull_request active for forks, dependabot, and non-main PRs that
+  # preview.yml does not gate. Same-repo non-dependabot PRs to main are also
+  # gated by preview.yml via workflow_call; we avoid gating on github.workflow
+  # name matching so branch protection checks never silently skip on rename.
+  pull_request:
+  # Reusable release gate for deploy.yml / preview.yml. No inputs or secrets
+  # are required: the steps below need only a checkout.
+  # Permission note: a reusable workflow's GITHUB_TOKEN cannot exceed the
+  # permissions granted by the caller. The deploy/preview callers grant
+  # `contents: read` (preview also grants `pull-requests: write` for its own
+  # deploy job), which is all this workflow needs.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    # Pinned runner reduces host drift, but runner tzdata still floats with
+    # GitHub runner updates; full tzdata pinning would require a container
+    # image digest (residual).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bun/install/cache
+          key: ${{ runner.os }}-verify-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-verify-
+            ${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Verify endpoints
+        run: bun run verify:endpoints
+
+      - name: Lint and format checks
+        run: bun run check
+
+      - name: Dependency security audit
+        run: bun run audit
+
+      - name: Test suite
+        run: bun run test:once
+
+      - name: Build
+        run: bun run build

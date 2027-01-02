@@ -1,0 +1,251 @@
+import { ConvexError } from "convex/values";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+
+type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
+type PaymentLedgerRow = Pick<
+  Doc<"payments">,
+  "status" | "kind" | "amountCents"
+>;
+
+export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
+
+export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
+
+export function resolvePaymentScanLimit(limit: number | undefined): number {
+  const resolved = limit ?? DEFAULT_PAYMENT_SCAN_LIMIT;
+  if (!Number.isSafeInteger(resolved) || resolved < 1) {
+    throw new ConvexError("limit must be a positive integer");
+  }
+  if (resolved > MAX_PAYMENT_SCAN_LIMIT) {
+    throw new ConvexError(`limit must be at most ${MAX_PAYMENT_SCAN_LIMIT}`);
+  }
+  return resolved;
+}
+
+export function sumRecordedPayments(
+  payments: ReadonlyArray<PaymentLedgerRow>,
+): number {
+  return payments.reduce((sum, p) => {
+    if (p.status !== "recorded") return sum;
+    return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
+  }, 0);
+}
+
+export function sumCommittedPayments(
+  payments: ReadonlyArray<PaymentLedgerRow>,
+): number {
+  return payments.reduce((sum, p) => {
+    if (p.status === "void") return sum;
+    return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
+  }, 0);
+}
+
+function assertLedgerAmountCents(value: number, label: string): bigint {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new ConvexError(
+      `${label} must be a non-negative safe integer amount of minor units`,
+    );
+  }
+  return BigInt(value);
+}
+
+function bigintToSafeCents(value: bigint, label: string): number {
+  if (
+    value > BigInt(Number.MAX_SAFE_INTEGER) ||
+    value < BigInt(Number.MIN_SAFE_INTEGER)
+  ) {
+    throw new ConvexError(`${label} exceeds safe integer range`);
+  }
+  return Number(value);
+}
+
+export interface StreamPaymentsByBookingArgs {
+  bookingId: Id<"bookings">;
+  /** When provided, only rows in this organization reach the visitor. */
+  organizationId?: Id<"organizations">;
+}
+
+export async function streamPaymentsByBooking(
+  ctx: DbCtx,
+  args: StreamPaymentsByBookingArgs,
+  visit: (row: Doc<"payments">) => boolean | undefined,
+): Promise<void> {
+  for await (const row of ctx.db
+    .query("payments")
+    .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+    .order("asc")) {
+    if (
+      args.organizationId !== undefined &&
+      row.organizationId !== args.organizationId
+    ) {
+      continue;
+    }
+    if (visit(row) === false) return;
+  }
+}
+
+async function sumBookingLedger(
+  ctx: DbCtx,
+  args: StreamPaymentsByBookingArgs,
+  include: (row: Doc<"payments">) => boolean,
+  label: string,
+): Promise<number> {
+  let payments = 0n;
+  let refunds = 0n;
+  await streamPaymentsByBooking(ctx, args, (row) => {
+    if (!include(row)) return;
+    const amount = assertLedgerAmountCents(row.amountCents, "amountCents");
+    if (row.kind === "payment") payments += amount;
+    else refunds += amount;
+  });
+  return bigintToSafeCents(payments - refunds, label);
+}
+
+export async function sumRecordedPaymentsByBooking(
+  ctx: DbCtx,
+  args: StreamPaymentsByBookingArgs,
+): Promise<number> {
+  return await sumBookingLedger(
+    ctx,
+    args,
+    (row) => row.status === "recorded",
+    "Recorded payment total",
+  );
+}
+
+export async function sumCommittedPaymentsByBooking(
+  ctx: DbCtx,
+  args: StreamPaymentsByBookingArgs,
+): Promise<number> {
+  return await sumBookingLedger(
+    ctx,
+    args,
+    (row) => row.status !== "void",
+    "Committed payment total",
+  );
+}
+
+export interface BookingPaymentLedgerScan {
+  recordedCents: number;
+  committedCents: number;
+  latestRecordedPayment: Doc<"payments"> | null;
+}
+
+export async function scanBookingPaymentLedger(
+  ctx: DbCtx,
+  args: StreamPaymentsByBookingArgs,
+): Promise<BookingPaymentLedgerScan> {
+  let recordedPayments = 0n;
+  let recordedRefunds = 0n;
+  let committedPayments = 0n;
+  let committedRefunds = 0n;
+  let latestRecordedPayment: Doc<"payments"> | null = null;
+  await streamPaymentsByBooking(ctx, args, (row) => {
+    if (row.status === "void") return;
+    const amount = assertLedgerAmountCents(row.amountCents, "amountCents");
+    if (row.kind === "payment") {
+      committedPayments += amount;
+      if (row.status === "recorded") {
+        recordedPayments += amount;
+        latestRecordedPayment = row;
+      }
+    } else {
+      committedRefunds += amount;
+      if (row.status === "recorded") recordedRefunds += amount;
+    }
+  });
+  return {
+    recordedCents: bigintToSafeCents(
+      recordedPayments - recordedRefunds,
+      "Recorded payment total",
+    ),
+    committedCents: bigintToSafeCents(
+      committedPayments - committedRefunds,
+      "Committed payment total",
+    ),
+    latestRecordedPayment,
+  };
+}
+
+export interface BookingRefundGuardScan {
+  alreadyRefundedCents: number;
+  recordedRefundCount: number;
+  recordedRefundAmounts: ReadonlySet<number>;
+  hasPartialCandidate: boolean;
+  partialCandidateCount: number;
+  partialReplayMatch: Doc<"payments"> | null;
+}
+
+export async function scanBookingRefundGuard(
+  ctx: DbCtx,
+  args: {
+    bookingId: Id<"bookings">;
+    organizationId?: Id<"organizations">;
+    paymentId: Id<"payments">;
+    mode: Doc<"payments">["mode"];
+    explicitReference?: string;
+    clientDerivedReference?: string;
+    expectedAmountCents?: number;
+  },
+): Promise<BookingRefundGuardScan> {
+  let alreadyRefunded = 0n;
+  let recordedRefundCount = 0;
+  const recordedRefundAmounts = new Set<number>();
+  let hasPartialCandidate = false;
+  let partialCandidateCount = 0;
+  let partialReplayMatch: Doc<"payments"> | null = null;
+  await streamPaymentsByBooking(
+    ctx,
+    {
+      bookingId: args.bookingId,
+      ...(args.organizationId !== undefined
+        ? { organizationId: args.organizationId }
+        : {}),
+    },
+    (row) => {
+      if (row.kind !== "refund" || row.status !== "recorded") return;
+      const isForPayment = row.relatedPaymentId === args.paymentId;
+      if (isForPayment) {
+        alreadyRefunded += assertLedgerAmountCents(
+          row.amountCents,
+          "amountCents",
+        );
+        recordedRefundCount += 1;
+        recordedRefundAmounts.add(row.amountCents);
+      }
+      if (row.mode !== args.mode) return;
+      const isPartialCandidate =
+        (args.clientDerivedReference !== undefined &&
+          (row.reference === args.clientDerivedReference ||
+            row.reference.endsWith(`::${args.clientDerivedReference}`))) ||
+        (args.explicitReference !== undefined &&
+          row.reference.startsWith(
+            `${args.explicitReference}::refund-request:`,
+          ));
+      if (!isPartialCandidate) return;
+      hasPartialCandidate = true;
+      partialCandidateCount += 1;
+      if (
+        partialReplayMatch === null &&
+        isForPayment &&
+        (args.expectedAmountCents === undefined ||
+          row.amountCents === args.expectedAmountCents)
+      ) {
+        partialReplayMatch = row;
+      }
+    },
+  );
+  return {
+    alreadyRefundedCents: bigintToSafeCents(
+      alreadyRefunded,
+      "Recorded refunds",
+    ),
+    recordedRefundCount,
+    recordedRefundAmounts,
+    hasPartialCandidate,
+    partialCandidateCount,
+    partialReplayMatch,
+  };
+}

@@ -1,12 +1,23 @@
+// Daily retention purges.
 import { cronJobs } from "convex/server";
 import { internal } from "./_generated/api";
 
 const crons = cronJobs();
+const MODERATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-crons.hourly(
-  "deleted orphaned uploads",
-  { minuteUTC: 0 },
-  internal.services.mutate.cleanOrphanedFiles,
+// Daily jobs avoid minute 0 to prevent top-of-hour cron spikes.
+crons.daily(
+  "gateway purge orphaned files",
+  { hourUTC: 3, minuteUTC: 5 },
+  internal.filesGateway.mutations.purgeOrphanedFiles,
+  {},
+);
+
+crons.daily(
+  "purge expired moderation tasks",
+  { hourUTC: 4, minuteUTC: 15 },
+  internal.content.mutations.purgeModerationTasks,
+  { maxAgeMs: MODERATION_RETENTION_MS, limit: 200 },
 );
 
 export default crons;

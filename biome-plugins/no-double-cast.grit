@@ -1,0 +1,12 @@
+language js(typescript)
+
+or {
+  `$expr as unknown as $target` as $cast,
+  `($expr as unknown) as $target` as $cast,
+  `$expr as never as $target` as $cast,
+  `($expr as never) as $target` as $cast
+} where {
+  not $target <: `unknown`,
+  not $target <: `never`,
+  register_diagnostic(span=$cast, message="Avoid double type assertions (`as unknown as` / `as never as`) in production code; narrow with a type guard or fix the underlying type.", severity="error")
+}

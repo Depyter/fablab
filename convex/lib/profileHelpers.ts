@@ -1,0 +1,44 @@
+// Profile suspension check and strict files-gateway-only storage lookups.
+import type { Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import {
+  getEligibleStorageUrl,
+  getFileRecordByStorageId,
+} from "../filesGateway/helpers";
+
+/** True when the profile is suspended and the ban has not expired. */
+export function isSuspendedProfile(
+  profile: { accountStatus?: string; banExpiresAt?: number },
+  now: number = Date.now(),
+): boolean {
+  return (
+    profile.accountStatus === "suspended" &&
+    (profile.banExpiresAt === undefined || profile.banExpiresAt > now)
+  );
+}
+
+type StorageLookupCtx = {
+  db: Pick<QueryCtx, "db">["db"] | Pick<MutationCtx, "db">["db"];
+};
+
+/** True when the storage blob has a flagged files-gateway record. */
+export async function isStorageFlagged(
+  ctx: StorageLookupCtx,
+  storageId: Id<"_storage">,
+): Promise<boolean> {
+  const record = await getFileRecordByStorageId(ctx, storageId);
+  return (
+    record !== null &&
+    (record.status === "flagged" || record.moderationStatus === "flagged")
+  );
+}
+
+/** Gateway-eligible profile picture URL (clean, or explicit skipped bypass). */
+export async function getSafeProfilePicUrl(
+  ctx: StorageLookupCtx & {
+    storage: Pick<QueryCtx, "storage">["storage"];
+  },
+  storageId: Id<"_storage"> | undefined,
+): Promise<string | null> {
+  return await getEligibleStorageUrl(ctx, { storageId });
+}

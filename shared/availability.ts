@@ -1,0 +1,82 @@
+// Pure scheduling predicates over half-open intervals [start, end).
+// Touching intervals ([10,20) and [20,30)) do NOT overlap.
+import { assertNonNegativeSafeInt } from "./primitives";
+export type TimeWindow = { startTime: number; endTime: number };
+export function isValidWindow(w: TimeWindow): boolean {
+  return (
+    Number.isFinite(w.startTime) &&
+    Number.isFinite(w.endTime) &&
+    w.endTime > w.startTime
+  );
+}
+export function overlaps(a: TimeWindow, b: TimeWindow): boolean {
+  return a.startTime < b.endTime && b.startTime < a.endTime;
+}
+/** Weekday 0=Sunday..6=Saturday; undefined/empty `availableDays` allows every day. */
+export function isWeekdayAllowed(
+  weekday: number,
+  availableDays?: ReadonlyArray<number>,
+): boolean {
+  return !availableDays?.length || availableDays.includes(weekday);
+}
+/** Capacity 0 means closed — not unlimited. */
+export function remainingCapacity(capacity: number, used: number): number {
+  assertNonNegativeSafeInt(capacity, "capacity");
+  assertNonNegativeSafeInt(used, "used");
+  return Math.max(0, capacity - used);
+}
+export type QuantifiedWindow = TimeWindow & { quantity: number };
+/** Peak simultaneous usage (sweep line; ends before starts at equal times). */
+export function maxConcurrentUsage(
+  windows: ReadonlyArray<QuantifiedWindow>,
+): number {
+  const events: Array<{ time: number; delta: number }> = [];
+  for (const w of windows) {
+    assertNonNegativeSafeInt(w.quantity, "quantity");
+    if (!isValidWindow(w)) {
+      throw new Error("quantified window must satisfy start < end");
+    }
+    events.push({ time: w.startTime, delta: w.quantity });
+    events.push({ time: w.endTime, delta: -w.quantity });
+  }
+  events.sort((a, b) => a.time - b.time || a.delta - b.delta);
+  let current = 0;
+  let peak = 0;
+  for (const e of events) {
+    current += e.delta;
+    peak = Math.max(peak, current);
+  }
+  return peak;
+}
+/** Peak existing usage at any instant inside `window`. */
+export function peakUsageDuring(
+  existing: ReadonlyArray<QuantifiedWindow>,
+  window: TimeWindow,
+): number {
+  const usageAt = (t: number) =>
+    existing.reduce(
+      (sum, w) => (w.startTime <= t && t < w.endTime ? sum + w.quantity : sum),
+      0,
+    );
+  const points = [
+    window.startTime,
+    ...existing
+      .map((w) => w.startTime)
+      .filter((t) => t > window.startTime && t < window.endTime),
+  ];
+  return Math.max(0, ...points.map(usageAt));
+}
+/** True iff adding `candidateQuantity` keeps peak usage within `totalCapacity`. */
+export function canFitQuantity(
+  existing: ReadonlyArray<QuantifiedWindow>,
+  candidate: TimeWindow,
+  candidateQuantity: number,
+  totalCapacity: number,
+): boolean {
+  assertNonNegativeSafeInt(candidateQuantity, "candidateQuantity");
+  assertNonNegativeSafeInt(totalCapacity, "totalCapacity");
+  if (!isValidWindow(candidate)) return false;
+  return (
+    peakUsageDuring(existing, candidate) + candidateQuantity <= totalCapacity
+  );
+}

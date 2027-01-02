@@ -1,0 +1,220 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": false,
+    "includes": [
+      "**",
+      "!!.cloudflare",
+      "!!.output",
+      "!!.vinxi",
+      "!!(private)old",
+      "!**/routeTree.gen.ts",
+      "!!.wrangler",
+      "!convex/_generated",
+      "!convex/**/_generated",
+      "!!dist",
+      "!docs/**/*.svg",
+      "!!node_modules"
+    ]
+  },
+  "plugins": [
+    {
+      "path": "./biome-plugins/no-shared-nondeterminism.grit",
+      "includes": ["shared/**/*.{ts,tsx}", "!shared/**/*.test.{ts,tsx}"]
+    },
+    {
+      "path": "./biome-plugins/no-direct-storage.grit",
+      "includes": [
+        "convex/**/*.{ts,tsx}",
+        "!convex/filesGateway/**/*.{ts,tsx}",
+        "!convex/admin/dummyData.ts"
+      ]
+    },
+    {
+      "path": "./biome-plugins/no-double-cast.grit",
+      "includes": [
+        "convex/**/*.{ts,tsx}",
+        "shared/**/*.{ts,tsx}",
+        "src/**/*.{ts,tsx}",
+        "!**/*.test.{ts,tsx}"
+      ]
+    }
+  ],
+  "formatter": {
+    "enabled": true,
+    "formatWithErrors": false,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineEnding": "lf",
+    "lineWidth": 80,
+    "attributePosition": "auto",
+    "bracketSameLine": false,
+    "bracketSpacing": true,
+    "expand": "auto",
+    "useEditorconfig": true
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noForEach": "error"
+      },
+      "correctness": {
+        "noInvalidUseBeforeDeclaration": "error",
+        "noNestedComponentDefinitions": "error",
+        "noUndeclaredDependencies": "error",
+        "noUnusedFunctionParameters": "error",
+        "noUnusedPrivateClassMembers": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error",
+        "noMisusedPromises": "error",
+        "noTailwindConflictingClasses": "error",
+        "noTailwindLegacyUtilities": "error",
+        "noUselessAwait": "error",
+        "useExhaustiveSwitchCases": "error",
+        "useReactCompiler": "error"
+      },
+      "style": {
+        "noNonNullAssertion": "error",
+        "noParameterAssign": "error",
+        "useThrowNewError": "error",
+        "useThrowOnlyError": "error"
+      },
+      "suspicious": {
+        "noConsole": {
+          "level": "error",
+          "options": {
+            "allow": ["warn", "error"]
+          }
+        },
+        "noDuplicateTestHooks": "error",
+        "noEvolvingTypes": "error",
+        "noExplicitAny": "error",
+        "noExportsInTest": "error",
+        "noFocusedTests": "error",
+        "noLeakedRender": "error",
+        "noSkippedTests": "error",
+        "noTsIgnore": "error",
+        "noVar": "error"
+      }
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "jsxQuoteStyle": "double",
+      "quoteProperties": "asNeeded",
+      "trailingCommas": "all",
+      "semicolons": "always",
+      "arrowParentheses": "always",
+      "bracketSameLine": false,
+      "quoteStyle": "double",
+      "attributePosition": "auto",
+      "bracketSpacing": true
+    }
+  },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
+  "html": {
+    "formatter": {
+      "indentScriptAndStyle": false,
+      "selfCloseVoidElements": "always"
+    }
+  },
+  "assist": {
+    "enabled": true,
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["shared/**/*.{ts,tsx}", "src/**/*.{ts,tsx}"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noImportCycles": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["scripts/**/*.{js,mjs,cjs,ts}"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["convex/**/*.{ts,tsx}"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": ["**/_generated/server", "*/_generated/server"],
+                    "importNamePattern": "query|mutation|action",
+                    "message": "Use authz wrappers from convex/lib/authz.ts for queries, mutations, and actions."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["convex/lib/authz.ts"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/components/ui/**"],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noDocumentCookie": "off",
+            "noDoubleEquals": "off",
+            "noArrayIndexKey": "off",
+            "noLeakedRender": "off"
+          },
+          "correctness": {
+            "noComponentHookFactories": "off",
+            "noNestedComponentDefinitions": "off",
+            "useExhaustiveDependencies": "off"
+          },
+          "nursery": {
+            "noTailwindLegacyUtilities": "off",
+            "useReactCompiler": "off"
+          },
+          "a11y": {
+            "useSemanticElements": "off",
+            "useKeyWithClickEvents": "off"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,914 @@
+import { ConvexError } from "convex/values";
+import { validateForm } from "../../shared/forms";
+import { evaluatePolicy, hasPlatformPrivilege } from "../../shared/policy";
+import { isRecord } from "../../shared/primitives";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { FILE_CATEGORIES } from "../constants";
+import {
+  bookingModerationTexts,
+  enqueueTargetModeration,
+  MODERATION_LIMITS,
+  normalizeBoundedText,
+  sameTextList,
+} from "../content/helpers";
+import { getEventTypeById } from "../events/helpers";
+import {
+  claimGatewayFileIds,
+  releaseGatewayFileClaims,
+} from "../filesGateway/helpers";
+import {
+  getMembership,
+  getProfileById,
+  isProfileSuspendedProfile,
+} from "../identity/helpers";
+import {
+  compareByCreationAsc,
+  compareByCreationDesc,
+  resolveScanLimit,
+  resolveSortOrder,
+  sliceLookaheadPage,
+} from "../lib/invariants";
+import type { ModerationStatus } from "../lib/moderationState";
+import { writeBookingAudit } from "./helpers";
+import type {
+  BookingActorKind,
+  BookingStatus,
+  TransitionBookingResult,
+} from "./lifecycle";
+import { transitionBooking } from "./lifecycle";
+
+type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
+const MAX_BOOKING_SCAN = 5000;
+
+const MAX_OCCURRENCE_BOOKING_SCAN = 2000;
+
+export const MAX_BOOKING_CHILD_ROWS = 1000;
+
+export const MAX_BOOKING_REFERENCE_ROWS = 2000;
+
+export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
+
+export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
+
+function fail(message: string): never {
+  throw new ConvexError(message);
+}
+
+function isActiveStaffTierMembership(
+  membership: Doc<"memberships"> | null,
+  privileges: ReadonlyArray<string> | undefined,
+): boolean {
+  if (membership?.status !== "active") return false;
+  return evaluatePolicy(
+    {
+      actorStatus: "active",
+      orgRole: membership.role,
+      relationship: "none",
+      platformAdmin: hasPlatformPrivilege(privileges, "platform.admin"),
+    },
+    "session.manage",
+  ).allowed;
+}
+
+const BOOKING_STATUS_ORDER = [
+  "pending",
+  "approved",
+  "rejected",
+  "completed",
+  "cancelled",
+  "paid",
+  "claimed",
+] as const;
+
+const BOOKING_STATUS_SET: ReadonlySet<string> = new Set(BOOKING_STATUS_ORDER);
+
+function isBookingStatus(value: unknown): value is BookingStatus {
+  return typeof value === "string" && BOOKING_STATUS_SET.has(value);
+}
+
+export async function getBookingById(
+  ctx: DbCtx,
+  bookingOrArgs:
+    | Id<"bookings">
+    | { bookingId: Id<"bookings">; organizationId?: Id<"organizations"> },
+  organizationId?: Id<"organizations">,
+): Promise<Doc<"bookings"> | null> {
+  const bookingId =
+    typeof bookingOrArgs === "string" ? bookingOrArgs : bookingOrArgs.bookingId;
+  const scopedOrganizationId =
+    typeof bookingOrArgs === "string"
+      ? organizationId
+      : (organizationId ?? bookingOrArgs.organizationId);
+  const booking = await ctx.db.get("bookings", bookingId);
+  if (!booking) return null;
+  if (
+    scopedOrganizationId !== undefined &&
+    booking.organizationId !== scopedOrganizationId
+  ) {
+    return null;
+  }
+  return booking;
+}
+
+export async function loadBooking(
+  ctx: DbCtx,
+  bookingOrArgs:
+    | Id<"bookings">
+    | { bookingId: Id<"bookings">; organizationId: Id<"organizations"> },
+  organizationId?: Id<"organizations">,
+): Promise<Doc<"bookings">> {
+  const bookingId =
+    typeof bookingOrArgs === "string" ? bookingOrArgs : bookingOrArgs.bookingId;
+  const scopedOrganizationId =
+    typeof bookingOrArgs === "string"
+      ? organizationId
+      : bookingOrArgs.organizationId;
+  if (scopedOrganizationId === undefined) {
+    fail("Booking not found in this organization");
+  }
+  const booking = await getBookingById(ctx, {
+    bookingId,
+    organizationId: scopedOrganizationId,
+  });
+  if (!booking) fail("Booking not found in this organization");
+  return booking;
+}
+
+export interface ListBookingDocsByOrgArgs {
+  organizationId: Id<"organizations">;
+  status?: Doc<"bookings">["status"];
+  order?: "asc" | "desc";
+  limit?: number;
+}
+
+export interface ListBookingDocsByOrgResult {
+  rows: Array<Doc<"bookings">>;
+  truncated: boolean;
+}
+
+export async function listBookingDocsByOrg(
+  ctx: DbCtx,
+  args: ListBookingDocsByOrgArgs,
+): Promise<ListBookingDocsByOrgResult> {
+  const limit = resolveScanLimit(args.limit, MAX_BOOKING_SCAN);
+  const order = resolveSortOrder(args.order);
+  const status = args.status;
+  const indexed =
+    status !== undefined
+      ? ctx.db
+          .query("bookings")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId).eq("status", status),
+          )
+      : ctx.db
+          .query("bookings")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId),
+          );
+  const raw = await indexed.order(order).take(limit + 1);
+  return sliceLookaheadPage(raw, limit);
+}
+
+export interface ListBookingDocsByOccurrenceArgs {
+  occurrenceId: Id<"occurrences">;
+  organizationId?: Id<"organizations">;
+  order?: "asc" | "desc";
+  limit?: number;
+}
+
+export async function listBookingDocsByOccurrence(
+  ctx: DbCtx,
+  args: ListBookingDocsByOccurrenceArgs,
+): Promise<{ rows: Array<Doc<"bookings">>; truncated: boolean }> {
+  const limit = resolveScanLimit(args.limit, MAX_OCCURRENCE_BOOKING_SCAN);
+  const raw = await ctx.db
+    .query("bookings")
+    .withIndex("by_occurrence", (q) => q.eq("occurrenceId", args.occurrenceId))
+    .order(resolveSortOrder(args.order))
+    .take(limit + 1);
+  const { rows, truncated } = sliceLookaheadPage(raw, limit);
+  return {
+    rows:
+      args.organizationId === undefined
+        ? rows
+        : rows.filter((b) => b.organizationId === args.organizationId),
+    truncated,
+  };
+}
+
+export const listBookingsByOccurrence = listBookingDocsByOccurrence;
+
+export interface ApplyBookingModerationStateArgs {
+  bookingId: Id<"bookings">;
+  moderationStatus: ModerationStatus;
+  moderationCategory?: string | undefined;
+  moderationTaskId?: Id<"moderationTasks"> | undefined;
+  organizationId?: Id<"organizations">;
+}
+
+export async function applyBookingModerationState(
+  ctx: Pick<MutationCtx, "db">,
+  args: ApplyBookingModerationStateArgs,
+): Promise<boolean> {
+  const booking = await ctx.db.get("bookings", args.bookingId);
+  if (!booking) return false;
+  if (
+    args.organizationId !== undefined &&
+    booking.organizationId !== args.organizationId
+  ) {
+    return false;
+  }
+  const patch: {
+    moderationStatus: ModerationStatus;
+    moderationCategory: string | undefined;
+    moderationTaskId?: Id<"moderationTasks"> | undefined;
+  } = {
+    moderationStatus: args.moderationStatus,
+    moderationCategory: args.moderationCategory,
+  };
+  if (Object.hasOwn(args, "moderationTaskId")) {
+    patch.moderationTaskId = args.moderationTaskId;
+  }
+  await ctx.db.patch("bookings", booking._id, patch);
+  return true;
+}
+
+export async function clearBookingModerationTaskReference(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    bookingId: Id<"bookings">;
+    moderationTaskId: Id<"moderationTasks">;
+    organizationId?: Id<"organizations">;
+  },
+): Promise<boolean> {
+  const booking = await ctx.db.get("bookings", args.bookingId);
+  if (!booking || booking.moderationTaskId !== args.moderationTaskId) {
+    return false;
+  }
+  if (
+    args.organizationId !== undefined &&
+    booking.organizationId !== args.organizationId
+  ) {
+    return false;
+  }
+  await ctx.db.patch("bookings", booking._id, { moderationTaskId: undefined });
+  return true;
+}
+
+export interface BookingLineMaterialDto {
+  _id: Id<"bookingMaterials">;
+  _creationTime: number;
+  organizationId: Id<"organizations">;
+  bookingLineId: Id<"bookingLines">;
+  materialId: Id<"catalogMaterials">;
+  quantityMilli: number;
+  unitPriceCents: number;
+  lineCostCents: number;
+  costPerUnitCents?: number;
+}
+
+export interface BookingLineDto {
+  _id: Id<"bookingLines">;
+  _creationTime: number;
+  organizationId: Id<"organizations">;
+  bookingId: Id<"bookings">;
+  itemId: string;
+  variantName?: string;
+  kind?: "flat" | "time";
+  description: string;
+  startsAt: number;
+  endsAt: number;
+  resourceId?: Id<"catalogResources">;
+  quantity: number;
+  setupFeeCents: number;
+  timeCostCents: number;
+  materialCostCents: number;
+  lineTotalCents: number;
+  rateCents: number;
+  unitName: string;
+  durationMinutes: number;
+  materials: Array<BookingLineMaterialDto>;
+}
+
+export interface BookingSummaryDto {
+  _id: Id<"bookings">;
+  _creationTime: number;
+  organizationId: Id<"organizations">;
+  kind: Doc<"bookings">["kind"];
+  eventTypeId?: Id<"eventTypes">;
+  occurrenceId?: Id<"occurrences">;
+  participantProfileId: Id<"userProfile">;
+  assignedStaffProfileId?: Id<"userProfile">;
+  title: string;
+  status: Doc<"bookings">["status"];
+  totalCents: number;
+  totalPaidCents: number;
+  stockAllocated: boolean;
+  stockConsumed?: boolean;
+  fulfillmentMode?: Doc<"bookings">["fulfillmentMode"];
+  materialMode?: Doc<"bookings">["materialMode"];
+  pricingVariant?: string;
+  createdAt?: number;
+  archivalDeadline?: number;
+  moderationStatus?: Doc<"bookings">["moderationStatus"];
+  moderationCategory?: string;
+}
+
+export interface BookingDetailDto extends BookingSummaryDto {
+  description: string;
+  notes: string;
+  lines: Array<BookingLineDto>;
+  truncated: boolean;
+}
+
+function buildBookingSummaryDto(
+  booking: Doc<"bookings">,
+  viewerIsStaff: boolean,
+): BookingSummaryDto {
+  const dto: BookingSummaryDto = {
+    _id: booking._id,
+    _creationTime: booking._creationTime,
+    organizationId: booking.organizationId,
+    kind: booking.kind,
+    title: booking.title,
+    status: booking.status,
+    participantProfileId: booking.participantProfileId,
+    totalCents: booking.totalCents,
+    totalPaidCents: booking.totalPaidCents,
+    stockAllocated: booking.stockAllocated,
+  };
+  if (booking.eventTypeId !== undefined) dto.eventTypeId = booking.eventTypeId;
+  if (booking.occurrenceId !== undefined)
+    dto.occurrenceId = booking.occurrenceId;
+  if (booking.assignedStaffProfileId !== undefined) {
+    dto.assignedStaffProfileId = booking.assignedStaffProfileId;
+  }
+  if (booking.stockConsumed !== undefined) {
+    dto.stockConsumed = booking.stockConsumed;
+  }
+  if (booking.fulfillmentMode !== undefined) {
+    dto.fulfillmentMode = booking.fulfillmentMode;
+  }
+  if (booking.materialMode !== undefined)
+    dto.materialMode = booking.materialMode;
+  if (booking.pricingVariant !== undefined) {
+    dto.pricingVariant = booking.pricingVariant;
+  }
+  if (booking.createdAt !== undefined) dto.createdAt = booking.createdAt;
+  if (booking.archivalDeadline !== undefined) {
+    dto.archivalDeadline = booking.archivalDeadline;
+  }
+  if (viewerIsStaff && booking.moderationStatus !== undefined) {
+    dto.moderationStatus = booking.moderationStatus;
+  }
+  if (viewerIsStaff && booking.moderationCategory !== undefined) {
+    dto.moderationCategory = booking.moderationCategory;
+  }
+  return dto;
+}
+
+function buildBookingLineMaterialDto(
+  row: Doc<"bookingMaterials">,
+  viewerIsStaff: boolean,
+): BookingLineMaterialDto {
+  return {
+    _id: row._id,
+    _creationTime: row._creationTime,
+    organizationId: row.organizationId,
+    bookingLineId: row.bookingLineId,
+    materialId: row.materialId,
+    quantityMilli: row.quantityMilli,
+    unitPriceCents: row.unitPriceCents,
+    lineCostCents: row.lineCostCents,
+    ...(viewerIsStaff && row.costPerUnitCents !== undefined
+      ? { costPerUnitCents: row.costPerUnitCents }
+      : {}),
+  };
+}
+
+function buildBookingLineDto(
+  line: Doc<"bookingLines">,
+  materials: Array<Doc<"bookingMaterials">>,
+  viewerIsStaff: boolean,
+): BookingLineDto {
+  return {
+    _id: line._id,
+    _creationTime: line._creationTime,
+    organizationId: line.organizationId,
+    bookingId: line.bookingId,
+    itemId: line.itemId,
+    description: line.description,
+    startsAt: line.startsAt,
+    endsAt: line.endsAt,
+    quantity: line.quantity,
+    setupFeeCents: line.setupFeeCents,
+    timeCostCents: line.timeCostCents,
+    materialCostCents: line.materialCostCents,
+    lineTotalCents: line.lineTotalCents,
+    rateCents: line.rateCents,
+    unitName: line.unitName,
+    durationMinutes: line.durationMinutes,
+    ...(line.variantName !== undefined
+      ? { variantName: line.variantName }
+      : {}),
+    ...(line.kind !== undefined ? { kind: line.kind } : {}),
+    ...(line.resourceId !== undefined ? { resourceId: line.resourceId } : {}),
+    materials: materials.map((row) =>
+      buildBookingLineMaterialDto(row, viewerIsStaff),
+    ),
+  };
+}
+
+export interface GetBookingArgs {
+  booking: Doc<"bookings">;
+  viewerIsStaff: boolean;
+}
+
+export async function getBooking(
+  ctx: Pick<QueryCtx, "db">,
+  args: GetBookingArgs,
+): Promise<BookingDetailDto> {
+  const { booking } = args;
+  const maxRawChildRows = MAX_BOOKING_CHILD_ROWS * 2 + 1;
+  const rawLines = await ctx.db
+    .query("bookingLines")
+    .withIndex("by_booking", (q) => q.eq("bookingId", booking._id))
+    .take(maxRawChildRows);
+  const visibleLines = rawLines.filter(
+    (line) =>
+      line.organizationId === booking.organizationId &&
+      line.occupancySourceLineId === undefined,
+  );
+  let truncated =
+    rawLines.length >= maxRawChildRows ||
+    visibleLines.length > MAX_BOOKING_CHILD_ROWS;
+  const lines = visibleLines.slice(0, MAX_BOOKING_CHILD_ROWS);
+  const sortedLines = [...lines].sort(compareByCreationAsc);
+  const linesDto: Array<BookingLineDto> = [];
+  for (const line of sortedLines) {
+    const rawMaterials = await ctx.db
+      .query("bookingMaterials")
+      .withIndex("by_line", (q) => q.eq("bookingLineId", line._id))
+      .take(maxRawChildRows);
+    const visibleMaterials = rawMaterials.filter(
+      (row) => row.organizationId === booking.organizationId,
+    );
+    if (
+      rawMaterials.length >= maxRawChildRows ||
+      visibleMaterials.length > MAX_BOOKING_CHILD_ROWS
+    ) {
+      truncated = true;
+    }
+    const materials = visibleMaterials.slice(0, MAX_BOOKING_CHILD_ROWS);
+    linesDto.push(
+      buildBookingLineDto(
+        line,
+        [...materials].sort(compareByCreationAsc),
+        args.viewerIsStaff,
+      ),
+    );
+  }
+  return {
+    ...buildBookingSummaryDto(booking, args.viewerIsStaff),
+    description: booking.description,
+    notes: booking.notes,
+    lines: linesDto,
+    truncated,
+  };
+}
+
+export interface ListBookingsArgs {
+  organizationId: Id<"organizations">;
+  viewerProfileId: Id<"userProfile">;
+  status?: string;
+  viewerIsStaffTier: boolean;
+}
+
+export async function listBookings(
+  ctx: Pick<QueryCtx, "db">,
+  args: ListBookingsArgs,
+): Promise<Array<BookingSummaryDto>> {
+  const isStaffTier = args.viewerIsStaffTier;
+  if (isStaffTier) {
+    if (args.status !== undefined) {
+      if (!isBookingStatus(args.status)) return [];
+      const status = args.status;
+      const rows = await ctx.db
+        .query("bookings")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", args.organizationId).eq("status", status),
+        )
+        .order("desc")
+        .take(MAX_BOOKING_LIST_PAGE_SIZE);
+      return [...rows]
+        .sort(compareByCreationDesc)
+        .map((booking) => buildBookingSummaryDto(booking, true));
+    }
+    const perStatus = await Promise.all(
+      BOOKING_STATUS_ORDER.map((status) =>
+        ctx.db
+          .query("bookings")
+          .withIndex("by_org_status", (q) =>
+            q.eq("organizationId", args.organizationId).eq("status", status),
+          )
+          .order("desc")
+          .take(MAX_BOOKING_LIST_PAGE_SIZE),
+      ),
+    );
+    return perStatus
+      .flat()
+      .sort(compareByCreationDesc)
+      .slice(0, MAX_BOOKING_LIST_PAGE_SIZE)
+      .map((booking) => buildBookingSummaryDto(booking, true));
+  }
+  if (args.status === undefined) {
+    const rows = await ctx.db
+      .query("bookings")
+      .withIndex("by_org_participant", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("participantProfileId", args.viewerProfileId),
+      )
+      .order("desc")
+      .take(MAX_BOOKING_LIST_PAGE_SIZE);
+    return [...rows]
+      .sort(compareByCreationDesc)
+      .map((booking) => buildBookingSummaryDto(booking, false));
+  }
+  const status = args.status;
+  const items: Array<Doc<"bookings">> = [];
+  let scanned = 0;
+  for await (const booking of ctx.db
+    .query("bookings")
+    .withIndex("by_org_participant", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("participantProfileId", args.viewerProfileId),
+    )
+    .order("desc")) {
+    scanned += 1;
+    if (scanned > MAX_PARTICIPANT_BOOKING_SCAN) {
+      fail("Too many participant bookings to filter by status");
+    }
+    if (booking.status !== status) continue;
+    items.push(booking);
+    if (items.length >= MAX_BOOKING_LIST_PAGE_SIZE) break;
+  }
+  return items
+    .sort(compareByCreationDesc)
+    .map((booking) => buildBookingSummaryDto(booking, false));
+}
+
+export interface AssignStaffArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  bookingId: Id<"bookings">;
+  staffProfileId: Id<"userProfile">;
+}
+
+async function assertAssignableStaff(
+  ctx: Pick<MutationCtx, "db">,
+  organizationId: Id<"organizations">,
+  booking: Pick<Doc<"bookings">, "_id" | "participantProfileId">,
+  staffProfileId: Id<"userProfile">,
+): Promise<void> {
+  if (staffProfileId === booking.participantProfileId) {
+    fail("Cannot assign a booking to its participant");
+  }
+  const profile = await getProfileById(ctx, staffProfileId);
+  if (!profile) fail("Assignee profile not found");
+  if (isProfileSuspendedProfile(profile)) fail("Assignee account is suspended");
+  const membership = await getMembership(ctx, organizationId, staffProfileId);
+  if (!isActiveStaffTierMembership(membership, profile.privileges)) {
+    fail("Assignee must be an active staff-tier member");
+  }
+}
+
+async function assignBookingStaff(
+  ctx: Pick<MutationCtx, "db">,
+  args: {
+    organizationId: Id<"organizations">;
+    actorProfileId: Id<"userProfile">;
+    bookingId: Id<"bookings">;
+    staffProfileId: Id<"userProfile"> | null;
+  },
+): Promise<void> {
+  await ctx.db.patch("bookings", args.bookingId, {
+    assignedStaffProfileId: args.staffProfileId ?? undefined,
+  });
+  await writeBookingAudit(
+    ctx,
+    args.organizationId,
+    args.actorProfileId,
+    "booking.assigned",
+    "booking",
+    args.bookingId,
+    args.staffProfileId ?? "unassigned",
+  );
+}
+
+export async function assignStaff(
+  ctx: Pick<MutationCtx, "db">,
+  args: AssignStaffArgs,
+): Promise<void> {
+  const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
+  await assertAssignableStaff(
+    ctx,
+    args.organizationId,
+    booking,
+    args.staffProfileId,
+  );
+  await assignBookingStaff(ctx, {
+    organizationId: args.organizationId,
+    actorProfileId: args.actorProfileId,
+    bookingId: booking._id,
+    staffProfileId: args.staffProfileId,
+  });
+}
+
+export interface UpdateBookingStatusArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  booking: Doc<"bookings">;
+  actorKind: BookingActorKind;
+  actorIsOrgAdmin: boolean;
+  status?: string;
+  makerId?: Id<"userProfile"> | null;
+}
+
+export interface UpdateBookingStatusResult {
+  from: BookingStatus;
+  to: BookingStatus;
+  changed: boolean;
+  registrationStatus: string | null;
+}
+
+export async function updateBookingStatus(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  args: UpdateBookingStatusArgs,
+): Promise<UpdateBookingStatusResult> {
+  const { booking } = args;
+  const from = booking.status;
+  let makerChanged = false;
+  if (args.makerId !== undefined) {
+    if (args.makerId === null) {
+      if (booking.assignedStaffProfileId !== undefined) {
+        await assignBookingStaff(ctx, {
+          organizationId: args.organizationId,
+          actorProfileId: args.actorProfileId,
+          bookingId: booking._id,
+          staffProfileId: null,
+        });
+        makerChanged = true;
+      }
+    } else {
+      await assertAssignableStaff(
+        ctx,
+        args.organizationId,
+        booking,
+        args.makerId,
+      );
+      if (booking.assignedStaffProfileId !== args.makerId) {
+        await assignBookingStaff(ctx, {
+          organizationId: args.organizationId,
+          actorProfileId: args.actorProfileId,
+          bookingId: booking._id,
+          staffProfileId: args.makerId,
+        });
+        makerChanged = true;
+      }
+    }
+  }
+  if (args.status === undefined) {
+    const fresh = await ctx.db.get("bookings", booking._id);
+    return {
+      from,
+      to: fresh?.status ?? booking.status,
+      changed: makerChanged,
+      registrationStatus: null,
+    };
+  }
+  const to = args.status;
+  if (!isBookingStatus(to)) fail(`Unknown booking status: ${to}`);
+  const fresh = await ctx.db.get("bookings", booking._id);
+  if (!fresh) fail("Booking not found in this organization");
+  if (fresh.status === to) {
+    return {
+      from,
+      to: fresh.status,
+      changed: makerChanged,
+      registrationStatus: null,
+    };
+  }
+  const transitioned = await transitionBooking(ctx, {
+    booking: fresh,
+    to,
+    actorKind: args.actorKind,
+    actorProfileId: args.actorProfileId,
+    actorIsOrgAdmin: args.actorIsOrgAdmin,
+  });
+  return {
+    from: transitioned.from,
+    to: transitioned.to,
+    changed: transitioned.changed || makerChanged,
+    registrationStatus: transitioned.registrationStatus,
+  };
+}
+
+export interface UpdateBookingDetailsArgs {
+  organizationId: Id<"organizations">;
+  actorProfileId: Id<"userProfile">;
+  actorIsStaffTier: boolean;
+  actorIsPlatformAdmin: boolean;
+  bookingId: Id<"bookings">;
+  title?: string;
+  description?: string;
+  notes?: string;
+  formResponses?: string;
+  materialMode?: "provide-own" | "buy-from-lab";
+  fulfillmentMode?: "self-service" | "full-service";
+  attachmentFileIds?: Array<Id<"fileRecords">>;
+}
+
+export async function updateBookingDetails(
+  ctx: MutationCtx,
+  args: UpdateBookingDetailsArgs,
+): Promise<void> {
+  const booking = await loadBooking(ctx, args.bookingId, args.organizationId);
+  const isSelf = booking.participantProfileId === args.actorProfileId;
+  const isStaffTier = args.actorIsStaffTier;
+  if (!isSelf && !isStaffTier) fail("Forbidden: insufficient-role");
+  if (!isStaffTier && booking.status !== "pending") {
+    fail("Participants can only edit bookings while pending");
+  }
+  if (
+    booking.status === "claimed" ||
+    booking.status === "cancelled" ||
+    booking.status === "rejected"
+  ) {
+    fail("Booking is closed");
+  }
+  const validEventType = booking.eventTypeId
+    ? await getEventTypeById(ctx, {
+        organizationId: args.organizationId,
+        eventTypeId: booking.eventTypeId,
+      })
+    : null;
+  const patch: Partial<Doc<"bookings">> = {};
+  if (args.title !== undefined) {
+    patch.title = normalizeBoundedText(
+      args.title,
+      "title",
+      MODERATION_LIMITS.maxTitleLength,
+    );
+  }
+  if (args.description !== undefined) {
+    patch.description = normalizeBoundedText(
+      args.description,
+      "description",
+      MODERATION_LIMITS.maxDescriptionLength,
+    );
+  }
+  if (args.notes !== undefined) {
+    patch.notes = normalizeBoundedText(
+      args.notes,
+      "notes",
+      MODERATION_LIMITS.maxNotesLength,
+    );
+  }
+  if (args.formResponses !== undefined) {
+    const boundedRaw = normalizeBoundedText(
+      args.formResponses,
+      "formResponses",
+      MODERATION_LIMITS.maxFormResponsesLength,
+    );
+    if (validEventType?.formFields && validEventType.formFields.length > 0) {
+      let parsed: unknown = {};
+      if (boundedRaw) {
+        try {
+          const rawParsed: unknown = JSON.parse(boundedRaw);
+          parsed = rawParsed;
+        } catch {
+          fail("formResponses must be valid JSON");
+        }
+      }
+      if (!isRecord(parsed)) {
+        fail("Invalid registration form: formResponses must be a JSON object");
+      }
+      const result = validateForm(validEventType.formFields, parsed);
+      if (!result.valid) {
+        fail(
+          `Invalid registration form: ${result.errors[0]?.message ?? "validation failed"}`,
+        );
+      }
+      patch.formResponses = normalizeBoundedText(
+        JSON.stringify(result.cleaned),
+        "formResponses",
+        MODERATION_LIMITS.maxFormResponsesLength,
+      );
+    } else {
+      patch.formResponses = boundedRaw;
+    }
+  }
+  if (args.materialMode !== undefined) patch.materialMode = args.materialMode;
+  if (args.fulfillmentMode !== undefined) {
+    patch.fulfillmentMode = args.fulfillmentMode;
+  }
+  if (args.attachmentFileIds !== undefined) {
+    const fileIds = [...new Set(args.attachmentFileIds)];
+    const allowedMimes = validEventType?.fileTypes?.length
+      ? validEventType.fileTypes.flatMap(
+          (category: string) => FILE_CATEGORIES[category] ?? [category],
+        )
+      : null;
+    const claimed = await claimGatewayFileIds(ctx, {
+      fileIds,
+      claimedByType: "booking",
+      claimedById: String(booking._id),
+      actorProfileId: args.actorProfileId,
+      allowedUploaderProfileIds: [
+        ...new Set([args.actorProfileId, booking.participantProfileId]),
+      ],
+      actorIsPlatformAdmin: args.actorIsPlatformAdmin,
+      organizationId: args.organizationId,
+    });
+    if (allowedMimes) {
+      for (const entry of claimed) {
+        if (!allowedMimes.includes(entry.mimeType)) {
+          fail(
+            `File type "${entry.mimeType}" is not allowed for this service.`,
+          );
+        }
+      }
+    }
+    const nextFileIds = claimed.map((entry) => entry.fileId);
+    const previousFileIds = booking.attachmentFileIds ?? [];
+    const removedFileIds = previousFileIds.filter(
+      (oldId) => !nextFileIds.includes(oldId),
+    );
+    if (removedFileIds.length > 0) {
+      await releaseGatewayFileClaims(ctx, {
+        fileIds: removedFileIds,
+        claimedByType: "booking",
+        claimedById: String(booking._id),
+      });
+    }
+    patch.attachmentFileIds = nextFileIds;
+  }
+  if (Object.keys(patch).length === 0) return;
+  await ctx.db.patch("bookings", booking._id, patch);
+  const finalBooking = { ...booking, ...patch };
+  if (
+    !sameTextList(
+      bookingModerationTexts(booking),
+      bookingModerationTexts(finalBooking),
+    )
+  ) {
+    await enqueueTargetModeration(ctx, {
+      organizationId: args.organizationId,
+      targetType: "booking",
+      targetId: booking._id,
+      texts: bookingModerationTexts(finalBooking),
+    });
+  }
+  const changed = Object.keys(patch);
+  const auditId = await writeBookingAudit(
+    ctx,
+    args.organizationId,
+    args.actorProfileId,
+    "booking.updated",
+    "booking",
+    booking._id,
+    changed.join(","),
+  );
+  await ctx.scheduler.runAfter(0, internal.bookings.effects.onBookingUpdated, {
+    bookingId: booking._id,
+    changed,
+    actorProfileId: args.actorProfileId,
+    token: String(auditId),
+  });
+}
+
+export interface TransitionBookingStatusArgs {
+  booking: Doc<"bookings">;
+  to: BookingStatus;
+  actorKind: BookingActorKind;
+  actorProfileId: Id<"userProfile">;
+  actorIsOrgAdmin: boolean;
+}
+
+export async function transitionBookingStatus(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  args: TransitionBookingStatusArgs,
+): Promise<TransitionBookingResult> {
+  return await transitionBooking(ctx, {
+    booking: args.booking,
+    to: args.to,
+    actorKind: args.actorKind,
+    actorProfileId: args.actorProfileId,
+    actorIsOrgAdmin: args.actorIsOrgAdmin,
+  });
+}

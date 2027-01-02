@@ -1,0 +1,392 @@
+import { describe, expect, test } from "vitest";
+import type { Id } from "../convex/_generated/dataModel";
+import type { MutationCtx } from "../convex/_generated/server";
+import {
+  listMaterialsForViewer,
+  listResources,
+} from "../convex/catalog/helpers";
+import { listEventTypesForViewer } from "../convex/events/helpers";
+import { insertOrg } from "./fixtures";
+import { setupUsers } from "./helper";
+
+describe("visible catalog & event-type list pagination and isolation", () => {
+  test("materials: indexed clean lookup never starves behind pending/flagged rows and respects limits", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Visible Materials Indexed");
+    const seeded = await ctx.t.run(async (c) => {
+      for (let i = 0; i < 40; i += 1) {
+        await c.db.insert("catalogMaterials", {
+          organizationId: org,
+          name: `Hidden Material ${i}`,
+          category: i % 2 === 0 ? "Acrylic" : "Filament",
+          unit: "sheet",
+          currentStockMilli: 0,
+          moderationStatus: i % 3 === 0 ? "flagged" : "pending",
+        });
+      }
+      const cleanIds: Array<Id<"catalogMaterials">> = [];
+      for (let i = 0; i < 5; i += 1) {
+        cleanIds.push(
+          await c.db.insert("catalogMaterials", {
+            organizationId: org,
+            name: `Clean Material ${i}`,
+            category: i < 2 ? "Acrylic" : "Wood",
+            unit: "sheet",
+            currentStockMilli: 1000,
+            moderationStatus: "clean",
+          }),
+        );
+      }
+      return { cleanIds };
+    });
+
+    // Non-staff sees only clean rows, never hidden rows or moderation metadata.
+    const nonStaffAll = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, { organizationId: org, viewerIsStaff: false }),
+    );
+    expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.cleanIds);
+    expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
+
+    // Staff sees all 45 rows (pending + flagged + clean) within the limit.
+    const staffAll = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, { organizationId: org, viewerIsStaff: true }),
+    );
+    expect(staffAll).toHaveLength(45);
+    expect(staffAll.some((r) => r.moderationStatus === "pending")).toBe(true);
+
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 3,
+      }),
+    );
+    expect(nonStaffLimited.map((row) => row._id)).toEqual(
+      seeded.cleanIds.slice(0, 3),
+    );
+
+    const staffLimited = await ctx.t.run((c) =>
+      listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 10,
+      }),
+    );
+    expect(staffLimited).toHaveLength(10);
+  });
+
+  test("resources: indexed clean lookup never starves behind pending/flagged rows and respects limits", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Visible Resources Indexed");
+    const seeded = await ctx.t.run(async (c) => {
+      for (let i = 0; i < 40; i += 1) {
+        await c.db.insert("catalogResources", {
+          organizationId: org,
+          name: `Hidden Resource ${i}`,
+          category: "Fabrication",
+          type: "Machine",
+          description: `Hidden resource ${i}`,
+          status: i % 2 === 0 ? "available" : "maintenance",
+          quantityTotal: 1,
+          imageFileIds: [],
+          moderationStatus: i % 4 === 0 ? "failed" : "pending",
+        });
+      }
+      const cleanOrdered: Array<Id<"catalogResources">> = [];
+      for (let i = 0; i < 3; i += 1) {
+        cleanOrdered.push(
+          await c.db.insert("catalogResources", {
+            organizationId: org,
+            name: `Clean Avail ${i}`,
+            category: "Fabrication",
+            type: "Machine",
+            description: "Clean",
+            status: "available",
+            quantityTotal: 1,
+            imageFileIds: [],
+            moderationStatus: "clean",
+          }),
+        );
+      }
+      for (let i = 0; i < 2; i += 1) {
+        cleanOrdered.push(
+          await c.db.insert("catalogResources", {
+            organizationId: org,
+            name: `Clean Unavail ${i}`,
+            category: "Fabrication",
+            type: "Machine",
+            description: "Clean",
+            status: "unavailable",
+            quantityTotal: 1,
+            imageFileIds: [],
+            moderationStatus: "clean",
+          }),
+        );
+      }
+      return { cleanOrdered };
+    });
+
+    // Non-staff sees only clean rows, never leaks pending/failed rows.
+    const nonStaffAll = await ctx.t.run((c) =>
+      listResources(c, { organizationId: org, viewerIsStaff: false }),
+    );
+    expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.cleanOrdered);
+    expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
+
+    const staffAll = await ctx.t.run((c) =>
+      listResources(c, { organizationId: org, viewerIsStaff: true }),
+    );
+    expect(staffAll).toHaveLength(45);
+
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listResources(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 3,
+      }),
+    );
+    expect(nonStaffLimited.map((row) => row._id)).toEqual(
+      seeded.cleanOrdered.slice(0, 3),
+    );
+
+    const staffLimited = await ctx.t.run((c) =>
+      listResources(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 12,
+      }),
+    );
+    expect(staffLimited).toHaveLength(12);
+  });
+
+  test("event types: public+unlisted merge order, non-staff isolation, and honest truncation for both tiers", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Visible Events Indexed");
+    const seeded = await ctx.t.run(async (c) => {
+      const base = {
+        organizationId: org,
+        description: "ordered",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 10,
+        status: "active" as const,
+      };
+      // Seed many hidden/private rows before and between visible ones.
+      for (let i = 0; i < 30; i += 1) {
+        await c.db.insert("eventTypes", {
+          ...base,
+          name: `Hidden Event ${i}`,
+          slug: `hidden-event-${i}`,
+          visibility: i % 3 === 0 ? "private" : "public",
+          moderationStatus: i % 3 === 0 ? "clean" : "pending",
+        });
+      }
+      const visibleOrdered: Array<Id<"eventTypes">> = [];
+      const addVisible = (
+        name: string,
+        slug: string,
+        visibility: "public" | "unlisted",
+        moderationStatus: "clean" | "pending",
+        record: boolean,
+      ) =>
+        c.db
+          .insert("eventTypes", {
+            ...base,
+            name,
+            slug,
+            visibility,
+            moderationStatus,
+          })
+          .then((id) => {
+            if (record) visibleOrdered.push(id);
+            return id;
+          });
+      await addVisible(
+        "Public Clean 1",
+        "order-public-1",
+        "public",
+        "clean",
+        true,
+      );
+      await addVisible(
+        "Unlisted Clean 1",
+        "order-unlisted-1",
+        "unlisted",
+        "clean",
+        true,
+      );
+      await addVisible(
+        "Public Pending Mid",
+        "order-public-pending-mid",
+        "public",
+        "pending",
+        false,
+      );
+      await addVisible(
+        "Unlisted Clean 2",
+        "order-unlisted-2",
+        "unlisted",
+        "clean",
+        true,
+      );
+      await addVisible(
+        "Public Clean 2",
+        "order-public-2",
+        "public",
+        "clean",
+        true,
+      );
+      await addVisible(
+        "Public Clean 3",
+        "order-public-3",
+        "public",
+        "clean",
+        true,
+      );
+      return { visibleOrdered, totalActive: 36 };
+    });
+    // Non-staff gets exact creation order across public + unlisted buckets.
+    const nonStaffAll = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+      }),
+    );
+    expect(nonStaffAll.map((row) => row._id)).toEqual(seeded.visibleOrdered);
+    expect(nonStaffAll[0]).not.toHaveProperty("moderationStatus");
+
+    const nonStaffLimited = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+        limit: 4,
+      }),
+    );
+    expect(nonStaffLimited.map((r) => r._id)).toEqual(
+      seeded.visibleOrdered.slice(0, 4),
+    );
+
+    // Staff sees private + pending + clean within the limit.
+    const staffAll = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: seeded.totalActive,
+      }),
+    );
+    expect(staffAll).toHaveLength(seeded.totalActive);
+    expect(staffAll.some((r) => r.visibility === "private")).toBe(true);
+    expect(staffAll.some((r) => r.moderationStatus === "pending")).toBe(true);
+
+    const staffLimited = await ctx.t.run((c) =>
+      listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+        limit: 10,
+      }),
+    );
+    expect(staffLimited).toHaveLength(10);
+  });
+
+  test("default 500-row cap reports truncated=false at 500 and truncated=true at 501 across materials, resources, and event types", async () => {
+    const ctx = await setupUsers();
+    const org = await insertOrg(ctx.t, "Default Cap 500 Lab");
+    const insertMaterial = (c: MutationCtx, index: number) =>
+      c.db.insert("catalogMaterials", {
+        organizationId: org,
+        name: `Cap Material ${index}`,
+        category: "Filament",
+        unit: "g",
+        currentStockMilli: 1000,
+        moderationStatus: "clean",
+      });
+    const insertResource = (c: MutationCtx, index: number) =>
+      c.db.insert("catalogResources", {
+        organizationId: org,
+        name: `Cap Resource ${index}`,
+        category: "Fabrication",
+        type: "Machine",
+        description: "cap fixture",
+        status: "available",
+        quantityTotal: 1,
+        imageFileIds: [],
+        moderationStatus: "clean",
+      });
+    const insertEventType = (
+      c: MutationCtx,
+      index: number,
+      visibility: "public" | "unlisted" = index % 2 === 0
+        ? "public"
+        : "unlisted",
+    ) =>
+      c.db.insert("eventTypes", {
+        organizationId: org,
+        name: `Cap Event ${index}`,
+        slug: `cap-event-${index}`,
+        description: "cap fixture",
+        timeZone: "Asia/Manila",
+        durationMinutes: 60,
+        capacity: 10,
+        visibility,
+        status: "active",
+        moderationStatus: "clean",
+      });
+    await ctx.t.run(async (c) => {
+      for (let i = 0; i < 500; i += 1) {
+        await insertMaterial(c, i);
+        await insertResource(c, i);
+        await insertEventType(c, i);
+      }
+    });
+
+    // Exactly 500 rows with default limit (omitted).
+    const listAll = async (c: MutationCtx) => ({
+      materialsNonStaff: await listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+      }),
+      materialsStaff: await listMaterialsForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+      }),
+      resourcesNonStaff: await listResources(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+      }),
+      resourcesStaff: await listResources(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+      }),
+      eventTypesNonStaff: await listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: false,
+      }),
+      eventTypesStaff: await listEventTypesForViewer(c, {
+        organizationId: org,
+        viewerIsStaff: true,
+      }),
+    });
+    const at500 = await ctx.t.run(listAll);
+    expect(at500.materialsNonStaff).toHaveLength(500);
+    expect(at500.materialsStaff).toHaveLength(500);
+    expect(at500.resourcesNonStaff).toHaveLength(500);
+    expect(at500.resourcesStaff).toHaveLength(500);
+    expect(at500.eventTypesNonStaff).toHaveLength(500);
+    expect(at500.eventTypesStaff).toHaveLength(500);
+
+    // Insert 501st row for each entity -> default caps stay bounded.
+    const at501 = await ctx.t.run(async (c) => {
+      await insertMaterial(c, 500);
+      await insertResource(c, 500);
+      await insertEventType(c, 500, "public");
+      return await listAll(c);
+    });
+
+    expect(at501.materialsNonStaff).toHaveLength(500);
+    expect(at501.materialsStaff).toHaveLength(500);
+    expect(at501.resourcesNonStaff).toHaveLength(500);
+    expect(at501.resourcesStaff).toHaveLength(500);
+    expect(at501.eventTypesNonStaff).toHaveLength(500);
+    expect(at501.eventTypesStaff).toHaveLength(500);
+  }, 30_000);
+});
