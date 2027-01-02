@@ -12,7 +12,7 @@ export const Route = createFileRoute("/admin/catalogue")({
       prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
         limit: 100,
       }),
-      prefetchStatic(context, api.identity.organizations.getOrganization, {}),
+      prefetchStatic(context, api.identity.queries.getOrganization, {}),
     ]);
   },
   head: () => ({ meta: [{ title: "Catalogue · FabLab Admin" }] }),

@@ -2,7 +2,7 @@ import type { PaginationOptions } from "convex/server";
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { getProfileDisplayName } from "../../identity/service";
+import { getProfileDisplayName } from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { resolveScanLimit, sliceLookaheadPage } from "../../lib/invariants";

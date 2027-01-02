@@ -8,7 +8,7 @@ import { getBookingById } from "../../bookings/service";
 import {
   getActiveOrgMember,
   isActiveProfileAndMember,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { type Actor, actorIsStaffTier, requirePolicy } from "../../lib/authz";
 import { assertBoundedRows } from "../../lib/boundedRows";
 

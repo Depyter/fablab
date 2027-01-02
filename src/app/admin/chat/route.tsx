@@ -9,8 +9,8 @@ export const Route = createFileRoute("/admin/chat")({
   loader: async ({ context }) => {
     await Promise.allSettled([
       prefetchStatic(context, api.comms.chat.listConversations, {}),
-      prefetchStatic(context, api.identity.memberships.listMembers, {}),
-      prefetchStatic(context, api.identity.profiles.getMyProfile, {}),
+      prefetchStatic(context, api.identity.queries.listMembers, {}),
+      prefetchStatic(context, api.identity.queries.getMyProfile, {}),
     ]);
   },
   head: () => ({ meta: [{ title: "Chat · FabLab Admin" }] }),

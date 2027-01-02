@@ -1337,15 +1337,14 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       await rejects(call(), /unavailable/);
     }
 
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     const harleyMembership = members.find(
       (m) => m.email === "delivered+harley@resend.dev",
     );
     if (!harleyMembership) throw new Error("harley membership missing");
-    await ctx.tMaker.mutation(api.identity.memberships.removeMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.removeMember, {
       organizationId: orgId,
       membershipId: harleyMembership.membershipId,
     });

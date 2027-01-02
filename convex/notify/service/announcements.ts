@@ -11,7 +11,7 @@ import {
   getProfileById,
   isActiveOrgMembership,
   isProfileSuspendedProfile,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertNoControlChars } from "../../lib/invariants";
 import { idempotencyKey as buildIdempotencyKey } from "../../lib/notifications";

@@ -12,7 +12,7 @@ import {
   getMembershipForOrgUser,
   getOrganizationById,
   getProfileById,
-} from "../identity/service";
+} from "../identity/helpers";
 import { activeMembershipOrgRole, orgActorKindForRole } from "../lib/authz";
 import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";
 import {

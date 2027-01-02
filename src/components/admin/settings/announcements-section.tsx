@@ -24,7 +24,7 @@ export function AnnouncementsSection() {
     convexQuery(occurrencesApi.listUpcomingOccurrences, { limit: 50 }),
   );
   const organizationQuery = useQuery(
-    convexQuery(api.identity.organizations.getOrganization, {}),
+    convexQuery(api.identity.queries.getOrganization, {}),
   );
   const sendAnnouncement = useMutation(
     api.notify.announcements.sendAnnouncement,

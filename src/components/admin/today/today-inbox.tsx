@@ -30,7 +30,7 @@ const SKELETON_ROWS = ["a", "b", "c"] as const;
 export function TodayInbox() {
   const inboxQuery = useQuery(convexQuery(api.admin.queries.getStaffInbox, {}));
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
   const currentProfileId = profileQuery.data?._id;
   const confirmPayment = useMutation(api.bookings.payments.confirmPayment);

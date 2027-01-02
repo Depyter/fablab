@@ -12,7 +12,7 @@ import {
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import {
   assertEpochMs,
   compareStrings,

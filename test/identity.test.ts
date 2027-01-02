@@ -11,7 +11,7 @@ import {
   liftExpiredBan,
   MAX_BAN_LIFT_ATTEMPTS,
   MAX_PLATFORM_ADMIN_ROWS,
-} from "../convex/identity/service/profiles";
+} from "../convex/identity/helpers";
 import { MAX_DATE_MS } from "../convex/lib/invariants";
 import schema from "../convex/schema";
 import {
@@ -82,7 +82,7 @@ const syncAuth = (
     banExpiresAt?: number | null;
   },
 ) =>
-  t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
+  t.mutation(internal.identity.mutations.syncProfileFromAuthUpdate, {
     authUserId,
     name: "Maker",
     email: "delivered+maker@resend.dev",
@@ -99,14 +99,14 @@ const onDelete = (t: TestConvex, doc: Record<string, unknown>) =>
   t.mutation(internal.auth.onDelete, { model: "user", doc });
 
 const listMems = (a: TestActor, organizationId: Id<"organizations">) =>
-  a.query(api.identity.memberships.listMembers, { organizationId });
+  a.query(api.identity.queries.listMembers, { organizationId });
 
 const suspMem = (
   a: TestActor,
   organizationId: Id<"organizations">,
   membershipId: Id<"memberships">,
 ) =>
-  a.mutation(api.identity.memberships.suspendMember, {
+  a.mutation(api.identity.mutations.suspendMember, {
     organizationId,
     membershipId,
   });
@@ -116,13 +116,13 @@ const unsuspMem = (
   organizationId: Id<"organizations">,
   membershipId: Id<"memberships">,
 ) =>
-  a.mutation(api.identity.memberships.unsuspendMember, {
+  a.mutation(api.identity.mutations.unsuspendMember, {
     organizationId,
     membershipId,
   });
 
 const archOrg = (a: TestActor, organizationId: Id<"organizations">) =>
-  a.mutation(api.identity.organizations.archiveOrganization, {
+  a.mutation(api.identity.mutations.archiveOrganization, {
     organizationId,
   });
 
@@ -133,7 +133,7 @@ const upsert = (
   email: string,
   emailVerified?: boolean,
 ) =>
-  t.mutation(internal.identity.profiles.upsertProfileFromAuthUser, {
+  t.mutation(internal.identity.mutations.upsertProfileFromAuthUser, {
     authUserId,
     name,
     email,
@@ -145,10 +145,13 @@ const ban = (
   profileId: Id<"userProfile">,
   extra?: { reason?: string; expiresInSeconds?: number },
 ) =>
-  actor.mutation(api.identity.profiles.requestBanUser, { profileId, ...extra });
+  actor.mutation(api.identity.mutations.requestBanUser, {
+    profileId,
+    ...extra,
+  });
 
 const unban = (actor: TestActor, profileId: Id<"userProfile">) =>
-  actor.mutation(api.identity.profiles.requestUnbanUser, { profileId });
+  actor.mutation(api.identity.mutations.requestUnbanUser, { profileId });
 
 const invite = (
   actor: TestActor,
@@ -156,14 +159,14 @@ const invite = (
   email: string,
   role: "member" | "staff" = "member",
 ) =>
-  actor.mutation(api.identity.memberships.inviteMember, {
+  actor.mutation(api.identity.mutations.inviteMember, {
     organizationId,
     email,
     role,
   });
 
 const accept = (actor: TestActor, invitationId: Id<"invitations">) =>
-  actor.mutation(api.identity.memberships.acceptInvitation, { invitationId });
+  actor.mutation(api.identity.mutations.acceptInvitation, { invitationId });
 
 const setRole = (
   actor: TestActor,
@@ -171,7 +174,7 @@ const setRole = (
   membershipId: Id<"memberships">,
   role: "owner" | "member" | "staff" | "admin",
 ) =>
-  actor.mutation(api.identity.memberships.updateMemberRole, {
+  actor.mutation(api.identity.mutations.updateMemberRole, {
     organizationId,
     membershipId,
     role,
@@ -183,7 +186,7 @@ const banState = (
   suspended: boolean,
   extra?: { reason?: string; expiresAt?: number },
 ) =>
-  t.mutation(internal.identity.profiles.setProfileBanState, {
+  t.mutation(internal.identity.mutations.setProfileBanState, {
     profileId,
     suspended,
     ...extra,
@@ -195,7 +198,7 @@ const liftBan = (
   expectedBanExpiresAt: number,
   attempt?: number,
 ) =>
-  t.mutation(internal.identity.profiles.liftExpiredBanInternal, {
+  t.mutation(internal.identity.mutations.liftExpiredBanInternal, {
     profileId,
     expectedBanExpiresAt,
     ...(attempt !== undefined ? { attempt } : {}),
@@ -214,14 +217,14 @@ const actorCtx = (
   });
 
 const getOrg = (actor: TestActor, organizationId: Id<"organizations">) =>
-  actor.query(api.identity.organizations.getOrganization, { organizationId });
+  actor.query(api.identity.queries.getOrganization, { organizationId });
 
 const updateOrg = (
   actor: TestActor,
   organizationId: Id<"organizations">,
   patch: { name?: string; timeZone?: string; currency?: string },
 ) =>
-  actor.mutation(api.identity.organizations.updateOrganization, {
+  actor.mutation(api.identity.mutations.updateOrganization, {
     organizationId,
     ...patch,
   });
@@ -369,7 +372,7 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
   test("org creation is privilege-gated; slug uniqueness enforced", async () => {
     const ctx = await setupUsers();
     const create = (a: TestActor, name: string) =>
-      a.mutation(api.identity.organizations.createOrganization, { name });
+      a.mutation(api.identity.mutations.createOrganization, { name });
     await expect(create(ctx.tHarley, "Harley Org")).rejects.toThrow(
       /org.create/,
     );
@@ -379,7 +382,7 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
       /slug already taken/,
     );
     const mine = await ctx.tMaker.query(
-      api.identity.organizations.listMyOrganizations,
+      api.identity.queries.listMyOrganizations,
       {},
     );
     expect(mine).toHaveLength(1);
@@ -398,7 +401,7 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
     );
     expect(acc.alreadyMember).toBe(false);
     const orgs = await ctx.tHarley.query(
-      api.identity.organizations.listMyOrganizations,
+      api.identity.queries.listMyOrganizations,
       {},
     );
     expect(orgs[0]?.role).toBe("staff");
@@ -409,19 +412,15 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
     await updateOrg(ctx.tMaker, orgId, { name: "Renamed Lab" });
     expect((await getOrg(ctx.tMaker, orgId)).name).toBe("Renamed Lab");
 
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     expect(members).toHaveLength(2);
     expect(members.some((m) => m.email === "delivered+harley@resend.dev")).toBe(
       true,
     );
 
-    const prof = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
-      {},
-    );
+    const prof = await ctx.tHarley.query(api.identity.queries.getMyProfile, {});
     expect(prof.memberships).toHaveLength(1);
     expect(prof.memberships[0]?.organizationName).toBe("Renamed Lab");
   });
@@ -436,10 +435,9 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
       "delivered+harley@resend.dev",
       "member",
     );
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     const ownerM = members.find((m) => m.role === "owner");
     const memM = members.find((m) => m.role === "member");
     if (!ownerM || !memM) throw new Error("memberships missing");
@@ -449,10 +447,9 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
     ).rejects.toThrow(/last owner/);
     await setRole(ctx.tMaker, orgId, memM.membershipId, "owner");
     await setRole(ctx.tHarley, orgId, ownerM.membershipId, "member");
-    const after = await ctx.tHarley.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const after = await ctx.tHarley.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     expect(after.find((m) => m.role === "owner")?.email).toBe(
       "delivered+harley@resend.dev",
     );
@@ -463,7 +460,7 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
     await createOrg(ctx, "Suspend Lab");
     await banState(ctx.t, ctx.makerId, true, { reason: "abuse" });
     const listOrgs = () =>
-      ctx.tMaker.query(api.identity.organizations.listMyOrganizations, {});
+      ctx.tMaker.query(api.identity.queries.listMyOrganizations, {});
     await expect(listOrgs()).rejects.toThrow(/suspended/);
     await banState(ctx.t, ctx.makerId, true, { expiresAt: Date.now() - 1000 });
     expect(await listOrgs()).toHaveLength(1);
@@ -479,26 +476,22 @@ describe("Phase 1 identity: organizations, memberships, suspension", () => {
       "delivered+harley@resend.dev",
       "member",
     );
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     const harleyMem = members.find((m) => m.role === "member");
     if (!harleyMem) throw new Error("harley membership missing");
 
-    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
       organizationId: orgId,
       membershipId: harleyMem.membershipId,
     });
     await expect(getOrg(ctx.tHarley, orgId)).rejects.toThrow(/suspended/);
     expect(
-      await ctx.tHarley.query(
-        api.identity.organizations.listMyOrganizations,
-        {},
-      ),
+      await ctx.tHarley.query(api.identity.queries.listMyOrganizations, {}),
     ).toHaveLength(1);
 
-    await ctx.tMaker.mutation(api.identity.memberships.unsuspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.unsuspendMember, {
       organizationId: orgId,
       membershipId: harleyMem.membershipId,
     });
@@ -641,7 +634,7 @@ describe("Phase 1 review regressions", () => {
     });
     expect(baBanSynced?.banExpiresAt).toBeUndefined();
 
-    await t.mutation(internal.identity.profiles.suspendProfileOnAuthDelete, {
+    await t.mutation(internal.identity.mutations.suspendProfileOnAuthDelete, {
       authUserId: makerAuthId,
     });
     await expect(unban(tAera, makerId)).rejects.toThrow(/deleted account/);
@@ -706,7 +699,7 @@ describe("Phase 1 review regressions", () => {
     await setRole(tAera, orgId, harleyM.membershipId, "owner");
     await suspMem(tAera, orgId, harleyM.membershipId);
     await unsuspMem(tAera, orgId, harleyM.membershipId);
-    await tAera.mutation(api.identity.memberships.removeMember, {
+    await tAera.mutation(api.identity.mutations.removeMember, {
       organizationId: orgId,
       membershipId: harleyM.membershipId,
     });
@@ -723,7 +716,7 @@ describe("Phase 1 review regressions", () => {
       oId: Id<"organizations">,
       iId: Id<"invitations">,
     ) =>
-      a.mutation(api.identity.memberships.revokeInvitation, {
+      a.mutation(api.identity.mutations.revokeInvitation, {
         organizationId: oId,
         invitationId: iId,
       });
@@ -798,7 +791,7 @@ describe("Phase 1 review regressions", () => {
         profilePicFileId?: Id<"fileRecords">;
         name?: string;
       },
-    ) => actor.mutation(api.identity.profiles.updateMyProfile, args);
+    ) => actor.mutation(api.identity.mutations.updateMyProfile, args);
 
     const cleanPic = await seedFile(t, makerId, "pic.png", {
       moderationStatus: "clean",
@@ -860,17 +853,16 @@ describe("Phase 1 review regressions", () => {
       const pic = await seedFile(t, makerId, name, opts);
       await patchUser(t, makerId, { profilePic: pic.storageId });
       const myProfile = await tMaker.query(
-        api.identity.profiles.getMyProfile,
+        api.identity.queries.getMyProfile,
         {},
       );
       expect(myProfile.profilePicUrl).toBeNull();
       expect(myProfile).not.toHaveProperty("profilePic");
       expect(JSON.stringify(myProfile)).not.toContain(pic.storageId);
       if (opts.status === "flagged") {
-        const members = await tMaker.query(
-          api.identity.memberships.listMembers,
-          { organizationId: orgId },
-        );
+        const members = await tMaker.query(api.identity.queries.listMembers, {
+          organizationId: orgId,
+        });
         expect(
           members.find((m) => m.userProfileId === makerId)?.profilePicUrl,
         ).toBeNull();
@@ -896,12 +888,12 @@ describe("Phase 1 review regressions", () => {
       [{ name: "Bad Currency", currency: "php" }, /Currency/],
     ] as const) {
       await expect(
-        tMaker.mutation(api.identity.organizations.createOrganization, args),
+        tMaker.mutation(api.identity.mutations.createOrganization, args),
       ).rejects.toThrow(err);
     }
 
     const created = await tMaker.mutation(
-      api.identity.organizations.createOrganization,
+      api.identity.mutations.createOrganization,
       {
         name: "  Valid Lab!! ",
         slug: "  My Cool Lab!! ",
@@ -1416,7 +1408,7 @@ describe("Phase 1 review regressions", () => {
   test("getProfileByAuthSubjectInternal and getActorContextInternal enforce subject lookup, org bounds, and exact ban expiry", async () => {
     const ctx = await setupUsers();
     const bySub = (subject: string) =>
-      ctx.t.query(internal.identity.profiles.getProfileByAuthSubjectInternal, {
+      ctx.t.query(internal.identity.queries.getProfileByAuthSubjectInternal, {
         subject,
       });
     expect(await bySub("missing-subject")).toBeNull();
@@ -1699,7 +1691,7 @@ describe("Phase 1 review regressions", () => {
       async (load) => await expect(load()).rejects.toThrow(/Account suspended/),
     );
     await expect(
-      tMaker.query(api.identity.profiles.getMyProfile, {}),
+      tMaker.query(api.identity.queries.getMyProfile, {}),
     ).rejects.toThrow(/Account suspended/);
 
     await unban(tHarley, makerId);
@@ -1944,7 +1936,7 @@ describe("WS-I2 stored-email normalization regressions (T02-01)", () => {
         .first(),
     );
     if (!membership) throw new Error("membership missing");
-    await tMaker.mutation(api.identity.memberships.removeMember, {
+    await tMaker.mutation(api.identity.mutations.removeMember, {
       organizationId: orgId,
       membershipId: membership._id,
     });

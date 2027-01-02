@@ -24,7 +24,7 @@ import {
   getMembership,
   getProfileById,
   isProfileSuspendedProfile,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import {
   compareByCreationAsc,
   compareByCreationDesc,

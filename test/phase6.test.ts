@@ -1320,7 +1320,7 @@ describe("Phase 6 authz wrappers and guards", () => {
     for (const c of staffCalls(ctx.tHarley))
       await throws(c(), /insufficient-role/);
     for (const profileId of [harleyId, ctx.makerId]) {
-      await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+      await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
         profileId,
         suspended: true,
         reason: "phase6 authz test",
@@ -1565,7 +1565,7 @@ describe("Phase 6 review regression fixes", () => {
     const ev = await createEvent(ctx, org, "ann-bounds");
     for (const actor of [ctx.tHarley, dana.t])
       await regOcc(actor, org, ev.occurrence._id);
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
       profileId: dana.id,
       suspended: true,
       reason: "announcement regression test",

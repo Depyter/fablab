@@ -15,7 +15,7 @@ import {
   listRegistrationDocsByOrgStatus,
   summarizeFeedbackForOrg,
 } from "../events/service";
-import { getProfileDisplayName } from "../identity/service";
+import { getProfileDisplayName } from "../identity/helpers";
 import {
   assertEpochMs,
   compareByCreationAsc,

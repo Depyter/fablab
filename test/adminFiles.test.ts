@@ -421,7 +421,7 @@ describe("filesGateway/admin moderation queue", () => {
     );
     expect(uploaderStatuses.map((row) => row.fileId)).toEqual([uploadId]);
 
-    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: defaultOrg,
     });
     const afterArchive = await otherStaff.t.query(

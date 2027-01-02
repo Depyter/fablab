@@ -119,7 +119,7 @@ export function BookingActions({
   embedded = false,
 }: BookingActionsProps) {
   const profileQuery = useQuery({
-    ...convexQuery(api.identity.profiles.getMyProfile, {}),
+    ...convexQuery(api.identity.queries.getMyProfile, {}),
     retry: false,
   });
   const updateBookingStatus = useMutation(
@@ -131,7 +131,7 @@ export function BookingActions({
   const viewerId = profile?._id;
   const viewerCanAct = canStaffAct(profile, participantProfileId);
   const staffQuery = useQuery({
-    ...convexQuery(api.identity.memberships.listAssignableStaff, {}),
+    ...convexQuery(api.identity.queries.listAssignableStaff, {}),
     enabled: viewerCanAct,
     retry: false,
   });

@@ -8,7 +8,7 @@ import {
   getProfileById,
   isProfileSuspendedProfile,
   listOrgMembershipsByRole,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import {
   actorCanViewEmails,

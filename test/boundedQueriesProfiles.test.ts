@@ -11,7 +11,7 @@ import {
   MAX_PROFILE_MEMBERSHIP_SCAN,
   MAX_PROFILE_MEMBERSHIP_SUMMARIES,
   upsertProfileFromAuthUser,
-} from "../convex/identity/service/profiles";
+} from "../convex/identity/helpers";
 import { assertBoundedRows } from "../convex/lib/boundedRows";
 
 type FakeRow = { _id: string; _creationTime: number; [field: string]: unknown };
@@ -199,7 +199,7 @@ const callGetMyProfile = (db: ReturnType<typeof createFakeDb>) =>
 describe("identity profiles bounded query discipline", () => {
   test("profiles service contains no unbounded .collect() call sites", () => {
     const source = readFileSync(
-      path.resolve("convex/identity/service/profiles.ts"),
+      path.resolve("convex/identity/helpers.ts"),
       "utf8",
     );
     expect(source).not.toMatch(/\.collect\s*\(/);

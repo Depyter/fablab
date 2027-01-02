@@ -24,10 +24,10 @@ export function ChatLayout() {
     convexQuery(api.comms.chat.listConversations, {}),
   );
   const membersQuery = useQuery(
-    convexQuery(api.identity.memberships.listMembers, {}),
+    convexQuery(api.identity.queries.listMembers, {}),
   );
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
 
   const { data: conversations, isPending: conversationsPending } =

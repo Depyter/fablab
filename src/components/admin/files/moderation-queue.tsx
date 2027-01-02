@@ -313,7 +313,7 @@ export function ModerationQueue() {
     null,
   );
   const organizationQuery = useQuery(
-    convexQuery(api.identity.organizations.getOrganization, {}),
+    convexQuery(api.identity.queries.getOrganization, {}),
   );
   const orgTimeZone = organizationQuery.data?.timeZone;
   const { busyIds, handleRetry } = useRetry();

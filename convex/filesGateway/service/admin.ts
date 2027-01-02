@@ -9,7 +9,7 @@ import {
   getProfileDisplayName,
   isProfileSuspendedProfile,
   resolveDefaultOrganizationMembershipForProfile,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import {
   compareByCreationDesc,

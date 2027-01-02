@@ -17,13 +17,13 @@ export type ChatAddableMemberDto = FunctionReturnType<
   typeof api.comms.chat.listAddableMembers
 >[number];
 export type OrgMemberDto = FunctionReturnType<
-  typeof api.identity.memberships.listMembers
+  typeof api.identity.queries.listMembers
 >[number];
 export type PresenceDto = FunctionReturnType<
   typeof api.comms.presence.listPresence
 >[number];
 export type MyProfileDto = FunctionReturnType<
-  typeof api.identity.profiles.getMyProfile
+  typeof api.identity.queries.getMyProfile
 >;
 export type ThreadStatusDto = NonNullable<
   FunctionReturnType<typeof api.comms.chat.getThreadStatus>

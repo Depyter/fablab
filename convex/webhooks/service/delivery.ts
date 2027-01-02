@@ -16,7 +16,7 @@ import type { ActionCtx, MutationCtx, QueryCtx } from "../../_generated/server";
 import {
   getOrganizationById,
   isOrganizationActive,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 import { truncateUtf16Safe } from "../../lib/text";

@@ -46,7 +46,7 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
         // verified-email allowlist server-side; Better Auth roles grant nothing.
         onCreate: async (ctx, user) => {
           await ctx.runMutation(
-            internal.identity.profiles.upsertProfileFromAuthUser,
+            internal.identity.mutations.upsertProfileFromAuthUser,
             {
               authUserId: user._id,
               name: user.name,
@@ -57,7 +57,7 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
         },
         onUpdate: async (ctx, newUser) => {
           await ctx.runMutation(
-            internal.identity.profiles.syncProfileFromAuthUpdate,
+            internal.identity.mutations.syncProfileFromAuthUpdate,
             {
               authUserId: newUser._id,
               name: newUser.name,
@@ -70,7 +70,7 @@ export const authComponent = createClient<DataModel, typeof authSchema>(
         },
         onDelete: async (ctx, user) => {
           await ctx.runMutation(
-            internal.identity.profiles.suspendProfileOnAuthDelete,
+            internal.identity.mutations.suspendProfileOnAuthDelete,
             { authUserId: user._id },
           );
         },

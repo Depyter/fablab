@@ -276,7 +276,7 @@ describe("Phase 5 publishing & discovery", () => {
       [ctx.tHarley, { description: "member edit" }, /Forbidden/],
     ] as const) {
       await rejects(
-        actor.mutation(api.identity.organizations.updateOrganization, {
+        actor.mutation(api.identity.mutations.updateOrganization, {
           organizationId: orgId,
           ...args,
         }),
@@ -284,13 +284,13 @@ describe("Phase 5 publishing & discovery", () => {
       );
     }
 
-    await ctx.tMaker.mutation(api.identity.organizations.updateOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.updateOrganization, {
       organizationId: orgId,
       description: "  A community workshop  ",
       websiteUrl: " https://example.org/lab ",
     });
     expect(
-      await ctx.tMaker.query(api.identity.organizations.getOrganization, {
+      await ctx.tMaker.query(api.identity.queries.getOrganization, {
         organizationId: orgId,
       }),
     ).toMatchObject({
@@ -298,12 +298,7 @@ describe("Phase 5 publishing & discovery", () => {
       websiteUrl: "https://example.org/lab",
     });
     expect(
-      (
-        await ctx.tMaker.query(
-          api.identity.organizations.listMyOrganizations,
-          {},
-        )
-      )[0],
+      (await ctx.tMaker.query(api.identity.queries.listMyOrganizations, {}))[0],
     ).toMatchObject({
       description: "A community workshop",
       websiteUrl: "https://example.org/lab",
@@ -320,13 +315,13 @@ describe("Phase 5 publishing & discovery", () => {
     });
     expect(await pubOrg(ctx, "missing-org")).toBeNull();
 
-    await ctx.tMaker.mutation(api.identity.organizations.updateOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.updateOrganization, {
       organizationId: orgId,
       websiteUrl: "https://Example.ORG",
     });
     expect(
       (
-        await ctx.tMaker.query(api.identity.organizations.getOrganization, {
+        await ctx.tMaker.query(api.identity.queries.getOrganization, {
           organizationId: orgId,
         })
       ).websiteUrl,
@@ -350,7 +345,7 @@ describe("Phase 5 publishing & discovery", () => {
     });
     expect((await pubOrg(ctx, "phase-5-lab"))?.publicEventTypeCount).toBe(1);
 
-    await ctx.tMaker.mutation(api.identity.organizations.updateOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.updateOrganization, {
       organizationId: orgId,
       description: "",
       websiteUrl: "   ",
@@ -359,7 +354,7 @@ describe("Phase 5 publishing & discovery", () => {
     expect(cleared?.description).toBeNull();
     expect(cleared?.websiteUrl).toBeNull();
 
-    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: orgId,
     });
     await expectArchivedOrgHidden(ctx, "phase-5-lab", "public-class");
@@ -457,7 +452,7 @@ describe("Phase 5 publishing & discovery", () => {
   test("public discovery: filters, strict DTOs, unlisted/private/archived privacy, ical", async () => {
     const ctx = await setupUsers();
     const orgId = await createOrg(ctx, "Discovery Lab");
-    await ctx.tMaker.mutation(api.identity.organizations.updateOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.updateOrganization, {
       organizationId: orgId,
       description: "Discover us",
       websiteUrl: "https://discovery.example.org",
@@ -679,7 +674,7 @@ describe("Phase 5 publishing & discovery", () => {
       slug: "hidden",
       name: "Hidden Event",
     });
-    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: archivedOrgId,
     });
     await expectArchivedOrgHidden(ctx, "archived-discovery", "hidden");
@@ -1113,7 +1108,7 @@ describe("Phase 5 registration ops", () => {
       if (!m) throw new Error("dana membership missing");
       return m._id;
     });
-    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
       organizationId: orgId,
       membershipId: danaMembershipId,
     });
@@ -1502,7 +1497,7 @@ describe("Phase 5 authz wrappers", () => {
       await rejects(call(), /Unauthenticated/);
     }
 
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
       profileId: harleyId,
       suspended: true,
       reason: "test suspension",

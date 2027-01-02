@@ -34,10 +34,10 @@ const INVITE_ROLES: ReadonlyArray<EnumSelectOption<InviteRole>> = [
 ];
 export function InviteForm() {
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
   const canInvite = viewerHasRole(profileQuery.data, ["owner", "admin"]);
-  const inviteMember = useMutation(api.identity.memberships.inviteMember);
+  const inviteMember = useMutation(api.identity.mutations.inviteMember);
   const { pending, run } = useAdminAction();
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<InviteRole>("member");

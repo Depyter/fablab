@@ -2057,7 +2057,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
         .first(),
     );
     if (!danaMembership) throw new Error("dana membership missing");
-    await ctx.tMaker.mutation(api.identity.memberships.removeMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.removeMember, {
       organizationId: orgId,
       membershipId: danaMembership._id,
     });

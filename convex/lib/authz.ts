@@ -35,7 +35,7 @@ import {
   getProfileByUserId,
   isProfileSuspendedProfile,
   resolveDefaultOrganizationMembershipForProfile,
-} from "../identity/service";
+} from "../identity/helpers";
 import { type RateLimitName, rateLimiter } from "../ratelimit";
 
 /**

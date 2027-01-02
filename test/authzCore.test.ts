@@ -390,12 +390,12 @@ describe("convex/lib/authz core helpers", () => {
 
 const getProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
   a.query(
-    api.identity.profiles.getMyProfile,
+    api.identity.queries.getMyProfile,
     oId ? { organizationId: oId } : {},
   );
 const updProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
   a.mutation(
-    api.identity.profiles.updateMyProfile,
+    api.identity.mutations.updateMyProfile,
     oId ? { organizationId: oId } : {},
   );
 const PNG_BYTES = new Uint8Array([
@@ -417,10 +417,10 @@ const trackAction = async (
   });
 };
 const getOrg = (a: TestActor, oId: OId) =>
-  a.query(api.identity.organizations.getOrganization, { organizationId: oId });
+  a.query(api.identity.queries.getOrganization, { organizationId: oId });
 const makeOrg = async (ctx: TestSetup, name: string, slug: string) =>
   (
-    await ctx.tMaker.mutation(api.identity.organizations.createOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.createOrganization, {
       name,
       slug,
     })
@@ -670,7 +670,7 @@ describe("convex-test authz wrapper parity", () => {
 
     for (let i = 0; i < 12; i++) {
       await expect(
-        ctx.tMaker.mutation(api.identity.memberships.inviteMember, {
+        ctx.tMaker.mutation(api.identity.mutations.inviteMember, {
           organizationId: archivedOrg,
           email: `archived-invite-${i}@example.test`,
           role: "member",
@@ -678,7 +678,7 @@ describe("convex-test authz wrapper parity", () => {
       ).rejects.toThrow(/Organization archived/);
     }
     await expect(
-      ctx.tMaker.mutation(api.identity.memberships.inviteMember, {
+      ctx.tMaker.mutation(api.identity.mutations.inviteMember, {
         organizationId: activeOrg,
         email: "valid-after-invalid@example.test",
         role: "member",

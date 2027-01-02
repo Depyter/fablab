@@ -1193,7 +1193,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       startsAt: start + 6 * HOUR_MS,
       endsAt: start + 7 * HOUR_MS,
     });
-    await e1.m.mutation(api.identity.organizations.archiveOrganization, {});
+    await e1.m.mutation(api.identity.mutations.archiveOrganization, {});
     await e1.outbox();
     expect(await e1.notifs(pendingArch.bookingId)).toHaveLength(0);
     await flushScheduledFunctions(ctx.t);

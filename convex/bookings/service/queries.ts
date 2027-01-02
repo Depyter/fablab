@@ -15,7 +15,7 @@ import {
   resolveFileRef,
   resolveFileRefForStorageId,
 } from "../../filesGateway/service";
-import { getProfileById } from "../../identity/service";
+import { getProfileById } from "../../identity/helpers";
 import {
   compareByCreationAsc,
   compareByCreationDesc,

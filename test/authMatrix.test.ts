@@ -91,7 +91,7 @@ type EndpointCase = {
 async function setupMatrix(): Promise<MatrixFixture> {
   const ctx = await setupUsers();
   const { organizationId } = await ctx.tMaker.mutation(
-    api.identity.organizations.createOrganization,
+    api.identity.mutations.createOrganization,
     { name: "Auth Matrix Lab", slug: "auth-matrix-lab" },
   );
   await addMember(ctx, organizationId, ctx.harleyId, "member");
@@ -182,7 +182,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
 
   const tOther = mustExtra("ws-d-other-org").t;
   const { organizationId: otherOrganizationId } = await tOther.mutation(
-    api.identity.organizations.createOrganization,
+    api.identity.mutations.createOrganization,
     { name: "Auth Matrix Other Org", slug: "auth-matrix-other-org" },
   );
   const archivedOrgSlug = "auth-matrix-archived-org";
@@ -913,10 +913,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("fileId"),
   },
   {
-    ref: "api.identity.memberships.inviteMember",
+    ref: "api.identity.mutations.inviteMember",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.identity.memberships.inviteMember, {
+      a.mutation(api.identity.mutations.inviteMember, {
         ...orgArg(fx),
         email: `${fx.nextUnique("invite")}@example.test`,
         role: "member",
@@ -924,42 +924,42 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("invitationId"),
   },
   {
-    ref: "api.identity.memberships.listAssignableStaff",
+    ref: "api.identity.queries.listAssignableStaff",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.identity.memberships.listAssignableStaff, orgArg(fx)),
+      a.query(api.identity.queries.listAssignableStaff, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {
-    ref: "api.identity.memberships.listMembers",
+    ref: "api.identity.queries.listMembers",
     access: "member",
-    call: (a, fx) => a.query(api.identity.memberships.listMembers, orgArg(fx)),
+    call: (a, fx) => a.query(api.identity.queries.listMembers, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {
-    ref: "api.identity.memberships.suspendMember",
+    ref: "api.identity.mutations.suspendMember",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.identity.memberships.suspendMember, {
+      a.mutation(api.identity.mutations.suspendMember, {
         ...orgArg(fx),
         membershipId: fx.victimMembershipId,
       }),
     assertAllowed: expectNull,
   },
   {
-    ref: "api.identity.organizations.archiveOrganization",
+    ref: "api.identity.mutations.archiveOrganization",
     access: "owner",
     isolated: true,
     call: (a, fx) =>
-      a.mutation(api.identity.organizations.archiveOrganization, orgArg(fx)),
+      a.mutation(api.identity.mutations.archiveOrganization, orgArg(fx)),
     assertAllowed: expectNull,
   },
   {
-    ref: "api.identity.organizations.createOrganization",
+    ref: "api.identity.mutations.createOrganization",
     access: "org-create",
     call: (a, fx) => {
       const suffix = fx.nextUnique("org");
-      return a.mutation(api.identity.organizations.createOrganization, {
+      return a.mutation(api.identity.mutations.createOrganization, {
         name: `Auth Matrix Created ${suffix}`,
         slug: `auth-matrix-created-${suffix}`,
       });
@@ -971,37 +971,36 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.identity.organizations.getOrganization",
+    ref: "api.identity.queries.getOrganization",
     access: "member",
-    call: (a, fx) =>
-      a.query(api.identity.organizations.getOrganization, orgArg(fx)),
+    call: (a, fx) => a.query(api.identity.queries.getOrganization, orgArg(fx)),
     assertAllowed: (r, fx) =>
       expect(r).toMatchObject({ _id: fx.organizationId, slug: fx.orgSlug }),
   },
   {
-    ref: "api.identity.organizations.updateOrganization",
+    ref: "api.identity.mutations.updateOrganization",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.identity.organizations.updateOrganization, {
+      a.mutation(api.identity.mutations.updateOrganization, {
         ...orgArg(fx),
         description: "Auth matrix update",
       }),
     assertAllowed: expectNull,
   },
   {
-    ref: "api.identity.profiles.getMyProfile",
+    ref: "api.identity.queries.getMyProfile",
     access: "authenticated",
-    call: (a) => a.query(api.identity.profiles.getMyProfile, {}),
+    call: (a) => a.query(api.identity.queries.getMyProfile, {}),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         memberships: expect.any(Array),
       }),
   },
   {
-    ref: "api.identity.profiles.requestBanUser",
+    ref: "api.identity.mutations.requestBanUser",
     access: "platform-admin",
     call: (a, fx) =>
-      a.mutation(api.identity.profiles.requestBanUser, {
+      a.mutation(api.identity.mutations.requestBanUser, {
         ...orgArg(fx),
         profileId: fx.memberProfileId,
         reason: "auth matrix probe",
@@ -1009,10 +1008,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectNull,
   },
   {
-    ref: "api.identity.profiles.requestUnbanUser",
+    ref: "api.identity.mutations.requestUnbanUser",
     access: "platform-admin",
     call: (a, fx) =>
-      a.mutation(api.identity.profiles.requestUnbanUser, {
+      a.mutation(api.identity.mutations.requestUnbanUser, {
         ...orgArg(fx),
         profileId: fx.memberProfileId,
       }),
@@ -1626,7 +1625,7 @@ describe("runtime authz wrapper matrix", () => {
     }
 
     const createOrgEp = endpointByRef(
-      "api.identity.organizations.createOrganization",
+      "api.identity.mutations.createOrganization",
     );
     createOrgEp.assertAllowed?.(
       await createOrgEp.call(fx.actors.otherOrgMember, fx),
@@ -1645,7 +1644,7 @@ describe("runtime authz wrapper matrix", () => {
     await expectRejected(
       "platform.admin non-member explicit org update",
       fx.actors.platformAdminMember.mutation(
-        api.identity.organizations.updateOrganization,
+        api.identity.mutations.updateOrganization,
         {
           organizationId: fx.otherOrganizationId,
           description: "platform admin cannot bypass org membership",
@@ -1790,7 +1789,7 @@ describe("runtime authz wrapper matrix", () => {
 
   test("isolated owner tier: archiveOrganization is owner/platform-admin only", async () => {
     const endpoint = endpointByRef(
-      "api.identity.organizations.archiveOrganization",
+      "api.identity.mutations.archiveOrganization",
     );
     const fx = await setupMatrix();
     for (const [label, actor, pattern] of isolatedOwnerRejections(fx)) {

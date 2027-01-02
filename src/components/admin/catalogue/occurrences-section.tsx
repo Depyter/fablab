@@ -146,7 +146,7 @@ export function OccurrencesSection() {
     convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
   );
   const organizationQuery = useQuery(
-    convexQuery(api.identity.organizations.getOrganization, {}),
+    convexQuery(api.identity.queries.getOrganization, {}),
   );
   const orgTimeZone = organizationQuery.data?.timeZone;
 

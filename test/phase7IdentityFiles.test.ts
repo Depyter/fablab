@@ -46,14 +46,14 @@ async function inviteAccept(
   accepter: TestActor,
 ) {
   const { invitationId } = await ctx.tMaker.mutation(
-    api.identity.memberships.inviteMember,
+    api.identity.mutations.inviteMember,
     {
       organizationId: orgId,
       email,
       role,
     },
   );
-  await accepter.mutation(api.identity.memberships.acceptInvitation, {
+  await accepter.mutation(api.identity.mutations.acceptInvitation, {
     invitationId,
   });
 }
@@ -82,12 +82,12 @@ async function insertModFile(
 
 const myProfile = (a: TestActor, orgId?: Id<"organizations">) =>
   a.query(
-    api.identity.profiles.getMyProfile,
+    api.identity.queries.getMyProfile,
     orgId ? { organizationId: orgId } : {},
   );
 const getOrg = (a: TestActor, orgId?: Id<"organizations">) =>
   a.query(
-    api.identity.organizations.getOrganization,
+    api.identity.queries.getOrganization,
     orgId ? { organizationId: orgId } : {},
   );
 
@@ -146,7 +146,7 @@ describe("Phase 7.2 identity gap coverage", () => {
       name: "Default Org B",
     });
 
-    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: orgA,
     });
     const afterArch = await myProfile(ctx.tHarley);
@@ -207,29 +207,28 @@ describe("Phase 7.2 identity gap coverage", () => {
       ctx.makerId,
       "owner.png",
     );
-    await ctx.tMaker.mutation(api.identity.profiles.updateMyProfile, {
+    await ctx.tMaker.mutation(api.identity.mutations.updateMyProfile, {
       profilePic: ownerPic,
     });
 
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     const danaMem = members.find((m) => m.userProfileId === dana.id);
     if (!danaMem || !members.find((m) => m.userProfileId === eve.id))
       throw new Error("staff membership missing");
-    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
       organizationId: orgId,
       membershipId: danaMem.membershipId,
     });
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
       profileId: eve.id,
       suspended: true,
       reason: "test suspension",
     });
 
     const listStaff = (a: TestActor | TestSetup["t"]) =>
-      a.query(api.identity.memberships.listAssignableStaff, {
+      a.query(api.identity.queries.listAssignableStaff, {
         organizationId: orgId,
       });
     const assignable = await listStaff(ctx.tMaker);
@@ -255,12 +254,12 @@ describe("Phase 7.2 identity gap coverage", () => {
         autoJoinRole: "member",
       });
     });
-    await ctx.tMaker.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tMaker.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: orgArchived,
     });
 
     const profileId = await ctx.t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
+      internal.identity.mutations.upsertProfileFromAuthUser,
       {
         authUserId: "auto-join-user",
         name: "Auto Joiner",
@@ -286,7 +285,7 @@ describe("Phase 7.2 identity gap coverage", () => {
     expect(mems.some((m) => m.organizationId === orgArchived)).toBe(false);
 
     const replayId = await ctx.t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
+      internal.identity.mutations.upsertProfileFromAuthUser,
       {
         authUserId: "auto-join-user",
         name: "Auto Joiner Updated",

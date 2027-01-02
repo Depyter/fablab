@@ -21,7 +21,7 @@ import { resolveFileRefForStorageId } from "../filesGateway/service";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
-} from "../identity/service";
+} from "../identity/helpers";
 import { compareByCreationAsc, compareStrings } from "../lib/invariants";
 import { isModerationVisible } from "../lib/moderationState";
 

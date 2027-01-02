@@ -6,7 +6,7 @@ export const Route = createFileRoute("/admin/bookings")({
   loader: async ({ context }) => {
     await Promise.allSettled([
       prefetchStatic(context, api.bookings.bookings.listBookings, {}),
-      prefetchStatic(context, api.identity.memberships.listMembers, {}),
+      prefetchStatic(context, api.identity.queries.listMembers, {}),
     ]);
   },
   head: () => ({ meta: [{ title: "Bookings · FabLab Admin" }] }),

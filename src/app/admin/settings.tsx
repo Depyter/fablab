@@ -7,15 +7,13 @@ export const Route = createFileRoute("/admin/settings")({
   loader: async ({ context }) => {
     const profilePromise = prefetchStatic(
       context,
-      api.identity.profiles.getMyProfile,
+      api.identity.queries.getMyProfile,
       {},
     ).catch(() => null);
     const requests: Array<Promise<unknown>> = [
-      prefetchStatic(
-        context,
-        api.identity.organizations.getOrganization,
-        {},
-      ).catch(() => null),
+      prefetchStatic(context, api.identity.queries.getOrganization, {}).catch(
+        () => null,
+      ),
       prefetchStatic(
         context,
         api.notify.settings.getNotificationSettings,

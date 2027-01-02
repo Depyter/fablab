@@ -18,7 +18,7 @@ export const Route = createFileRoute("/admin/bookings/$bookingId")({
       prefetchStatic(context, api.bookings.queries.listBookingAuditEvents, {
         bookingId,
       }),
-      prefetchStatic(context, api.identity.memberships.listAssignableStaff, {}),
+      prefetchStatic(context, api.identity.queries.listAssignableStaff, {}),
     ]);
   },
   head: () => ({ meta: [{ title: "Booking · FabLab Admin" }] }),

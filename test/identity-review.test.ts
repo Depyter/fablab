@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { api, components, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
 import { createAuthOptions } from "../convex/auth";
-import { isProfileSuspendedProfile } from "../convex/identity/service/profiles";
+import { isProfileSuspendedProfile } from "../convex/identity/helpers";
 import {
   addMember,
   createOrg,
@@ -122,14 +122,14 @@ const banUser = (
   reason: string,
   expiresInSeconds?: number,
 ) =>
-  ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+  ctx.tAera.mutation(api.identity.mutations.requestBanUser, {
     profileId,
     reason,
     ...(expiresInSeconds !== undefined ? { expiresInSeconds } : {}),
   });
 
 const unbanUser = (ctx: TestSetup, profileId: Id<"userProfile">) =>
-  ctx.tAera.mutation(api.identity.profiles.requestUnbanUser, { profileId });
+  ctx.tAera.mutation(api.identity.mutations.requestUnbanUser, { profileId });
 
 const invite = (
   ctx: TestSetup,
@@ -137,19 +137,19 @@ const invite = (
   email: string,
   role: "member" | "staff" = "member",
 ) =>
-  ctx.tMaker.mutation(api.identity.memberships.inviteMember, {
+  ctx.tMaker.mutation(api.identity.mutations.inviteMember, {
     organizationId: org,
     email,
     role,
   });
 
 const acceptInv = (actor: TestActor, invitationId: Id<"invitations">) =>
-  actor.mutation(api.identity.memberships.acceptInvitation, { invitationId });
+  actor.mutation(api.identity.mutations.acceptInvitation, { invitationId });
 
 describe("identity + auth review regressions (P1/P2)", () => {
   test("last-admin guard queries by_platformAdmin bounded index instead of scanning userProfile", () => {
     const source = readFileSync(
-      path.resolve("convex/identity/service/profiles.ts"),
+      path.resolve("convex/identity/helpers.ts"),
       "utf8",
     );
     expect(source).toContain('withIndex("by_platformAdmin"');
@@ -186,7 +186,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
       },
     );
     await throws(
-      baAdmin.t.mutation(api.identity.organizations.createOrganization, {
+      baAdmin.t.mutation(api.identity.mutations.createOrganization, {
         name: "Shadow Org",
       }),
       /org.create/,
@@ -217,7 +217,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
         },
       }),
     );
-    expect((await t.query(api.identity.profiles.getMyProfile, {}))._id).toBe(
+    expect((await t.query(api.identity.queries.getMyProfile, {}))._id).toBe(
       pId,
     );
 
@@ -250,7 +250,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
     }
 
     await ctx.t.mutation(
-      internal.identity.profiles.suspendProfileOnAuthDelete,
+      internal.identity.mutations.suspendProfileOnAuthDelete,
       {
         authUserId: authId,
       },
@@ -270,7 +270,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
 
     await banUser(ctx, pId, "cool off", 3600);
     await ctx.t.mutation(
-      internal.identity.profiles.suspendProfileOnAuthDelete,
+      internal.identity.mutations.suspendProfileOnAuthDelete,
       {
         authUserId: authId,
       },
@@ -280,7 +280,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
       banExpiresAt: Date.now() - 1_000,
     });
     expect(isProfileSuspendedProfile(await prof(), Date.now())).toBe(true);
-    await throws(t.query(api.identity.profiles.getMyProfile, {}), /deleted/);
+    await throws(t.query(api.identity.queries.getMyProfile, {}), /deleted/);
     await throws(t.query(api.auth.getCurrentUser, {}), /deleted/);
 
     await patchDoc(ctx, "userProfile", pId, {
@@ -288,10 +288,10 @@ describe("identity + auth review regressions (P1/P2)", () => {
       banReason: undefined,
       banExpiresAt: undefined,
     });
-    await throws(t.query(api.identity.profiles.getMyProfile, {}), /deleted/);
+    await throws(t.query(api.identity.queries.getMyProfile, {}), /deleted/);
 
     const banState = (suspended: boolean, reason?: string) =>
-      ctx.t.mutation(internal.identity.profiles.applyProfileBanState, {
+      ctx.t.mutation(internal.identity.mutations.applyProfileBanState, {
         profileId: pId,
         suspended,
         ...(reason ? { reason } : {}),
@@ -352,12 +352,12 @@ describe("identity + auth review regressions (P1/P2)", () => {
     });
 
     const suspend = (a: TestActor, membershipId: Id<"memberships">) =>
-      a.mutation(api.identity.memberships.suspendMember, {
+      a.mutation(api.identity.mutations.suspendMember, {
         organizationId: org,
         membershipId,
       });
     const unsuspend = (a: TestActor, membershipId: Id<"memberships">) =>
-      a.mutation(api.identity.memberships.unsuspendMember, {
+      a.mutation(api.identity.mutations.unsuspendMember, {
         organizationId: org,
         membershipId,
       });
@@ -366,13 +366,13 @@ describe("identity + auth review regressions (P1/P2)", () => {
       membershipId: Id<"memberships">,
       role: Role,
     ) =>
-      a.mutation(api.identity.memberships.updateMemberRole, {
+      a.mutation(api.identity.mutations.updateMemberRole, {
         organizationId: org,
         membershipId,
         role,
       });
     const remove = (a: TestActor, membershipId: Id<"memberships">) =>
-      a.mutation(api.identity.memberships.removeMember, {
+      a.mutation(api.identity.mutations.removeMember, {
         organizationId: org,
         membershipId,
       });
@@ -391,12 +391,12 @@ describe("identity + auth review regressions (P1/P2)", () => {
 
     const aeraId = await profileIdBySubject(ctx.t, "2");
     await addMember(ctx, org, aeraId, "member");
-    await ctx.tAera.mutation(api.identity.memberships.inviteMember, {
+    await ctx.tAera.mutation(api.identity.mutations.inviteMember, {
       organizationId: org,
       email: "platform-invited@example.com",
       role: "member",
     });
-    await ctx.tAera.mutation(api.identity.organizations.updateOrganization, {
+    await ctx.tAera.mutation(api.identity.mutations.updateOrganization, {
       organizationId: org,
       name: "Platform Renamed Lab",
     });
@@ -405,13 +405,13 @@ describe("identity + auth review regressions (P1/P2)", () => {
     await unsuspend(ctx.tAera, mId);
     expect(
       Array.isArray(
-        await ctx.tAera.query(api.identity.memberships.listAssignableStaff, {
+        await ctx.tAera.query(api.identity.queries.listAssignableStaff, {
           organizationId: org,
         }),
       ),
     ).toBe(true);
     const membersList = await ctx.tAera.query(
-      api.identity.memberships.listMembers,
+      api.identity.queries.listMembers,
       {
         organizationId: org,
       },
@@ -420,7 +420,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
       "delivered+aera@resend.dev",
     );
     await remove(ctx.tAera, mId);
-    await ctx.tAera.mutation(api.identity.organizations.archiveOrganization, {
+    await ctx.tAera.mutation(api.identity.mutations.archiveOrganization, {
       organizationId: org,
     });
     expect((await getDoc(ctx, "organizations", org))?.status).toBe("archived");
@@ -595,7 +595,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
     await patchDoc(ctx, "organizations", orgId, { autoJoinRole: "member" });
 
     const autoProfileId = await ctx.t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
+      internal.identity.mutations.upsertProfileFromAuthUser,
       {
         authUserId: "audit-auto-join",
         name: "Auto Join Audit",
@@ -642,7 +642,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
     expect(acceptedAudits[0]?.organizationId).toBe(orgId);
     expect(acceptedAudits[0]?.details).toContain("alreadyMember");
 
-    await ctx.tMaker.mutation(api.identity.memberships.removeMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.removeMember, {
       organizationId: orgId,
       membershipId: memId,
     });
@@ -659,7 +659,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
     const ctx = await setupUsers();
     const makerId = ctx.makerId;
     const up = (args: { name?: string; profilePic?: Id<"_storage"> }) =>
-      ctx.tMaker.mutation(api.identity.profiles.updateMyProfile, args);
+      ctx.tMaker.mutation(api.identity.mutations.updateMyProfile, args);
 
     for (const [name, rx] of [
       ["x".repeat(201), /at most 200/],
@@ -701,7 +701,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
     let limited = 0;
     for (let i = 0; i < 20; i++) {
       try {
-        await limitCtx.tMaker.mutation(api.identity.profiles.updateMyProfile, {
+        await limitCtx.tMaker.mutation(api.identity.mutations.updateMyProfile, {
           name: `Rate Name ${i}`,
         });
         allowed++;
@@ -752,7 +752,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
         ).some((c) => c._id === conversationId);
       expect(await canSee()).toBe(true);
 
-      await ctx.tMaker.mutation(api.identity.memberships.removeMember, {
+      await ctx.tMaker.mutation(api.identity.mutations.removeMember, {
         organizationId: org,
         membershipId,
       });

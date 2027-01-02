@@ -40,8 +40,9 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 
-const membershipsApi = api.identity.memberships;
-type Member = FunctionReturnType<typeof membershipsApi.listMembers>[number];
+const membershipQueries = api.identity.queries;
+const membershipMutations = api.identity.mutations;
+type Member = FunctionReturnType<typeof membershipQueries.listMembers>[number];
 type MemberRole = Member["role"];
 type RoleOption = {
   value: MemberRole;
@@ -277,17 +278,17 @@ function MemberDetailSheet({
   );
 }
 export function MembersTable() {
-  const membersQuery = useQuery(convexQuery(membershipsApi.listMembers, {}));
+  const membersQuery = useQuery(convexQuery(membershipQueries.listMembers, {}));
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
   const canManageRoles = viewerHasRole(profileQuery.data, ["owner", "admin"]);
   const canSuspend = viewerHasRole(profileQuery.data, ["owner"]);
   const canUnsuspend = canManageRoles;
-  const updateMemberRole = useMutation(membershipsApi.updateMemberRole);
-  const suspendMember = useMutation(membershipsApi.suspendMember);
-  const unsuspendMember = useMutation(membershipsApi.unsuspendMember);
-  const removeMember = useMutation(membershipsApi.removeMember);
+  const updateMemberRole = useMutation(membershipMutations.updateMemberRole);
+  const suspendMember = useMutation(membershipMutations.suspendMember);
+  const unsuspendMember = useMutation(membershipMutations.unsuspendMember);
+  const removeMember = useMutation(membershipMutations.removeMember);
   const { pending: rolePending, run: runRoleSave } = useAdminAction();
   const [roleTarget, setRoleTarget] = useState<Member | null>(null);
   const [roleValue, setRoleValue] = useState<MemberRole>("member");

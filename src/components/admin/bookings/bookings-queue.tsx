@@ -57,7 +57,7 @@ export function BookingsQueue() {
     ),
   );
   const membersQuery = useQuery(
-    convexQuery(api.identity.memberships.listMembers, {}),
+    convexQuery(api.identity.queries.listMembers, {}),
   );
   const nameByProfileId = new Map<string, string>();
   for (const member of membersQuery.data ?? []) {

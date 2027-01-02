@@ -20,7 +20,7 @@ import {
   listEventTypeDocsForOrgByStatus,
   listOccurrenceDocsByOrgWindow,
 } from "../events/service";
-import { getProfileDisplayName } from "../identity/service";
+import { getProfileDisplayName } from "../identity/helpers";
 import { compareByCreationAsc, compareStrings } from "../lib/invariants";
 import { isModerationVisible } from "../lib/moderationState";
 

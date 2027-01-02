@@ -25,7 +25,7 @@ import {
   listOrgMembershipsByRole,
   resolveDefaultOrganizationMembership,
   resolveDefaultOrganizationMembershipForProfile,
-} from "../convex/identity/service";
+} from "../convex/identity/helpers";
 import { insertOrg, type TestConvex } from "./fixtures";
 import { setupUsers } from "./helper";
 

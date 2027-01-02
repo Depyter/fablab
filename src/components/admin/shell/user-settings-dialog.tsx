@@ -20,7 +20,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useIsMounted } from "@/hooks/use-is-mounted";
 import { authClient } from "@/lib/auth-client";
 export type UserSettingsProfile = FunctionReturnType<
-  typeof api.identity.profiles.getMyProfile
+  typeof api.identity.queries.getMyProfile
 >;
 /** Sign out of Better Auth and reload so the signed-out gate renders. */
 export async function signOutAndReload(): Promise<void> {

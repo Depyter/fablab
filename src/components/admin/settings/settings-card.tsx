@@ -32,7 +32,7 @@ type SettingsQueryCardProps = {
 /** Whether the viewer can manage organization settings (owner/admin). */
 export function useCanManageSettings(): boolean {
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
   return viewerHasRole(profileQuery.data, ["owner", "admin"]);
 }

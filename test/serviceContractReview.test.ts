@@ -10,13 +10,11 @@ import { getResourceById } from "../convex/catalog/service/resources";
 import { summarizeFeedbackForOrg } from "../convex/events/service/feedback";
 import {
   getMembershipForOrgUser,
-  isActiveOrgMembership,
-  listOrgMemberProfileIds,
-} from "../convex/identity/service/memberships";
-import {
   getOrganizationById,
+  isActiveOrgMembership,
   isOrganizationActive,
-} from "../convex/identity/service/organizations";
+  listOrgMemberProfileIds,
+} from "../convex/identity/helpers";
 import { resolveTemplate } from "../convex/notify/service/templates";
 import { DEFAULT_NOTIFICATION_TEMPLATES } from "../convex/notify/templateData";
 import {

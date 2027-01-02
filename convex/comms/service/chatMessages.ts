@@ -17,7 +17,7 @@ import {
 import {
   getMembershipForOrgUser,
   getProfileById,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import {
   type Actor,

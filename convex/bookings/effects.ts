@@ -10,7 +10,7 @@ import {
   getOccurrenceById,
   getRegistrationStatusForBooking,
 } from "../events/service";
-import { getOrganizationById, getProfileById } from "../identity/service";
+import { getOrganizationById, getProfileById } from "../identity/helpers";
 import type { ModerationStatus } from "../lib/moderationState";
 import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";
 import {

@@ -10,7 +10,7 @@ import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
 } from "../../filesGateway/service";
-import { getOrganizationById } from "../../identity/service";
+import { getOrganizationById } from "../../identity/helpers";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
 import { writeBookingAudit } from "./bookingAudit";

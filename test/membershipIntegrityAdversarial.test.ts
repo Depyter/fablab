@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { resolveDefaultOrganizationMembershipForProfile } from "../convex/identity/service";
+import { resolveDefaultOrganizationMembershipForProfile } from "../convex/identity/helpers";
 import { createOrg } from "./fixtures";
 import { setupUsers, type TestConvex } from "./helper";
 
@@ -24,7 +24,7 @@ const insertProfile = (
     accountStatus: "active",
   });
 const invite = (ctx: Ctx, organizationId: OrgId, email: string) =>
-  ctx.tMaker.mutation(api.identity.memberships.inviteMember, {
+  ctx.tMaker.mutation(api.identity.mutations.inviteMember, {
     organizationId,
     email,
     role: "member",
@@ -142,7 +142,7 @@ describe("membership integrity adversarial cases", () => {
       organizationId,
       "other-person@example.com",
     );
-    await tMaker.mutation(api.identity.memberships.removeMember, {
+    await tMaker.mutation(api.identity.mutations.removeMember, {
       organizationId,
       membershipId,
     });
@@ -151,7 +151,7 @@ describe("membership integrity adversarial cases", () => {
     expect(await invitationStatus(invitationId)).toBe("expired");
     expect(await invitationStatus(otherId)).toBe("pending");
     await expect(
-      tHarley.mutation(api.identity.memberships.acceptInvitation, {
+      tHarley.mutation(api.identity.mutations.acceptInvitation, {
         invitationId,
       }),
     ).rejects.toThrow(/no longer pending/);

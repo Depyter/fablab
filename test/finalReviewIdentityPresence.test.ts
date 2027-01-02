@@ -13,7 +13,7 @@ import {
   listMyOrganizations,
   MAX_BAN_EXPIRES_IN_SECONDS,
   requestBanUser as requestBanUserService,
-} from "../convex/identity/service";
+} from "../convex/identity/helpers";
 import {
   addMember,
   createOrg,
@@ -368,7 +368,7 @@ describe("final review identity & presence regressions", () => {
     };
 
     await assertWriter(0, async () => {
-      await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+      await ctx.tAera.mutation(api.identity.mutations.requestBanUser, {
         profileId: ctx.makerId,
         reason: "writer one",
         expiresInSeconds: 3600,
@@ -376,8 +376,8 @@ describe("final review identity & presence regressions", () => {
       return undefined;
     });
     const timedWriters = [
-      [internal.identity.profiles.applyProfileBanState, "writer two", 2],
-      [internal.identity.profiles.setProfileBanState, "writer three", 3],
+      [internal.identity.mutations.applyProfileBanState, "writer two", 2],
+      [internal.identity.mutations.setProfileBanState, "writer three", 3],
     ] as const;
     for (const [offset, [endpoint, reason, hours]] of timedWriters.entries()) {
       await assertWriter(offset + 1, async () => {
@@ -394,7 +394,7 @@ describe("final review identity & presence regressions", () => {
     await assertWriter(3, async () => {
       const exp = Date.now() + 4 * HOUR_MS;
       await ctx.t.mutation(
-        internal.identity.profiles.syncProfileFromAuthUpdate,
+        internal.identity.mutations.syncProfileFromAuthUpdate,
         {
           authUserId: ctx.makerAuthId,
           name: "Maker",
@@ -408,7 +408,7 @@ describe("final review identity & presence regressions", () => {
     });
 
     const jobsBeforePermanent = (await liftJobs()).length;
-    await ctx.tAera.mutation(api.identity.profiles.requestBanUser, {
+    await ctx.tAera.mutation(api.identity.mutations.requestBanUser, {
       profileId: ctx.makerId,
       reason: "permanent writer",
     });
@@ -503,14 +503,17 @@ describe("final review identity & presence regressions", () => {
     expect(tombSpy.runAfter).toHaveLength(0);
 
     const jobsBeforeSync = await jobs(ctx);
-    await ctx.t.mutation(internal.identity.profiles.syncProfileFromAuthUpdate, {
-      authUserId: ctx.makerAuthId,
-      name: "Maker",
-      email: "delivered+maker@resend.dev",
-      banned: true,
-      banReason: "late tombstone rewrite",
-      banExpiresAt: base + 999_999,
-    });
+    await ctx.t.mutation(
+      internal.identity.mutations.syncProfileFromAuthUpdate,
+      {
+        authUserId: ctx.makerAuthId,
+        name: "Maker",
+        email: "delivered+maker@resend.dev",
+        banned: true,
+        banReason: "late tombstone rewrite",
+        banExpiresAt: base + 999_999,
+      },
+    );
     expect(await profDoc(ctx, ctx.makerId)).toMatchObject({
       accountDeletedAt: tombstoneAt,
       accountStatus: "suspended",

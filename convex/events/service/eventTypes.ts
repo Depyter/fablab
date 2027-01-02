@@ -21,7 +21,7 @@ import {
   claimGatewayFileIds,
   resolveFileRefsForStorageIds,
 } from "../../filesGateway/service";
-import { getOrganizationById } from "../../identity/service";
+import { getOrganizationById } from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {

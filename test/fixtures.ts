@@ -75,7 +75,7 @@ export const createOrg = async (
   owner: TestActor = ctx.tMaker,
 ): Promise<Id<"organizations">> => {
   const { organizationId } = await owner.mutation(
-    api.identity.organizations.createOrganization,
+    api.identity.mutations.createOrganization,
     { name },
   );
   return organizationId;

@@ -17,8 +17,9 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { SettingsQueryCard, useCanManageSettings } from "./settings-card";
 
-const orgApi = api.identity.organizations;
-type OrganizationData = FunctionReturnType<typeof orgApi.getOrganization>;
+const orgQueries = api.identity.queries;
+const orgMutations = api.identity.mutations;
+type OrganizationData = FunctionReturnType<typeof orgQueries.getOrganization>;
 type OrganizationFieldsProps = { org: OrganizationData; canManage: boolean };
 const COMMON_TIMEZONES = [
   "Asia/Manila",
@@ -33,7 +34,7 @@ function OrganizationSettingsFields({
   org,
   canManage,
 }: OrganizationFieldsProps) {
-  const updateOrganization = useMutation(orgApi.updateOrganization);
+  const updateOrganization = useMutation(orgMutations.updateOrganization);
   const { pending, run } = useAdminAction();
   const [name, setName] = useState(org.name);
   const [description, setDescription] = useState(org.description ?? "");
@@ -157,7 +158,7 @@ function OrganizationSettingsFields({
   );
 }
 export function OrganizationSettings() {
-  const query = useQuery(convexQuery(orgApi.getOrganization, {}));
+  const query = useQuery(convexQuery(orgQueries.getOrganization, {}));
   const canManage = useCanManageSettings();
   return (
     <SettingsQueryCard

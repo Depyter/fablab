@@ -36,7 +36,7 @@ import {
   getMembership,
   getProfileById,
   isProfileSuspendedProfile,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { MAX_DATE_MS } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
 import { writeBookingAudit } from "./bookingAudit";

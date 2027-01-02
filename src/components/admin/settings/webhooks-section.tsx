@@ -87,7 +87,7 @@ function DeliveriesList({ id, label }: DeliveriesListProps) {
     }),
   );
   const organizationQuery = useQuery(
-    convexQuery(api.identity.organizations.getOrganization, {}),
+    convexQuery(api.identity.queries.getOrganization, {}),
   );
   const timeZone = organizationQuery.data?.timeZone;
   const deliveries: Array<Delivery> = deliveriesQuery.data ?? [];
@@ -390,7 +390,7 @@ function SecretDialog({ secret, onClose }: SecretDialogProps) {
 type ConfirmTarget = { kind: "rotate" | "delete"; endpoint: Endpoint };
 export function WebhooksSection() {
   const profileQuery = useQuery(
-    convexQuery(api.identity.profiles.getMyProfile, {}),
+    convexQuery(api.identity.queries.getMyProfile, {}),
   );
   const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
   const endpointsQuery = useQuery({

@@ -83,7 +83,7 @@ const NAV_ITEMS: Array<NavItem> = [
   { label: "Settings", to: "/admin/settings", icon: Settings },
 ];
 const BADGE_CAP = 75;
-const myProfileQuery = api.identity.profiles.getMyProfile;
+const myProfileQuery = api.identity.queries.getMyProfile;
 const staffInboxQuery = api.admin.queries.getStaffInbox;
 const chatConversationsQuery = api.comms.chat.listConversations;
 function isNavActive(item: NavItem, pathname: string): boolean {

@@ -7,7 +7,7 @@ import { pendingRoute, prefetchStatic } from "./-queries";
 export const Route = createFileRoute("/admin/people")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      prefetchStatic(context, api.identity.memberships.listMembers, {}),
+      prefetchStatic(context, api.identity.queries.listMembers, {}),
     ]);
   },
   head: () => ({ meta: [{ title: "People · FabLab Admin" }] }),

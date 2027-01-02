@@ -2,7 +2,7 @@
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import { resolveFileRefForStorageId } from "../../filesGateway/service";
-import { getProfileById } from "../../identity/service";
+import { getProfileById } from "../../identity/helpers";
 
 type FileResolveCtx = { db: QueryCtx["db"]; storage: QueryCtx["storage"] };
 export type ResolvedFileRef = NonNullable<

@@ -298,7 +298,7 @@ async function authProfile(
   addMembership = true,
 ) {
   const profileId = await ctx.t.mutation(
-    internal.identity.profiles.upsertProfileFromAuthUser,
+    internal.identity.mutations.upsertProfileFromAuthUser,
     { authUserId, name, email },
   );
   const membershipId = addMembership
@@ -497,30 +497,29 @@ describe("Phase 4 comms + notify", () => {
       (await convs(ctx.tHarley, orgId)).some((c) => c._id === orgWide),
     ).toBe(true);
 
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId: orgId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId: orgId,
+    });
     const harleyMembership = members.find((m) => m.userProfileId === harleyId);
     if (!harleyMembership) throw new Error("harley membership missing");
-    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
       organizationId: orgId,
       membershipId: harleyMembership.membershipId,
     });
     await fail(convs(ctx.tHarley, orgId), /suspended/);
-    await ctx.tMaker.mutation(api.identity.memberships.unsuspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.unsuspendMember, {
       organizationId: orgId,
       membershipId: harleyMembership.membershipId,
     });
     await expect(convs(ctx.tHarley, orgId)).resolves.toBeDefined();
 
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
       profileId: harleyId,
       suspended: true,
       reason: "phase4 test",
     });
     await fail(convs(ctx.tHarley, orgId), /suspended/);
-    await ctx.t.mutation(internal.identity.profiles.setProfileBanState, {
+    await ctx.t.mutation(internal.identity.mutations.setProfileBanState, {
       profileId: harleyId,
       suspended: false,
     });

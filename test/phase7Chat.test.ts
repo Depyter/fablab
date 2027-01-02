@@ -90,7 +90,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     const pic = await insertCleanFile(ctx.t, ctx.harleyId, "pfp.png", {
       organizationId,
     });
-    await ctx.tHarley.mutation(api.identity.profiles.updateMyProfile, {
+    await ctx.tHarley.mutation(api.identity.mutations.updateMyProfile, {
       profilePic: pic.storageId,
     });
 
@@ -336,20 +336,19 @@ describe("Phase 7.2 comms chat gaps", () => {
       (await listAddable(ctx.tHarley, harleyChannelId)).map((m) => m.name),
     ).toEqual(["Eve Chat", "Maker"]);
 
-    const members = await ctx.tMaker.query(
-      api.identity.memberships.listMembers,
-      { organizationId },
-    );
+    const members = await ctx.tMaker.query(api.identity.queries.listMembers, {
+      organizationId,
+    });
     const eveMembership = members.find((m) => m.userProfileId === eve.id);
     if (!eveMembership) throw new Error("eve membership missing");
-    await ctx.tMaker.mutation(api.identity.memberships.suspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.suspendMember, {
       organizationId,
       membershipId: eveMembership.membershipId,
     });
     expect(
       (await listAddable(ctx.tHarley, harleyChannelId)).map((m) => m.name),
     ).toEqual(["Maker"]);
-    await ctx.tMaker.mutation(api.identity.memberships.unsuspendMember, {
+    await ctx.tMaker.mutation(api.identity.mutations.unsuspendMember, {
       organizationId,
       membershipId: eveMembership.membershipId,
     });

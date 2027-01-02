@@ -14,7 +14,7 @@ import {
   getOrganizationById,
   getProfileById,
   isProfileSuspendedProfile,
-} from "../../identity/service";
+} from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import {
   assertEpochMs,

@@ -65,7 +65,7 @@ describe("identity caps adversarial: profile creation and own-profile summary", 
       email: "caps-user@example.test",
     };
     const profileId = await ctx.t.mutation(
-      internal.identity.profiles.upsertProfileFromAuthUser,
+      internal.identity.mutations.upsertProfileFromAuthUser,
       args,
     );
     await flushScheduledFunctions(ctx.t);
@@ -97,7 +97,7 @@ describe("identity caps adversarial: profile creation and own-profile summary", 
 
     expect(
       await ctx.t.mutation(
-        internal.identity.profiles.upsertProfileFromAuthUser,
+        internal.identity.mutations.upsertProfileFromAuthUser,
         args,
       ),
     ).toBe(profileId);
@@ -135,7 +135,7 @@ describe("identity caps adversarial: profile creation and own-profile summary", 
 
     expect(await membershipsFor(ctx.t, harleyId)).toHaveLength(1001);
     const myProfile = await ctx.tHarley.query(
-      api.identity.profiles.getMyProfile,
+      api.identity.queries.getMyProfile,
       {},
     );
     expect(myProfile.memberships).toHaveLength(1);
