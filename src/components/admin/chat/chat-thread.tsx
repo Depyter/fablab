@@ -160,7 +160,6 @@ function ChatThreadView({
   const { profile } = useChatLayout();
   const queryClient = useQueryClient();
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [sessionId] = useState(() => crypto.randomUUID());
   const sessionTokenRef = useRef<string | null>(null);
   const heartbeat = useMutation(api.comms.presence.heartbeat);
   const disconnect = useMutation(api.comms.presence.disconnect);
@@ -190,6 +189,7 @@ function ChatThreadView({
   useEffect(() => {
     if (c.archived) return;
     let cancelled = false;
+    const sessionId = crypto.randomUUID();
     const sendDisconnect = () => {
       const token = sessionTokenRef.current;
       if (!token) return;
@@ -228,7 +228,7 @@ function ChatThreadView({
       document.removeEventListener("visibilitychange", onVisibility);
       sendDisconnect();
     };
-  }, [c._id, c.archived, disconnect, heartbeat, sessionId]);
+  }, [c._id, c.archived, disconnect, heartbeat]);
 
   // Mark the thread read as soon as it opens and again whenever live
   // messages arrive while it stays open; the backend keeps the cursor

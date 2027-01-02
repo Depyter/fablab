@@ -935,7 +935,7 @@ describe("durable moderation integration: production file upload path", () => {
           texts: [],
           status: "pending",
           attempts: 0,
-          nextAttemptAt: Date.now(),
+          nextAttemptAt: Date.now() - 60_000,
         }),
       );
       await ctx.t.run((c) =>
