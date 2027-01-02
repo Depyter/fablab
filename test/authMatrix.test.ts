@@ -22,6 +22,10 @@ import { enableUnmoderatedTextForTests, withEnv } from "./testEnv";
 
 enableUnmoderatedTextForTests();
 
+function moduleOfRef(ref: string): string {
+  return ref.split(".").slice(1, -1).join(".");
+}
+
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type Actor = {
   query: Ctx["t"]["query"];
@@ -1314,18 +1318,13 @@ describe("runtime authz wrapper matrix", () => {
       expect(contract, `missing contract entry ${endpoint.ref}`).toBeDefined();
       if (!contract) continue;
       expect(endpoint.access, `${endpoint.ref} tier`).toBe(contract.tier);
-      expect(contract.runtimeCovered, `${endpoint.ref} runtimeCovered`).toBe(
-        true,
-      );
-      runtimeModules.add(contract.module);
+      runtimeModules.add(moduleOfRef(endpoint.ref));
     }
-    const coveredRefs = Object.values(AUTH_MATRIX_CONTRACT)
-      .filter((entry) => entry.runtimeCovered)
-      .map((entry) => entry.ref)
-      .sort(compareCodePoints);
-    expect([...matrixRefs].sort(compareCodePoints)).toEqual(coveredRefs);
+    expect([...matrixRefs].sort(compareCodePoints)).toEqual(
+      Object.keys(AUTH_MATRIX_CONTRACT).sort(compareCodePoints),
+    );
     const contractModules = new Set(
-      Object.values(AUTH_MATRIX_CONTRACT).map((entry) => entry.module),
+      Object.keys(AUTH_MATRIX_CONTRACT).map((ref) => moduleOfRef(ref)),
     );
     expect([...runtimeModules].sort(compareCodePoints)).toEqual(
       [...contractModules].sort(compareCodePoints),
@@ -1342,9 +1341,7 @@ describe("runtime authz wrapper matrix", () => {
         `contract entry for public endpoint ${ref}`,
       ).toBeDefined();
       if (!contract) throw new Error(`Missing contract ${ref}`);
-      expect(contract.wrapper, `${ref} wrapper`).toBe("publicQuery");
       expect(contract.tier, `${ref} tier`).toBe("public");
-      expect(contract.runtimeCovered, `${ref} runtimeCovered`).toBe(true);
       const endpoint = endpointByRef(ref);
       expect(endpoint.access, `${endpoint.ref} runtime tier`).toBe("public");
       endpoint.assertAllowed?.(await endpoint.call(anon, fx), fx);

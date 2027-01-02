@@ -1,19 +1,19 @@
 # FabLab — System Diagram & Backend Architecture
 
-> **Status:** Backend reclamation Phases 0–8 complete: per-context service barrels/thin handlers, typed Convex env, direct transactional scheduled effects, Workpool-driven moderation/webhook delivery, component-backed chat presence, ref-counted `fileClaims` as sole claim source of truth, bounded auto-join batches, semantic AST guards, and endpoint contract verification.
+> **Status:** Backend reclamation Phases 0–9 complete: flat per-domain `queries.ts`/`mutations.ts`/`actions.ts` + `helpers.ts` (plus cohesive helper siblings), thin authz/validator handlers, typed Convex env, direct transactional scheduled effects, Workpool-driven moderation/webhook delivery, component-backed chat presence, ref-counted `fileClaims` as sole claim source of truth, bounded auto-join batches, semantic AST guards, and lean endpoint-surface verification.
 > **Companions:** [`convex/README.md`](../convex/README.md) (backend guide), [`docs/contexts.md`](contexts.md) (ownership map + guards), [`docs/testing.md`](testing.md), [`docs/rules.md`](rules.md).
 
 ---
 
 ## 1. Status at a glance
 
-| Area          | State                                                                                                                                                                                                                                                                                                                              |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Frontend      | TanStack Start + Vite + Cloudflare Workers; file routes under `src/app/`; consumes generated Convex API and `shared/` kernel                                                                                                                                                                                                       |
-| Backend       | Convex deployment with bounded contexts under `convex/` (`service/*` owned tables behind `service.ts` barrels); thin authz/validator handlers; read-model projections; Workpool moderation/webhooks; scheduler-driven notifications/reminders/effects; Better Auth, presence, rateLimiter, migrations, Resend, Workpool components |
-| Shared kernel | `shared/` pure TS modules (money, pricing, availability, zoned time, policy, webhook, iCal, CSV, forms, media, notifications, primitives)                                                                                                                                                                                          |
-| Migrations    | `@convex-dev/migrations` (`convex/migrations.ts`); one backfill (`backfillProfilePlatformAdminFlags`). Daily crons are limited to file/moderation retention purges.                                                                                                                                                                |
-| Legacy code   | Legacy modules/tables/adapters and legacy client compatibility shims removed; `convex/constants.ts` retains shared constants; `convex/betterAuth/` stays                                                                                                                                                                           |
+| Area          | State                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Frontend      | TanStack Start + Vite + Cloudflare Workers; file routes under `src/app/`; consumes generated Convex API and `shared/` kernel                                                                                                                                                                                                                                                          |
+| Backend       | Convex deployment with bounded contexts under `convex/` (flat `queries.ts`/`mutations.ts`/`actions.ts` wrappers + `helpers.ts` and helper siblings owning tables); thin authz/validator handlers; read-model projections; Workpool moderation/webhooks; scheduler-driven notifications/reminders/effects; Better Auth, presence, rateLimiter, migrations, Resend, Workpool components |
+| Shared kernel | `shared/` pure TS modules (money, pricing, availability, zoned time, policy, webhook, iCal, CSV, forms, media, notifications, primitives)                                                                                                                                                                                                                                             |
+| Migrations    | `@convex-dev/migrations` (`convex/migrations.ts`); one backfill (`backfillProfilePlatformAdminFlags`). Daily crons are limited to file/moderation retention purges.                                                                                                                                                                                                                   |
+| Legacy code   | Legacy modules/tables/adapters and legacy client compatibility shims removed; `convex/constants.ts` retains shared constants; `convex/betterAuth/` stays                                                                                                                                                                                                                              |
 
 ---
 
@@ -38,19 +38,19 @@ flowchart TB
 
     subgraph CVX["Convex backend (convex/)"]
         AUTHZ["lib/authz.ts<br/>Actor (effectiveOrgRole · platformAdmin)<br/>authz wrappers + shared policy helpers"]
-        SVC["context service layer<br/>convex/<ctx>/service.ts (single cross-domain barrel)<br/>owns tables · business rules · bounds · audits"]
+        SVC["flat helper layer<br/>convex/<ctx>/helpers.ts + helper siblings<br/>owns tables · business rules · bounds · audits"]
         ID["identity/<br/>orgs · memberships · profiles"]
-        EVT["events/<br/>eventTypes · occurrences · registrations<br/>feedback · workshopEvents · effects"]
+        EVT["events/<br/>queries · mutations · helpers · effects"]
         CAT["catalog/<br/>resources · materials + ledger · priceBooks"]
         BOOK["bookings/<br/>bookings · lines · queries · payments<br/>lifecycle · availability · effects"]
-        CAL["calendar/service/booking.ts<br/>bounded read model"]
+        CAL["calendar/queries.ts + helpers.ts<br/>bounded read model"]
         COMMS["comms/<br/>chat · presence (component)"]
         FILES["filesGateway/<br/>files · ref-counted fileClaims · moderationPolicy"]
         CONTENT["content/<br/>moderation + target switch (6 targets)<br/>Workpool moderationTasks queue"]
         NOTIFY["notify/<br/>queue · templates · settings · reminders<br/>announcements · preferences · resend"]
-        PUBMOD["publishing/service/discovery.ts<br/>public DTOs + iCal projection"]
-        ADMIN["admin/service/inbox.ts<br/>bounded staff inbox projection"]
-        REP["reporting/service/exports.ts<br/>bounded analytics + CSV"]
+        PUBMOD["publishing/queries.ts + helpers.ts<br/>public DTOs + iCal projection"]
+        ADMIN["admin/queries.ts + helpers.ts<br/>bounded staff inbox projection"]
+        REP["reporting/queries.ts + helpers.ts<br/>bounded analytics + CSV"]
         WH["webhooks/<br/>endpoints · Workpool delivery (URL validation · no redirects)"]
     end
 
@@ -292,7 +292,7 @@ flowchart LR
 
 ### 5.1 Booking lifecycle engine
 
-All booking kinds share one transition engine (`bookings/service/lifecycle.ts`, plain transition map in `bookings/service/workflow.ts`; `SERVICE_JOB_WORKFLOW`, `EVENT_WORKFLOW`, `RESOURCE_BOOKING_WORKFLOW`):
+All booking kinds share one transition engine (`bookings/lifecycle.ts`, plain transition map in `bookings/workflow.ts`; `SERVICE_JOB_WORKFLOW`, `EVENT_WORKFLOW`, `RESOURCE_BOOKING_WORKFLOW`):
 
 ```mermaid
 stateDiagram-v2
@@ -323,13 +323,13 @@ Kind-specific differences: `service_job` includes `claimed` and allocates materi
 4. **Invoice = Σ frozen booking lines**: quotes are frozen at creation from active price books in integer centavos; explicit staff line edits re-validate capacity/availability; catalog price changes never reprice history.
 5. **Payments are bounded and replay-safe**: integer centavos; `totalPaidCents` is recorded payments minus refunds; payment money aggregates stream bounded `by_booking` rows; payment listings cap at 1000 rows and fail closed past the scan cap; duplicate references/idempotency keys do not double-charge.
 6. **Files fail closed**: strict clean-only moderation gate (`isModerationVisible`; file `skipped` only via explicit `ALLOW_UNMODERATED_FILES=true` in `isFileModerationVisible`); pending/failed/flagged/ineligible files can never be claimed or served; ref-counted `fileClaims` are the sole claim authority enforcing org + uploader ownership + same-entity idempotency; `getFileUrl` and resolvers omit/deny flagged files; orphan purge has a 24h grace period; `trackUpload` is two-phase with durable rejected-blob cleanup.
-7. **Authz before handler**: all authenticated functions use `authzQuery`/`authzMutation`/`authzAction`; active profile + unsuspended + org membership checked in wrappers; canonical `Actor` + shared policy helpers enforce tier/policy decisions; handlers are thin over owning service barrels (no direct table access); public queries use strict DTOs only.
+7. **Authz before handler**: all authenticated functions use `authzQuery`/`authzMutation`/`authzAction`; active profile + unsuspended + org membership checked in wrappers; canonical `Actor` + shared policy helpers enforce tier/policy decisions; endpoint wrappers are thin over owning helper modules (no direct table access); public queries use strict DTOs only.
 8. **Comms membership awaited**: every conversation/thread/message/presence endpoint awaits org + conversation access; private conversations are non-staff member-only; read cursors are monotonic per user; message sends support client idempotency and gateway-claimed attachments; pending sends use Workpool moderation tasks and non-clean rows are hidden; presence runs through `@convex-dev/presence`.
 9. **Quiet hours/preferences/retries**: notification queue is idempotent per org key, honours quiet hours via zoned kernel, cancels for suspended/non-member/opted-out recipients, retries with backoff and dead-letters; reminder dispatch re-checks all of the above and cancels stale reminders; aggregate cancellation batches via scheduler continuations.
 10. **Webhooks hardened**: infrastructure egress controls as primary SSRF layer plus app validation (`validateWebhookUrl` at registration and dispatch, `redirect: "manual"` rejecting 3xx permanently, timeout, secret redaction); secrets returned once and never listed; outbound delivery envelope signed with HMAC-SHA256 timestamp headers; `webhookWorkpool` retries/backoff and dead-letters; endpoint revision makes queued deliveries stale and skipped.
 11. **Scheduled transactional effects**: booking/occurrence mutations schedule idempotent internal effect mutations; handlers re-check live aggregate state, defer content effects while moderation is pending (retrying until resolution), and never fire-and-forget writes inside handlers; moderation and webhook Workpool error paths are terminal/fail-closed.
-12. **Bounded reads & context boundaries**: each table has one owning context service; cross-context imports target only `service.ts` barrels; handler shims contain no direct db access; production query chains are indexed and bounded with no unindexed scans/unbounded collects; relationships helpers obey ownership and `getManyFrom` is banned; `countEffectivePlatformAdmins` uses indexed `userProfile.platformAdmin` with a `@convex-dev/migrations` backfill; the semantic AST guard also checks table-qualified dead indexes and storage isolation.
-13. **Unified moderation target switch**: six target types (`eventType`, `catalogResource`, `catalogMaterial`, `booking`, `commsMessage`, `fileRecord`) share one strict visibility gate, Workpool-driven `moderationTasks` outcomes, and direct owning-service target adapters; `fileRecord` keeps the dedicated magic-byte/MIME/image pipeline.
+12. **Bounded reads & context boundaries**: each table has one owning context's flat helpers; cross-context imports target only `helpers.ts` or allowlisted helper siblings; endpoint modules contain no direct db access; production query chains are indexed and bounded with no unindexed scans/unbounded collects; relationships helpers obey ownership and `getManyFrom` is banned; `countEffectivePlatformAdmins` uses indexed `userProfile.platformAdmin` with a `@convex-dev/migrations` backfill; the semantic AST guard checks table-qualified dead indexes while Biome/ESLint enforce storage and `.collect()` isolation.
+13. **Unified moderation target switch**: six target types (`eventType`, `catalogResource`, `catalogMaterial`, `booking`, `commsMessage`, `fileRecord`) share one strict visibility gate, Workpool-driven `moderationTasks` outcomes, and direct owning-helper target adapters; `fileRecord` keeps the dedicated magic-byte/MIME/image pipeline.
 
 ### 5.3 Money and quantity units
 
@@ -341,13 +341,13 @@ Kind-specific differences: `service_job` includes `claimed` and allocates materi
 
 ## 6. Architecture principles (implemented)
 
-1. **Modular monolith, clean seams.** One Convex deployment, bounded contexts under `convex/` with service barrels owning tables/rules; handlers thin; synchronous cross-domain calls go through the owner service barrel; asynchronous effects use transactional scheduled internal mutations or Workpool; static AST guards enforce ownership/imports/bounds.
+1. **Modular monolith, clean seams.** One Convex deployment, bounded contexts under `convex/` with flat helper modules owning tables/rules; endpoint wrappers thin; synchronous cross-domain calls go through the owner's flat helpers; asynchronous effects use transactional scheduled internal mutations or Workpool; static AST guards enforce ownership/imports/bounds.
 2. **One source of schedule truth.** A booking line owns its window; event bookings link a real `occurrenceId`.
 3. **Money & pricing immutable once frozen.** Integer centavos; line quotes frozen at creation; explicit line pricing edits are staff operations recorded on lines.
-4. **One lifecycle engine.** Per-kind workflows in `bookings/service/workflow.ts` + shared transition engine in `lifecycle.ts`.
-5. **Authz matrix enforced everywhere.** Canonical `Actor` + `authz*` wrappers + shared policy helpers; `bun run verify:endpoints` verifies every client-callable endpoint has a contract entry; runtime matrix exercises representative actor states.
+4. **One lifecycle engine.** Per-kind workflows in `bookings/workflow.ts` + shared transition engine in `lifecycle.ts`.
+5. **Authz matrix enforced everywhere.** Canonical `Actor` + `authz*` wrappers + shared policy helpers; `bun run verify:endpoints` verifies generated `api.d.ts` endpoints against exported authz wrappers and the contract; runtime matrix exercises representative actor states.
 6. **Server-side validation & moderation.** Strict validators, unified 6-target moderation queue via Workpool, all-results OpenAI validation, fail-closed file eligibility, single clean-only visibility gate.
-7. **One file gateway.** Ref-counted `fileClaims` as sole claim source, URL resolution/gateway eligibility centralized in `filesGateway/service`; flagged files never claimable/servable; purges have grace periods.
+7. **One file gateway.** Ref-counted `fileClaims` as sole claim source, URL resolution/gateway eligibility centralized in `filesGateway/helpers.ts`; flagged files never claimable/servable; purges have grace periods.
 8. **Public DTOs are projections.** Public discovery/availability DTOs expose only published/public data and opaque slots; read models use bounded scans with `+1` lookahead truncation envelopes and strict allowlist DTOs; never emails, memberships, payments, storage IDs, or non-staff moderation metadata.
 9. **Shared pure kernel, no `src/` imports from Convex.** Time/pricing/availability/policy/media/etc. live in `shared/`.
 10. **Invariants are tested rigorously.** Pure kernel unit/property tests, frontend helper tests, `convex-test` integration/adversarial/stateful model suites, static context/collect guards, and endpoint contract verification.
@@ -365,30 +365,28 @@ convex/
   lib/ (authz.ts, config.ts, audit.ts, boundedRows.ts, invariants.ts,
         ledger.ts, notifications.ts, scheduling.ts, text.ts,
         profileHelpers.ts, moderationState.ts, providers/{openai,errors}.ts)
-  identity/ (organizations.ts, memberships.ts, profiles.ts + service.ts, service/)
-  events/ (eventTypes.ts, occurrences.ts, registrations.ts, feedback.ts,
-           workshopEvents.ts, effects.ts + service.ts, service/)
-  catalog/ (resources.ts, materials.ts, priceBooks.ts + service.ts, service/)
-  bookings/ (bookings.ts, queries.ts, lines.ts, payments.ts, availability.ts,
-             effects.ts + service.ts, service/)
-  comms/ (chat.ts, presence.ts + service.ts, service/)
-  notify/ (queue.ts, templates.ts, templateData.ts, settings.ts, reminders.ts,
-           announcements.ts, preferences.ts, resend.ts, emailEvents.ts
-           + service.ts, service/)
-  filesGateway/ (files.ts, claims.ts, admin.ts, moderationPolicy.ts + service.ts, service/)
-  publishing/ (discovery.ts + service/discovery.ts)
-  content/ (moderation.ts, moderationQueue.ts + service.ts,
-            service/{moderation,moderationQueue,moderationTargets,moderationWorkpool}.ts)
-  reporting/ (exports.ts + service/exports.ts)
-  admin/ (inbox.ts + service/inbox.ts, dummyData.ts dev-only exemption)
-  webhooks/ (endpoints.ts, delivery.ts + service.ts, service/)
-  calendar/ (booking.ts + service/booking.ts)
+  identity/ (queries.ts, mutations.ts, helpers.ts)
+  events/ (queries.ts, mutations.ts, helpers.ts, effects.ts)
+  catalog/ (queries.ts, mutations.ts, helpers.ts)
+  bookings/ (queries.ts, mutations.ts, helpers.ts + bookingsCreate.ts,
+             bookingsManage.ts, bookingQueries.ts, bookingLines.ts,
+             bookingPayments.ts, lifecycle.ts, workflow.ts, paymentMath.ts,
+             paymentDto.ts, resourceCapacity.ts, effects.ts)
+  comms/ (queries.ts, mutations.ts, helpers.ts)
+  notify/ (queries.ts, mutations.ts, helpers.ts, templateData.ts, resend.ts)
+  filesGateway/ (queries.ts, mutations.ts, actions.ts, helpers.ts, moderationPolicy.ts)
+  publishing/ (queries.ts, helpers.ts)
+  content/ (queries.ts, mutations.ts, actions.ts, helpers.ts)
+  reporting/ (queries.ts, helpers.ts)
+  admin/ (queries.ts, helpers.ts, dummyData.ts dev-only exemption)
+  webhooks/ (queries.ts, mutations.ts, actions.ts, helpers.ts)
+  calendar/ (queries.ts, helpers.ts)
   betterAuth/ (component; generated files)
   schema.ts, constants.ts, auth.ts, auth.config.ts, http.ts, crons.ts,
   convex.config.ts, migrations.ts, ratelimit.ts
   README.md (backend guide)
 docs/contexts.md (ownership map + import/collect guard rules)
-scripts/verify-endpoints.mjs (api.d.ts vs test/authMatrixContract.ts check)
+scripts/verify-endpoints.mjs (api.d.ts vs exported authz wrappers + contract check)
 test/ (convex-test integration + adversarial + stateful models + guards)
 ```
 

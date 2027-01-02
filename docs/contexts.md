@@ -6,75 +6,83 @@ and `docs/testing.md` for the test matrix.
 
 ## Context ownership map
 
-Each schema table has exactly one owning context. Only that context's service
-implementation may read or write the table directly. Other contexts call the
-owner's service API or a read-model projection.
+Each schema table has exactly one owning context. Only that context's flat
+helper modules may read or write the table directly. Other contexts call the
+owner's helper API or a read-model projection.
 
-| Context          | Owned tables                                                                                                                                             | Service entrypoint                                                                        |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| **identity**     | `organizations`, `memberships`, `invitations`, `userProfile`                                                                                             | `convex/identity/service.ts` + `service/{organizations,memberships,profiles}.ts`          |
-| **events**       | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`                                 | `convex/events/service.ts` + `service/*.ts`                                               |
-| **catalog**      | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                                                     | `convex/catalog/service.ts` + `service/*.ts`                                              |
-| **filesGateway** | `fileRecords`, `fileClaims`, `uploadIntents`                                                                                                             | `convex/filesGateway/service.ts` + `service/{files,claims,admin}.ts`                      |
-| **bookings**     | `bookings`, `bookingLines`, `bookingMaterials`, `payments`                                                                                               | `convex/bookings/service.ts` + `service/*.ts`                                             |
-| **comms**        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`                                                                      | `convex/comms/service.ts` + `service/*.ts`                                                |
-| **notify**       | `notificationTemplates`, `notificationSettings`, `notifications`, `notificationDeliveries`, `reminders`, `commsAnnouncements`, `notificationPreferences` | `convex/notify/service.ts` + `service/*.ts`                                               |
-| **webhooks**     | `webhookEndpoints`, `webhookDeliveries`                                                                                                                  | `convex/webhooks/service.ts` + `service/*.ts`                                             |
-| **content**      | `moderationTasks`                                                                                                                                        | `convex/content/service.ts` + `service/{moderation,moderationQueue,moderationTargets}.ts` |
-| **lib** (shared) | `auditEvents`                                                                                                                                            | `convex/lib/audit.ts` (`writeAudit` only)                                                 |
+| Context          | Owned tables                                                                                                                   | Helper entrypoint                                                                                                                                                                                                               |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **identity**     | `organizations`, `memberships`, `invitations`, `userProfile`                                                                   | `convex/identity/helpers.ts`                                                                                                                                                                                                    |
+| **events**       | `eventTypes`, `eventSeries`, `occurrences`, `registrations`, `eventFeedback`, `eventTypeResources`, `eventTypeMaterials`       | `convex/events/helpers.ts` (+ `effects.ts`)                                                                                                                                                                                     |
+| **catalog**      | `catalogResources`, `catalogMaterials`, `stockMovements`, `priceBooks`, `priceItems`                                           | `convex/catalog/helpers.ts`                                                                                                                                                                                                     |
+| **filesGateway** | `fileRecords`, `fileClaims`, `uploadIntents`                                                                                   | `convex/filesGateway/helpers.ts` (+ `moderationPolicy.ts`)                                                                                                                                                                      |
+| **bookings**     | `bookings`, `bookingLines`, `bookingMaterials`, `payments`                                                                     | `convex/bookings/helpers.ts` + cohesive siblings (`effects`, `workflow`, `paymentMath`, `resourceCapacity`, `paymentDto`, `lifecycle`, `bookingLines`, `bookingPayments`, `bookingsCreate`, `bookingsManage`, `bookingQueries`) |
+| **comms**        | `commsConversations`, `commsMembers`, `commsThreads`, `commsMessages`, `commsReads`                                            | `convex/comms/helpers.ts`                                                                                                                                                                                                       |
+| **notify**       | `notificationTemplates`, `notificationSettings`, `notifications`, `reminders`, `commsAnnouncements`, `notificationPreferences` | `convex/notify/helpers.ts` (+ `templateData.ts`; `resend.ts` transport)                                                                                                                                                         |
+| **webhooks**     | `webhookEndpoints`, `webhookDeliveries`                                                                                        | `convex/webhooks/helpers.ts`                                                                                                                                                                                                    |
+| **content**      | `moderationTasks`                                                                                                              | `convex/content/helpers.ts`                                                                                                                                                                                                     |
+| **lib** (shared) | `auditEvents`                                                                                                                  | `convex/lib/audit.ts` (`writeAudit` only)                                                                                                                                                                                       |
 
 Chat presence is delegated to the `@convex-dev/presence` component under
-`components.presence` (see `comms/service/presence.ts`), so it owns no app
+`components.presence` (see `comms/helpers.ts`), so it owns no app
 table. There are no other domain contexts, no domain-event table, and no
 background repair worker.
 
 Allowed `ctx.db` access is limited to:
 
-1. The owning context's `convex/<ctx>/service.ts` barrel and `service/**`
-   implementation modules.
+1. The owning context's `convex/<ctx>/helpers.ts` and allowlisted flat helper
+   siblings (never `queries.ts`, `mutations.ts`, or `actions.ts` endpoint
+   modules).
 2. `convex/lib/audit.ts` for writing `auditEvents` (the single shared audit
    writer).
 3. The dev-only seeder `convex/admin/dummyData.ts` exemption described below.
 
-Handler shims (`convex/<ctx>/*.ts` endpoints) contain **no** direct `ctx.db` or
-`.db.` access. Cross-domain work always goes through the owning context's
-single service barrel (`import { ... } from "../<context>/service"`), never a
-handler shim, never another context's `service/<file>`, and never another
+Endpoint modules (`convex/<ctx>/queries.ts`, `mutations.ts`, optional
+`actions.ts`) are transport-only thin wrappers and contain **no** direct
+`ctx.db` or `.db.` access. Cross-domain work always goes through the owning
+context's flat helper API (`import { ... } from "../<context>/helpers"` or a
+cohesive flat helper sibling), never an endpoint module, and never another
 context's table. Imports of `convex/lib/*` and `shared/*` are allowed, and a
-context's own `service/*` modules may import sibling implementation files
-directly.
+context's own helper files may import sibling helper files directly.
 
 The import rule is statically enforced by
 `test/contextBoundaries.test.ts` with the TypeScript compiler AST: for every
 production Convex file, any relative import (including `export ... from`,
 import-equals, and literal dynamic `import()`) that resolves into a different
 known transactional context (`identity`, `events`, `catalog`, `filesGateway`,
-`comms`, `notify`, `webhooks`, `content`, `bookings`) must resolve to that
-context's `service` barrel (`convex/<ctx>/service.ts`). The sole pinned
+`comms`, `notify`, `webhooks`, `content`, `bookings`, `publishing`, `calendar`,
+`admin`, `reporting`) must resolve to that context's `helpers.ts` (or an
+allowlisted flat helper sibling such as `moderationPolicy.ts`,
+`templateData.ts`, `events/effects.ts`, or a bookings helper). The sole pinned
 exemption is the root HTTP router `convex/http.ts` importing
 `./notify/resend`.
 
-### Service barrels and read models
+### Flat domain layout and read models
 
-Each transactional context exposes one public barrel at
-`convex/<context>/service.ts` re-exporting its implementation modules under
-`convex/<context>/service/`:
+Every Convex domain uses the same flat module layout — there is no `service.ts`
+barrel and no `service/` directory:
 
-- `identity`, `events`, `catalog`, `bookings`, `filesGateway`, `comms`,
-  `notify`, `webhooks`, `content`.
+- `queries.ts` — thin `authzQuery` / `publicQuery` / `internalQuery` wrappers.
+- `mutations.ts` — thin `authzMutation` / `internalMutation` wrappers.
+- `actions.ts` — thin action wrappers, only where the domain needs actions
+  (`content`, `filesGateway`, `webhooks`).
+- `helpers.ts` — business rules, transactional reads/writes, bounds, audits.
+- Cohesive helper siblings — flat files split out by concern where a domain is
+  large (`events/effects.ts`; bookings helper siblings; `notify/resend.ts`,
+  `notify/templateData.ts`; `filesGateway/moderationPolicy.ts`).
 
-Read-model / projection contexts compose these provider services and perform no
+Read-model / projection contexts compose provider helpers and perform no
 direct table access of their own:
 
-- `publishing/service/discovery.ts` — public discovery projections.
-- `calendar/service/booking.ts` — calendar frame/items read model.
-- `admin/service/inbox.ts` — bounded staff inbox aggregate.
-- `reporting/service/exports.ts` — analytics aggregates and allowlisted CSV
-  exports.
+- `publishing/helpers.ts` — public discovery projections.
+- `calendar/helpers.ts` — calendar frame/items read model.
+- `admin/helpers.ts` — bounded staff inbox aggregate.
+- `reporting/helpers.ts` — analytics aggregates and allowlisted CSV exports.
 
 ### Handler rule
 
-Every Convex endpoint/mutation/query/action is a thin wrapper:
+Every Convex endpoint/mutation/query/action is a thin wrapper in the domain's
+`queries.ts` / `mutations.ts` / `actions.ts`:
 
 1. Authn/authz + suspension/membership via `convex/lib/authz.ts` wrappers
    (`authzQuery`, `authzMutation`, `authzAction`, `publicQuery`) resolving an
@@ -83,7 +91,7 @@ Every Convex endpoint/mutation/query/action is a thin wrapper:
    policy/tier checks (`requirePolicy`, `requireStaffTier`,
    `actorIsPlatformAdmin`) from `shared/policy.ts`.
 3. Validate arguments/bounds with Convex validators and domain validators.
-4. Call the owning context's service function (which performs all business
+4. Call the owning context's helper function (which performs all business
    logic, transactional table reads/writes, bounds, and audits).
 5. Return only a privacy-safe allowlisted DTO.
 
@@ -91,10 +99,15 @@ Auth core: `Actor` (user identity, profile, membership, effective org role,
 organization, derived `platformAdmin`), `loadActor`, and policy helpers in
 `convex/lib/authz.ts`; pure evaluation in `shared/policy.ts`. Endpoint surface
 coverage is enforced by `bun run verify:endpoints`
-(`scripts/verify-endpoints.mjs`), which uses the TypeScript checker to compare
-every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts`
-against `test/authMatrixContract.ts`; `test/authMatrix.test.ts` exercises
-runtime authorization tiers and actor states.
+(`scripts/verify-endpoints.mjs`): its lean TypeScript guard compares every
+client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts`
+against exported `authzQuery`/`authzMutation`/`authzAction`/`publicQuery`
+wrappers in source, and verifies `test/authMatrixContract.ts` plus the public
+endpoint allowlist. Source-level Convex best practices (validators, args
+object syntax, query purity, indexed/bounded reads, schema cycles) are enforced
+by `@convex-dev/eslint-plugin` in `eslint.config.mjs`;
+`test/authMatrix.test.ts` exercises runtime authorization tiers and actor
+states.
 
 ## Zone sources (intentional split)
 
@@ -109,9 +122,9 @@ uses exactly one source consistently:
 
 Enforcement/defaults:
 
-- `createEventType` (events service): an explicitly supplied `timeZone` is
-  preserved as-is. When `timeZone` is omitted/empty, the service defaults it
-  from the organization's `timeZone` via the identity service, then validates
+- `createEventType` (events helper): an explicitly supplied `timeZone` is
+  preserved as-is. When `timeZone` is omitted/empty, the helper defaults it
+  from the organization's `timeZone` via the identity helper, then validates
   the final zone with `Intl`.
 - Within each computation above, recurrence math never blends zones,
   quiet-hours math never uses the event-type zone for an org policy, and
@@ -119,10 +132,10 @@ Enforcement/defaults:
 
 ## Cross-domain integration
 
-- **Synchronous reads/writes:** call the owner context's exported service API.
-  If an operation is missing, add a narrowly scoped, bounded, org-checked
-  helper to the owner's service barrel and its contract tests rather than
-  reaching into tables.
+- **Synchronous reads/writes:** call the owner context's exported flat helper
+  API (`<context>/helpers` or a cohesive helper sibling). If an operation is
+  missing, add a narrowly scoped, bounded, org-checked helper to the owner's
+  helper module and its contract tests rather than reaching into tables.
 - **Asynchronous side effects:** owner mutations schedule internal effect
   mutations transactionally via `ctx.scheduler.runAfter(0, ...)` (for example
   `bookings/effects.ts` and `events/effects.ts`), using deterministic
@@ -136,16 +149,16 @@ Enforcement/defaults:
 - **File storage:** only through the files gateway (`claimGatewayFileIds`,
   claim/release helpers, resolver helpers). Handlers never construct raw
   storage URLs or bypass ownership/moderation checks. Production storage
-  access (`ctx.storage`) stays inside `convex/filesGateway/service/**`
-  (enforced by the AST storage guard); other contexts resolve URLs through
-  gateway helpers instead of touching `ctx.storage` directly.
+  access (`ctx.storage`) stays inside `convex/filesGateway/**` (enforced by
+  the Biome/ESLint storage guards); other contexts resolve URLs through gateway
+  helpers instead of touching `ctx.storage` directly.
 
 ## Moderation target registry and single visibility gate
 
-`moderationTasks` is owned by content. `moderationTargets.ts` defines a direct
-target-service switch for all six targets: `eventType`, `catalogResource`,
+`moderationTasks` is owned by content. The moderation target switch in
+`content/helpers.ts` covers all six targets: `eventType`, `catalogResource`,
 `catalogMaterial`, `booking`, `commsMessage`, `fileRecord`. Target table
-reads/writes go through the owning domain service APIs; content never touches
+reads/writes go through the owning domain helper APIs; content never touches
 target tables directly.
 
 `enqueueTargetModeration` validates bounds, supersedes pending/failed tasks,
@@ -274,18 +287,20 @@ for non-staff, and cross-org data never leak. The honest scan contract is:
   never hand-edited.
 
 `test/contextBoundaries.test.ts` parses production Convex TypeScript files with
-the TypeScript compiler AST and enforces:
+the TypeScript compiler AST and enforces the boundaries TypeScript and ESLint
+do not already cover:
 
 - The ownership map covers every schema table exactly once.
 - Cross-context relative imports from production Convex files resolve only to
-  the target context's `service.ts` barrel; the root HTTP router's Resend
-  transport import is the single documented exemption.
-- All direct `db` table access is inside the owning service path (or
-  `lib/audit.ts` for `auditEvents`), with no handler/endpoint direct db access.
-  The AST scanner resolves `ctx.db`, destructured/aliased `db` bindings, and
-  `db` parameters; non-literal table arguments and dynamic db access are
-  rejected. System storage reads (`ctx.db.system`) are restricted to the
-  `filesGateway` service.
+  the target context's `helpers.ts` or an allowlisted flat helper sibling; the
+  root HTTP router's Resend transport import is the single documented
+  exemption.
+- All direct `db` table access is inside the owning context's flat helper
+  modules (or `lib/audit.ts` for `auditEvents`), with no endpoint-module direct
+  db access. The AST scanner resolves `ctx.db`, destructured/aliased `db`
+  bindings, and `db` parameters; non-literal table arguments and dynamic db
+  access are rejected. System storage reads (`ctx.db.system`) are restricted
+  to `filesGateway` helpers.
 - `convex-helpers/server/relationships` calls (`getAll`, `getAllOrThrow`,
   `getOneFrom`, `getOneFromOrThrow`, `getManyFrom`) are treated as table reads
   subject to the same ownership rules; `getManyFrom` is banned in production
@@ -294,15 +309,20 @@ the TypeScript compiler AST and enforces:
   `.withSearchIndex(` with a literal index name defined on that queried table;
   every schema `(table, index)` pair is used on its own table by production
   source (table-qualified dead-index check; 3 pinned exemptions above).
-- Production contains no unbounded `.collect()` chains and no unindexed
-  iteration; query-builder dataflow tracking proves `.take()` bounds across
-  aliases/variables.
-- Production storage access stays inside `convex/filesGateway/service/**`;
-  cross-context URL resolution routes through gateway helpers.
+  Unindexed iteration is rejected and query-builder dataflow tracking proves
+  `.take()` bounds across aliases/variables; `.collect()` is enforced by
+  `@convex-dev/no-collect-in-query`.
+- No helper module imports or re-exports runtime `convex/lib/authz.ts` symbols
+  outside the small allowlist of pure Actor/policy helpers.
 - Production contains no retired legacy moderation visibility helpers.
-- Adversarial self-check fixtures cover unindexed collects, indexed unbounded
-  collects, huge takes, dynamic index arguments, table/index mismatches,
+- Adversarial self-check fixtures cover authz-helper leaks, unindexed
+  iteration, huge takes, dynamic index arguments, table/index mismatches,
   relationship-helper ownership violations, and `getManyFrom` usage.
+
+Storage isolation (`ctx.storage` stays inside `convex/filesGateway/**`),
+`process.env` centralization, source syntax, and bounded-query `.collect()`
+rules are enforced by Biome GritQL plugins and `@convex-dev/eslint-plugin`, so
+the AST guard does not duplicate them.
 
 The only remaining architecture exemptions are the import/table-access ones
 already listed above: the dev-only `convex/admin/dummyData.ts` seeder (table
@@ -312,7 +332,7 @@ transport import.
 ## Dev-only dummy data exemption
 
 `convex/admin/dummyData.ts` is the sole documented table-access exemption
-outside service paths. It is gated fail-closed by `VITE_ENV=development`, a
+outside helper paths. It is gated fail-closed by `VITE_ENV=development`, a
 non-production `CONVEX_DEPLOYMENT`, `ENABLE_DUMMY_SEEDER=true`, and an
 owner/platform-admin caller, and it writes audit rows. It is also the only
 place allowed to use a dynamic table helper (`deleteDocs` calls
@@ -320,24 +340,26 @@ place allowed to use a dynamic table helper (`deleteDocs` calls
 table/index expressions. It must never be imported from production paths or
 copied as a pattern for feature code.
 
-## How to add a table, service, endpoint, or index safely
+## How to add a table, helper, endpoint, or index safely
 
 1. **Choose the owning context** on the map above; add any new table there and
    update `CONTEXT_TABLES` in `test/contextBoundaries.test.ts` plus this doc.
 2. **Add schema fields/indexes additively.** Add an index only together with
    the query that uses it; add optional fields for compatibility.
-3. **Implement the domain service** in `convex/<ctx>/service/<file>.ts`
-   (business rules, bounds, transactional reads/writes, audits) and export its
-   public API from `convex/<ctx>/service.ts`. Cross-domain calls go through the
-   owner barrel.
-4. **Add the thin endpoint** in `convex/<ctx>/<handler>.ts` using
+3. **Implement the domain logic** in `convex/<ctx>/helpers.ts` (or a cohesive
+   flat helper sibling; business rules, bounds, transactional reads/writes,
+   audits). Cross-domain calls import only `convex/<ctx>/helpers` or an
+   allowlisted helper sibling — never endpoint modules.
+4. **Add the thin endpoint** in `convex/<ctx>/queries.ts`,
+   `convex/<ctx>/mutations.ts`, or `convex/<ctx>/actions.ts` using
    `authzQuery`/`authzMutation`/`authzAction` (`publicQuery` only via reviewed
-   public allowlist), validators, org/policy checks, and a single service call;
+   public allowlist), validators, org/policy checks, and a single helper call;
    no direct db access.
-5. **Add tests** for service unit/invariants and endpoint authorization/
+5. **Add tests** for helper unit/invariants and endpoint authorization/
    validation paths, run `bunx vitest run test/contextBoundaries.test.ts` plus
    affected suites, `bunx tsc --noEmit`, and `bun run check`. If a new client
-   endpoint is exported, add it to `test/authMatrixContract.ts` and run
-   `bun run verify:endpoints`; keep `docs/testing.md` aligned when adding new
-   test categories. New env vars must be added to `convex/convex.config.ts`,
+   endpoint is exported, refresh generated API types, add it to
+   `test/authMatrixContract.ts` and `PUBLIC_ENDPOINT_ALLOWLIST` when public,
+   and run `bun run verify:endpoints`; keep `docs/testing.md` aligned when
+   adding new test categories. New env vars must be added to `convex/convex.config.ts`,
    `.env.example`, and `test/envInventory.test.ts` expectations.

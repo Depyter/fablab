@@ -26,24 +26,25 @@
    Environment-dependent helpers (Intl tzdata) are isolated in `zonedTime.ts`
    and flagged as runtime-dependent.
 4. **Thin handlers.** Convex endpoints are wrappers: authz → validate →
-   owning context service call → allowlisted DTO. Business rules, transactional
-   reads/writes, bounds, and audits live in the owning context's
-   `convex/<ctx>/service/*.ts` modules (exported through
-   `convex/<ctx>/service.ts`), not in handler shims.
+   owning context helper call → allowlisted DTO. Business rules, transactional
+   reads/writes, bounds, and audits live in the owning context's flat
+   `convex/<ctx>/helpers.ts` (or cohesive helper siblings), not in
+   `queries.ts` / `mutations.ts` / `actions.ts` wrappers.
 5. **Simple data over speculative frameworks.** Keep existing data-driven
    configs (prices, recurrence, forms, policies) working cleanly, but do not
    add new mini-languages, registries, or abstraction layers when a direct
    typed function is clearer and shorter.
 6. **Context boundaries & no table peeking.** Every schema table has exactly
    one owning context (`docs/contexts.md` is canonical); only that context's
-   `service.ts` barrel and `service/**` implementation may access it (plus
+   flat `helpers.ts` and allowlisted helper siblings may access it (plus
    `lib/audit.ts` for `auditEvents` and the dev-only `admin/dummyData.ts`
    exemption). A module may import the shared kernel, `lib/` utilities, its
-   own domain, and another context only through that context's `service.ts`
-   barrel — never another context's handler shim, `service/<file>` submodule,
-   or table. Cross-domain asynchronous effects use transactional scheduled
-   internal mutations or Workpool actions in the owning service (sole pinned
-   transport exemption: root `http.ts → notify/resend`). Enforced statically by
+   own domain, and another context only through that context's
+   `helpers.ts` or a flat helper sibling — never another context's endpoint
+   modules (`queries.ts`/`mutations.ts`/`actions.ts`) or table. Cross-domain
+   asynchronous effects use transactional scheduled internal mutations or
+   Workpool actions in the owning helper module (sole pinned transport
+   exemption: root `http.ts → notify/resend`). Enforced statically by
    `test/contextBoundaries.test.ts`.
 7. **Schema changes are forward migrations.** Additive first (new tables,
    optional fields), backfill on the deployment, then drop. Verify index usage
@@ -55,13 +56,12 @@
 9. **Storage only through the files gateway.** Claims are ref-counted in
    `fileClaims` (keyed by file + claiming entity), check ownership +
    moderation-clean in the same transaction, and feature modules resolve user
-   uploads through `filesGateway/service` helpers rather than direct
-   `storage.getUrl`. Replacement/deletion must release matching claims
+   uploads through `filesGateway` helpers rather than direct `storage.getUrl`. Replacement/deletion must release matching claims
    (`releaseGatewayFileClaims*` / `releaseFileClaimsForEntity`); `fileClaims`
    is the sole claim source of truth. Public catalog imagery claimed by staff
    resolves through the same gateway helpers
    (`getEligibleStorageUrl` routing; production `ctx.storage` stays inside
-   `filesGateway/service/**`). Upload tracking is two-phase via `uploadIntents`
+   `convex/filesGateway/**`). Upload tracking is two-phase via `uploadIntents`
    (`trackUpload` is an action: intent commit → validate/delete rejected blob →
    insert), so rejected-blob cleanup is durable instead of rolled back with a
    throwing mutation.
@@ -106,8 +106,11 @@
   the actual resource. The legacy display role (`admin`/`maker`/`client`) lives
   no longer exists; DTOs and UI use the canonical org roles directly. Every
   client-callable endpoint exported in
-  `convex/_generated/api.d.ts` must have a matching entry in
-  `test/authMatrixContract.ts`, enforced by `bun run verify:endpoints`
+  `convex/_generated/api.d.ts` must come from an exported `authzQuery` /
+  `authzMutation` / `authzAction` / `publicQuery` wrapper and have a matching
+  invariant entry (tier, platform-admin bypass, runtime coverage) in
+  `test/authMatrixContract.ts`; public endpoints must also be on
+  `PUBLIC_ENDPOINT_ALLOWLIST`. Enforced by `bun run verify:endpoints`
   (`scripts/verify-endpoints.mjs`). No raw component-API client exports.
   Better Auth is authentication only: never register Better Auth's admin plugin
   or grant app privileges from Better Auth roles; platform-admin bootstrap is
@@ -143,7 +146,7 @@
   transaction (rely on OCC; re-read the authoritative count inside the handler).
 - **Side effects** (chat messages, emails, archival, webhook fan-out) are
   scheduled transactionally as internal mutations or Workpool actions in the
-  owning service, never fire-and-forget promises inside handlers. All
+  owning helper module, never fire-and-forget promises inside handlers. All
   `claimFiles`-style helpers must be **awaited**.
 - **Crons** must not run at minute 0 (top-of-hour ban); migrations/backfills are
   internal mutations run deliberately via CLI, then deleted after cutover.
@@ -172,9 +175,9 @@ for the full harness layout.
    (anon/other-user/suspended/non-member/cross-org), guard rejections
    (last-owner, insufficient stock, capacity), bounded pagination & truncation
    envelopes, and audit rows where applicable. Keep `test/authMatrixContract.ts`
-   in sync with every new client-callable endpoint (`bun run verify:endpoints`)
-   and extend `test/authMatrix.test.ts` when adding new authorization tiers or
-   patterns.
+   in sync with every new client-callable endpoint and extend
+   `test/authMatrix.test.ts` when adding new authorization tiers or patterns.
+   Run `bun run verify:endpoints` after adding or renaming any endpoint.
 4. **Stateful property models** (`fast-check`): model multi-step protocols
    (bookings/stock/seats/payments, moderation leases) with fixed seeds and
    assert invariants after every step. Label sampled testing honestly — never
@@ -289,7 +292,7 @@ for the full harness layout.
     non-test `shared/**/*.{ts,tsx}` (paired with ESLint `no-restricted-globals`
     and `no-restricted-properties` blocking browser/ambient globals).
   - `no-direct-storage.grit`: bans `ctx.storage` / `ctx["storage"]` / storage
-    method calls outside `convex/filesGateway/service/**/*.{ts,tsx}` (and
+    method calls outside `convex/filesGateway/**/*.{ts,tsx}` (and
     `convex/admin/dummyData.ts`; paired with ESLint `no-restricted-syntax` for
     `const { storage } = ctx`).
   - `no-double-cast.grit`: bans `as unknown as` and `as never as` (including
@@ -301,16 +304,17 @@ for the full harness layout.
   `consistent-type-assertions`, `consistent-type-exports`, and
   `switch-exhaustiveness-check` across production `convex/`, `shared/`, and
   `src/` (tests and scripts are linted by Biome).
-- **Convex ESLint & custom-wrapper checks**: all 12 `@convex-dev/*` rules are
+- **Convex ESLint & endpoint surface guard**: all 12 `@convex-dev/*` rules are
   enabled at `"error"` (`convex/lib/config.ts` retains a scoped
   `no-process-env` exemption for its config helper;
   `convex/admin/dummyData.ts` exempt from `no-collect-in-query`;
-  `convex/betterAuth/schema.ts` exempt from `no-duplicate-indexes`). Because
-  upstream `@convex-dev/eslint-plugin` only inspects raw `query`/`mutation`/
-  `action`/`internal*` registrars, `scripts/verify-endpoints.mjs`
-  (`bun run verify:endpoints`) enforces object syntax `{ args, handler }`,
-  explicit `args` validators, and `Math.random()` / `publicQuery` `Date.now()`
-  bans on all `authzQuery`/`authzMutation`/`authzAction`/`publicQuery` exports.
+  `convex/betterAuth/schema.ts` exempt from `no-duplicate-indexes`). The plugin
+  covers standard Convex registrars (validators, args object syntax, indexed
+  reads, time/random and schema rules); TypeScript enforces the
+  `{ args, handler }` shape of the custom authz wrappers. The lean
+  `scripts/verify-endpoints.mjs` guard (`bun run verify:endpoints`) checks
+  generated `api.d.ts` public refs against exported source wrappers and
+  validates the auth-matrix contract and public allowlist parity.
 - **TanStack ESLint rules (all 12 at `"error"` on `src/`)**: all 4
   `@tanstack/router/*` and all 8 `@tanstack/query/*` rules.
 - `convex/lib/authz.ts` is the sole wrapper file allowed to import raw Convex

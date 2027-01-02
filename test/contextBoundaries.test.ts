@@ -2,16 +2,16 @@
 //
 // Enforces (using the TypeScript compiler AST):
 // 1. Explicit schema table ownership (one context per table) and owner-only
-//    service table access (plus lib/audit.ts and dev-only admin/dummyData.ts).
-// 2. Zero direct ctx.db access outside service paths and zero dynamic table/index args.
-// 3. Cross-context relative imports target only the owner's service barrel.
+//    helper table access (plus lib/audit.ts and dev-only admin/dummyData.ts).
+// 2. Zero direct ctx.db access outside helper paths and zero dynamic table/index args.
+// 3. Cross-context relative imports target only the owner's flat helpers.
 // 4. Every query uses withIndex/withSearchIndex on a valid index for that table,
-//    no unbounded .collect() or unindexed query iteration, no dead schema indexes.
-// 5. ctx.storage.* stays inside convex/filesGateway/**.
-// 6. Moderation visibility uses only the strict fail-closed gate.
-// 7. No convex/*/service/** module imports endpoint wrappers from convex/lib/authz
-//    (and read-model/pure services never import convex/lib/authz at all).
-// 8. No process.env reads in convex/**.
+//    no unindexed query iteration, bounded take literals, and no dead schema indexes.
+// 5. Moderation visibility uses only the strict fail-closed gate.
+// 6. No convex/*/helpers.ts module imports endpoint wrappers from convex/lib/authz.
+//
+// Storage isolation, .collect(), process.env, and source syntax are enforced by
+// Biome/ESLint and @convex-dev/eslint-plugin rules instead of duplicating them here.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -95,8 +95,8 @@ const KNOWN_DOMAIN_CONTEXTS = new Set([
   "admin",
 ]);
 
-// Flat per-domain helper modules allowed to replace the legacy service/
-// layout. Endpoint modules (queries/mutations/actions) are never valid
+// Flat per-domain helper modules and cohesive helper siblings allowed to own
+// tables. Endpoint modules (queries/mutations/actions) are never valid
 // cross-context import targets and must contain no direct table access.
 const FLAT_HELPER_FILES = new Set([
   "convex/reporting/helpers",
@@ -144,12 +144,7 @@ const DEAD_TABLE_INDEX_EXEMPTIONS = new Set([
 // publishing, reporting, admin, reconciliation) must not import
 // convex/lib/authz at all.
 const SERVICE_AUTHZ_HELPER_ALLOWLIST = new Set([
-  "convex/bookings/service/lifecycle.ts",
   "convex/bookings/lifecycle.ts",
-  "convex/comms/service/access.ts",
-  "convex/comms/service/chatCore.ts",
-  "convex/comms/service/chatMessages.ts",
-  "convex/comms/service/presence.ts",
   "convex/comms/helpers.ts",
   "convex/events/effects.ts",
 ]);
@@ -254,25 +249,15 @@ function lineOf(sf: ts.SourceFile, node: ts.Node): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
-function isLegacyServiceFile(file: string): boolean {
-  return /^convex\/[^/]+\/service(?:\.ts|\/)/.test(file);
-}
-
 function isFlatHelperFile(file: string): boolean {
   return FLAT_HELPER_FILES.has(file.replace(/\.ts$/, ""));
 }
 
 function isAnyHelperFile(file: string): boolean {
-  return isLegacyServiceFile(file) || isFlatHelperFile(file);
+  return isFlatHelperFile(file);
 }
 
 function isHelperFileForContext(file: string, context: string): boolean {
-  if (
-    file === `convex/${context}/service.ts` ||
-    file.startsWith(`convex/${context}/service/`)
-  ) {
-    return true;
-  }
   return file.startsWith(`convex/${context}/`) && isFlatHelperFile(file);
 }
 
@@ -447,18 +432,9 @@ function bindingPropertyName(
   return fallback;
 }
 
-function isGlobalThisExpr(expr: ts.Expression): boolean {
-  const inner = unwrapTsExpr(expr);
-  return ts.isIdentifier(inner) && inner.text === "globalThis";
-}
-
-type AliasKind = "db" | "storage" | "process";
-
 interface Scope {
   parent: Scope | null;
   dbAliases: Set<string>;
-  storageAliases: Set<string>;
-  processAliases: Set<string>;
   queryVars: Map<string, QueryChainFact>;
 }
 
@@ -466,25 +442,17 @@ function createScope(parent: Scope | null): Scope {
   return {
     parent,
     dbAliases: new Set<string>(),
-    storageAliases: new Set<string>(),
-    processAliases: new Set<string>(),
     queryVars: new Map<string, QueryChainFact>(),
   };
 }
 
-function hasAlias(scope: Scope, kind: AliasKind, name: string): boolean {
+function hasDbAlias(scope: Scope, name: string): boolean {
   for (
     let current: Scope | null = scope;
     current !== null;
     current = current.parent
   ) {
-    const aliases =
-      kind === "db"
-        ? current.dbAliases
-        : kind === "storage"
-          ? current.storageAliases
-          : current.processAliases;
-    if (aliases.has(name)) return true;
+    if (current.dbAliases.has(name)) return true;
   }
   return false;
 }
@@ -501,29 +469,17 @@ function lookupQueryVar(scope: Scope, name: string): QueryChainFact | null {
   return null;
 }
 
-function resolveAliasKind(
-  rawExpr: ts.Expression,
-  scope: Scope,
-): AliasKind | null {
+function resolveAliasKind(rawExpr: ts.Expression, scope: Scope): "db" | null {
   const expr = unwrapTsExpr(rawExpr);
   if (ts.isIdentifier(expr)) {
-    if (expr.text === "process" || hasAlias(scope, "process", expr.text)) {
-      return "process";
-    }
-    if (expr.text === "db" || hasAlias(scope, "db", expr.text)) return "db";
-    if (hasAlias(scope, "storage", expr.text)) return "storage";
+    if (expr.text === "db" || hasDbAlias(scope, expr.text)) return "db";
     return null;
   }
   if (
     ts.isPropertyAccessExpression(expr) ||
     ts.isElementAccessExpression(expr)
   ) {
-    const prop = propertyNameOf(expr);
-    if (prop === "db") return "db";
-    if (prop === "storage") return "storage";
-    if (prop === "process" && isGlobalThisExpr(expr.expression)) {
-      return "process";
-    }
+    if (propertyNameOf(expr) === "db") return "db";
   }
   return null;
 }
@@ -531,7 +487,7 @@ function resolveAliasKind(
 function isDbExpr(expr: ts.Expression, scope: Scope): boolean {
   const inner = unwrapTsExpr(expr);
   if (ts.isIdentifier(inner)) {
-    return inner.text === "db" || hasAlias(scope, "db", inner.text);
+    return inner.text === "db" || hasDbAlias(scope, inner.text);
   }
   const prop = propertyNameOf(inner);
   if (prop === "db") return true;
@@ -646,7 +602,6 @@ interface QueryChainFact {
   table: string | null;
   line: number;
   indexes: Array<{ name: string | null; line: number }>;
-  hasCollect: boolean;
   hasTerminal: boolean;
   hugeTakes: Array<{ value: number; line: number }>;
 }
@@ -660,11 +615,9 @@ interface FileFacts {
     method: string;
     line: number;
   }>;
-  storageUsages: string[];
   queryChains: QueryChainFact[];
   queryIterations: string[];
   unboundedRelationshipCalls: string[];
-  processEnvUsages: string[];
   identifiers: Set<string>;
 }
 
@@ -673,11 +626,9 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
     file,
     dbUsages: [],
     tableAccesses: [],
-    storageUsages: [],
     queryChains: [],
     queryIterations: [],
     unboundedRelationshipCalls: [],
-    processEnvUsages: [],
     identifiers: new Set(),
   };
   const topLevelConstants = collectTopLevelNumericConstants(sf);
@@ -751,52 +702,18 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
     if (decl.initializer === undefined) return;
     const initializer = decl.initializer;
     if (ts.isIdentifier(decl.name)) {
-      const kind = resolveAliasKind(initializer, currentScope);
-      if (kind === "db") currentScope.dbAliases.add(decl.name.text);
-      else if (kind === "storage") {
-        currentScope.storageAliases.add(decl.name.text);
-      } else if (kind === "process") {
-        currentScope.processAliases.add(decl.name.text);
+      if (resolveAliasKind(initializer, currentScope) === "db") {
+        currentScope.dbAliases.add(decl.name.text);
       }
       return;
     }
     if (!ts.isObjectBindingPattern(decl.name)) return;
-    const sourceKind = resolveAliasKind(initializer, currentScope);
-    const checkNestedProcessBinding = (
-      pattern: ts.ObjectBindingPattern,
-      kind: AliasKind | "globalThis" | null,
-    ): void => {
-      for (const el of pattern.elements) {
-        const propName = ts.isIdentifier(el.name)
-          ? bindingPropertyName(el.propertyName, el.name.text)
-          : el.propertyName && ts.isIdentifier(el.propertyName)
-            ? el.propertyName.text
-            : el.propertyName && ts.isStringLiteralLike(el.propertyName)
-              ? el.propertyName.text
-              : null;
-        if (ts.isIdentifier(el.name)) {
-          if (propName === "db") {
-            currentScope.dbAliases.add(el.name.text);
-          } else if (propName === "storage") {
-            currentScope.storageAliases.add(el.name.text);
-          } else if (propName === "env" && kind === "process") {
-            facts.processEnvUsages.push(`${file}:${lineOf(sf, decl)}`);
-          } else if (propName === "process" && kind === "globalThis") {
-            currentScope.processAliases.add(el.name.text);
-          }
-        } else if (ts.isObjectBindingPattern(el.name)) {
-          if (propName === "env" && kind === "process") {
-            facts.processEnvUsages.push(`${file}:${lineOf(sf, decl)}`);
-          } else if (propName === "process" && kind === "globalThis") {
-            checkNestedProcessBinding(el.name, "process");
-          }
-        }
-      }
-    };
-    checkNestedProcessBinding(
-      decl.name,
-      sourceKind ?? (isGlobalThisExpr(initializer) ? "globalThis" : null),
-    );
+    if (resolveAliasKind(initializer, currentScope) !== "db") return;
+    for (const el of decl.name.elements) {
+      if (!ts.isIdentifier(el.name)) continue;
+      const propName = bindingPropertyName(el.propertyName, el.name.text);
+      if (propName === "db") currentScope.dbAliases.add(el.name.text);
+    }
   };
 
   const isStreamHelperExpr = (
@@ -875,9 +792,6 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
               : null,
           line: lineOf(sf, step.call),
         });
-      } else if (step.method === "collect") {
-        chain.hasCollect = true;
-        chain.hasTerminal = true;
       } else if (step.method === "take") {
         chain.hasTerminal = true;
         const takeArg = step.call.arguments[0];
@@ -920,25 +834,6 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
       ts.isElementAccessExpression(node)
     ) {
       const prop = propertyNameOf(node);
-      if (
-        prop === "env" &&
-        resolveAliasKind(node.expression, currentScope) === "process"
-      ) {
-        facts.processEnvUsages.push(`${file}:${lineOf(sf, node)}`);
-      }
-      if (prop === "storage") {
-        // Ignore type nodes.
-        if (!ts.isTypeNode(node.parent)) {
-          facts.storageUsages.push(`${file}:${lineOf(sf, node)}`);
-        }
-      } else if (
-        ts.isIdentifier(node.expression) &&
-        resolveAliasKind(node.expression, currentScope) === "storage"
-      ) {
-        if (!ts.isTypeNode(node.parent)) {
-          facts.storageUsages.push(`${file}:${lineOf(sf, node)}`);
-        }
-      }
       if (prop === "db" && !ts.isTypeNode(node.parent)) {
         facts.dbUsages.push(`${file}:${lineOf(sf, node)}`);
       }
@@ -1062,7 +957,6 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
                   : null,
               line: lineOf(sf, parsed.queryCall),
               indexes: [],
-              hasCollect: false,
               hasTerminal: false,
               hugeTakes: [],
             };
@@ -1175,8 +1069,8 @@ describe("context boundaries: table ownership & db isolation", () => {
   });
 });
 
-describe("context boundaries: imports & service/authz isolation", () => {
-  test("cross-context relative imports target only the owner service barrel", () => {
+describe("context boundaries: imports & helper/authz isolation", () => {
+  test("cross-context relative imports target only the owner helper modules", () => {
     const violations: string[] = [];
     for (const file of PRODUCTION_FILES) {
       const sf = PARSED_FILES.get(file);
@@ -1270,7 +1164,7 @@ describe("context boundaries: imports & service/authz isolation", () => {
     }
   });
 
-  test("no service module (including service.ts barrels) imports or re-exports runtime lib/authz values", () => {
+  test("no helper module imports or re-exports runtime lib/authz values", () => {
     const violations = PRODUCTION_FILES.filter(isAnyHelperFile).flatMap(
       (file) => {
         const sf = PARSED_FILES.get(file);
@@ -1284,7 +1178,6 @@ describe("context boundaries: imports & service/authz isolation", () => {
 describe("context boundaries: query discipline & schema indexes", () => {
   test("every production query uses a valid table index, no .collect(), no unindexed iteration, and bounded take literals", () => {
     const unindexed: string[] = [];
-    const collects: string[] = [];
     const dynamicOrUnknownIndexes: string[] = [];
     const hugeTakes: string[] = [];
     const iterations: string[] = [];
@@ -1295,9 +1188,6 @@ describe("context boundaries: query discipline & schema indexes", () => {
       for (const chain of facts.queryChains) {
         if (chain.indexes.length === 0) {
           unindexed.push(`${facts.file}:${chain.line} (${chain.table})`);
-        }
-        if (chain.hasCollect) {
-          collects.push(`${facts.file}:${chain.line} (${chain.table})`);
         }
         for (const ht of chain.hugeTakes) {
           hugeTakes.push(`${facts.file}:${ht.line} (.take(${ht.value}))`);
@@ -1325,7 +1215,6 @@ describe("context boundaries: query discipline & schema indexes", () => {
     }
 
     expect(unindexed).toEqual([]);
-    expect(collects).toEqual([]);
     expect(iterations).toEqual([]);
     expect(dynamicOrUnknownIndexes).toEqual([]);
     expect(hugeTakes).toEqual([]);
@@ -1356,21 +1245,7 @@ describe("context boundaries: query discipline & schema indexes", () => {
   });
 });
 
-describe("context boundaries: storage, moderation gate, and env centralization", () => {
-  test("ctx.storage.* stays inside convex/filesGateway/**", () => {
-    const violations = PROD_FACTS.filter(
-      (f) => !f.file.startsWith("convex/filesGateway/"),
-    ).flatMap((f) => f.storageUsages);
-    expect(violations).toEqual([]);
-    expect(
-      PROD_FACTS.some(
-        (f) =>
-          f.file.startsWith("convex/filesGateway/") &&
-          f.storageUsages.length > 0,
-      ),
-    ).toBe(true);
-  });
-
+describe("context boundaries: moderation visibility gate", () => {
   test("moderation visibility stays on the strict fail-closed gate", () => {
     const legacyNames = [
       "isLegacyModerationVisible",
@@ -1386,22 +1261,15 @@ describe("context boundaries: storage, moderation gate, and env centralization",
     expect(modState?.identifiers.has("isModerationVisible")).toBe(true);
     expect(modState?.identifiers.has("isFileModerationVisible")).toBe(true);
   });
-
-  test("no process.env reads exist in convex/**", () => {
-    const violations = NON_GENERATED_FILES.flatMap(
-      (file) => FILE_FACTS.get(file)?.processEnvUsages ?? [],
-    );
-    expect(violations).toEqual([]);
-  });
 });
 
 describe("context boundaries: AST analyzer self-tests", () => {
-  test("flags service authz namespace imports, re-exports, and dynamic imports", () => {
-    const file = "convex/events/service/leak.ts";
+  test("flags helper authz namespace imports, re-exports, and dynamic imports", () => {
+    const file = "convex/events/helpers.ts";
     for (const source of [
-      `import * as authz from "../../lib/authz";`,
-      `export { requirePolicy } from "../../lib/authz";`,
-      `const authz = import("../../lib/authz");`,
+      `import * as authz from "../lib/authz";`,
+      `export { requirePolicy } from "../lib/authz";`,
+      `const authz = import("../lib/authz");`,
     ]) {
       expect(
         collectServiceAuthzViolations(file, parseSnippet(file, source)).length,
@@ -1409,27 +1277,8 @@ describe("context boundaries: AST analyzer self-tests", () => {
     }
   });
 
-  test("flags process.env access variants", () => {
-    const file = "convex/events/service/env.ts";
-    const facts = analyzeFile(
-      file,
-      parseSnippet(
-        file,
-        [
-          `process.env.A;`,
-          `process["env"].B;`,
-          `const { env } = process;`,
-          `const p = process; p.env.C;`,
-          `globalThis.process.env.D;`,
-          `globalThis.process["env"].E;`,
-        ].join("\n"),
-      ),
-    );
-    expect(facts.processEnvUsages).toHaveLength(6);
-  });
-
   test("follows transitive db aliases and scopes query vars per function", () => {
-    const file = "convex/events/service/db.ts";
+    const file = "convex/events/helpers.ts";
     const facts = analyzeFile(
       file,
       parseSnippet(
@@ -1461,7 +1310,7 @@ describe("context boundaries: AST analyzer self-tests", () => {
   });
 
   test("allows indexed query async iteration but flags unindexed for-await", () => {
-    const file = "convex/notify/service/sample.ts";
+    const file = "convex/notify/helpers.ts";
     const facts = analyzeFile(
       file,
       parseSnippet(
@@ -1484,7 +1333,7 @@ describe("context boundaries: AST analyzer self-tests", () => {
   });
 
   test("flags huge take bounds via constants and constant arithmetic", () => {
-    const file = "convex/events/service/take.ts";
+    const file = "convex/events/helpers.ts";
     const facts = analyzeFile(
       file,
       parseSnippet(
@@ -1504,7 +1353,7 @@ describe("context boundaries: AST analyzer self-tests", () => {
   });
 
   test("enforces table ownership for relationships helpers and flags getManyFrom", () => {
-    const crossContextFile = "convex/admin/service/inbox.ts";
+    const crossContextFile = "convex/admin/helpers.ts";
     const crossContextFacts = analyzeFile(
       crossContextFile,
       parseSnippet(

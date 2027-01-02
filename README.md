@@ -52,7 +52,7 @@ The generic-first backend rebuild and legacy cutover are complete (originally on
 
 - **Phase 0–6**: shared pure kernel + presets, generic tenancy/identity/authz, events/registrations, catalog/stock ledger/price books, files gateway, bookings/payments/outbox, comms/notify, publishing/discovery, reporting/exports, webhooks.
 - **Phase 7**: frontend migrated to the rebuilt API; legacy Convex modules and legacy tables removed; dev legacy data migrated and reconciled exactly (8 projects / 3,897,000 cents; second run idempotent); temporary backfill/reconciliation tooling deleted; pre-existing legacy dangling references reported for manual follow-up. No migration code remains.
-- **Backend hardening**: per-context service barrels with AST-enforced table ownership/import/collect guards, two-lane ordered outbox, daily reconciliation + provider-status reconciliation, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider adapters, standalone endpoint-contract verification (`verify:endpoints` against checked-in `api.d.ts`), Vitest `setupFiles` env sanitization + env-inventory guard, deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation, and streaming payment aggregates.
+- **Backend hardening**: flat per-domain layouts (`queries.ts`/`mutations.ts`/`actions.ts` + `helpers.ts` and cohesive helper siblings) with AST-enforced table ownership/import/query guards, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider adapters, lean endpoint-surface verification (`verify:endpoints` comparing checked-in `api.d.ts` with exported authz wrappers and the auth contract), Vitest `setupFiles` env sanitization + env-inventory guard, deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation, and streaming payment aggregates.
 
 See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for current status and open product questions, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, [`docs/testing.md`](docs/testing.md) for test conventions, and [`convex/README.md`](convex/README.md) for the backend guide.
 
@@ -120,31 +120,29 @@ src/
   hooks/                  # Frontend hooks (debounce, mobile, PostHog identify)
   lib/                    # Client auth/upload/calendar helpers; shared rules come from shared/
 convex/
-  identity/               # Organizations, memberships/invitations, profiles, Better Auth trigger sync, bans (+ service/)
-  events/                 # Event types, series/occurrences, registrations, feedback, workshop schedule view (+ service/)
-  catalog/                # Resources, materials + stock ledger, price books/quotes (+ service/)
-  bookings/               # Bookings, lines, payments, payment intents, lifecycle, queries, availability (+ service/)
-  outbox/                 # domainEvents emitter, state/effect lanes, ordered worker, requeue, failure projection
-  reconciliation.ts       # Daily ledger/cache/claim repair + cursor continuation (reconciliation/service.ts)
-  comms/                  # Chat conversations/threads/messages/reads + authenticated presence (+ service/)
-  notify/                 # Templates, settings, queue + Resend delivery/status reconciliation, reminders, announcements, preferences (+ service/)
-  filesGateway/           # Two-phase upload tracking (uploadIntents), moderation policy, ref-counted fileClaims, upload URLs/status (+ service/)
-  publishing/             # Public discovery DTOs + iCal feed (service/ read model)
-  reporting/              # Staff analytics summary + CSV exports (service/ read model)
-  admin/                  # Bounded staff inbox read model + dev-only dummy seeder
-  webhooks/               # Org webhook endpoints + signed leased delivery worker (+ service/)
-  content/                # Text moderation preflight, unified target registry, durable moderationTasks queue (+ service/)
-  calendar/               # Booking calendar read model (service/)
-  lib/                    # authz/policy wrappers, typed config, audit, displayRole, moderationState, providers/ (OpenAI/Resend/timeout/errors)
+  identity/               # Organizations, memberships/invitations, profiles, bans (queries/mutations/helpers)
+  events/                 # Event types, occurrences, registrations, feedback, effects (queries/mutations/helpers/effects)
+  catalog/                # Resources, materials + stock ledger, price books/quotes (queries/mutations/helpers)
+  bookings/               # Bookings, lines, payments, lifecycle, availability (queries/mutations/helpers + helper siblings)
+  comms/                  # Chat conversations/threads/messages/reads + presence (queries/mutations/helpers)
+  notify/                 # Templates, settings, queue + Resend delivery/status events, reminders, announcements (queries/mutations/helpers)
+  filesGateway/           # Two-phase uploads, moderation, ref-counted fileClaims, URLs/status (queries/mutations/actions/helpers/moderationPolicy)
+  publishing/             # Public discovery DTOs + iCal feed (queries/helpers read model)
+  reporting/              # Staff analytics summary + CSV exports (queries/helpers read model)
+  admin/                  # Bounded staff inbox read model (queries/helpers) + dev-only dummy seeder
+  webhooks/               # Org webhook endpoints + signed delivery worker (queries/mutations/actions/helpers)
+  content/                # Text moderation preflight + durable moderationTasks queue (queries/mutations/actions/helpers)
+  calendar/               # Booking calendar read model (queries/helpers)
+  lib/                    # authz/policy wrappers, typed config, audit, moderationState, providers/ (OpenAI/errors)
   betterAuth/             # Better Auth Convex component (generated files included)
   schema.ts               # Rebuilt schema and indexes
   auth.ts / auth.config.ts
   http.ts                 # Better Auth HTTP routes + Resend delivery-event webhook
-  crons.ts                # Purges (files/moderation/presence), outbox, notifications, reminders, webhooks, moderation tasks, reconciliation
-  constants.ts            # Compatibility enums/labels/MIME allowlists
-  convex.config.ts        # betterAuth + rateLimiter + resend components
+  crons.ts                # Daily file/moderation retention purges
+  constants.ts            # Shared constants/labels/MIME allowlists
+  convex.config.ts        # betterAuth + presence + rateLimiter + migrations + resend + workpools
 shared/                   # Pure TS kernel + shared/presets/fablab/ + pure unit/property tests
-scripts/                  # verify-endpoints.mjs (api.d.ts vs authMatrixContract.ts)
+scripts/                  # verify-endpoints.mjs (api.d.ts vs authz wrappers + authMatrixContract.ts)
 test/                     # convex-test integration, adversarial, stateful model, and guard suites
 docs/                     # contexts, testing, system-diagram, rules, shadcn, rebuild-progress
 public/                   # Static assets
@@ -188,31 +186,31 @@ bun run dev:convex   # convex dev --start 'vite dev' → http://localhost:3000
 
 ## Scripts
 
-| Command                             | Description                                                    |
-| ----------------------------------- | -------------------------------------------------------------- |
-| `bun run dev`                       | Start Vite frontend dev server                                 |
-| `bun run dev:convex`                | Start Convex dev with Vite (`convex dev --start 'vite dev'`)   |
-| `bun run convex`                    | Push Convex schema/functions once (`convex dev --once`)        |
-| `bun run build`                     | Build TanStack Start app for Cloudflare Workers                |
-| `bun run build:preview`             | Build preview mode (`vite build --mode preview`)               |
-| `bun run preview` / `preview:cf`    | Preview build locally                                          |
-| `bun run deploy` / `deploy:preview` | Deploy to Cloudflare Workers (production / preview version)    |
-| `bun run start`                     | Run built server (`node .output/server/index.mjs`)             |
-| `bun run test` / `test:once`        | Vitest watch / single run (`shared/`, `src/`, `test/`)         |
-| `bun run test:coverage`             | Tests with coverage report                                     |
-| `bun run typecheck`                 | TypeScript check (app + `convex/tsconfig.json`)                |
-| `bun run verify:endpoints`          | Verify `convex/_generated/api.d.ts` vs `authMatrixContract.ts` |
-| `bun run check`                     | Biome check + ESLint                                           |
-| `bun run check:fix` / `format`      | Format/fix with Biome (`format:check` for CI)                  |
-| `bun run ci:checks`                 | `typecheck` + `verify:endpoints` + `check` + `test:once`       |
-| `bun run ci`                        | `ci:checks` + `build`                                          |
+| Command                             | Description                                                   |
+| ----------------------------------- | ------------------------------------------------------------- |
+| `bun run dev`                       | Start Vite frontend dev server                                |
+| `bun run dev:convex`                | Start Convex dev with Vite (`convex dev --start 'vite dev'`)  |
+| `bun run convex`                    | Push Convex schema/functions once (`convex dev --once`)       |
+| `bun run build`                     | Build TanStack Start app for Cloudflare Workers               |
+| `bun run build:preview`             | Build preview mode (`vite build --mode preview`)              |
+| `bun run preview` / `preview:cf`    | Preview build locally                                         |
+| `bun run deploy` / `deploy:preview` | Deploy to Cloudflare Workers (production / preview version)   |
+| `bun run start`                     | Run built server (`node .output/server/index.mjs`)            |
+| `bun run test` / `test:once`        | Vitest watch / single run (`shared/`, `src/`, `test/`)        |
+| `bun run test:coverage`             | Tests with coverage report                                    |
+| `bun run typecheck`                 | TypeScript check (app + `convex/tsconfig.json`)               |
+| `bun run verify:endpoints`          | Verify `api.d.ts` vs authz wrappers + `authMatrixContract.ts` |
+| `bun run check`                     | Biome check + ESLint                                          |
+| `bun run check:fix` / `format`      | Format/fix with Biome (`format:check` for CI)                 |
+| `bun run ci:checks`                 | `typecheck` + `verify:endpoints` + `check` + `test:once`      |
+| `bun run ci`                        | `ci:checks` + `build`                                         |
 
 ---
 
 ## Verification & Quality
 
 - **Canonical rules**: [`docs/rules.md`](docs/rules.md) — generic-first architecture, kernel purity, Convex/schema/security rules, testing, reviews, commits.
-- **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, service-barrel import rule, bounded-read discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
+- **Context boundaries**: [`docs/contexts.md`](docs/contexts.md) — canonical table ownership map, flat-helper import rule, bounded-read discipline, and static guardrails enforced by `test/contextBoundaries.test.ts`.
 - **Testing**: [`docs/testing.md`](docs/testing.md) — pure kernel tests (`shared/`), frontend helper unit tests (`src/`), `convex-test` integration/adversarial/stateful model suites (`test/`), and `bun run verify:endpoints`.
 - **CI**: `.github/workflows/verify.yml` runs `typecheck`, `verify:endpoints`, `check`, `test:once`, and `build` on pushes and pull requests, and is the reusable release gate (`workflow_call`; Bun pinned 1.3.14) that `preview.yml` and `deploy.yml` invoke before deploying.
 
