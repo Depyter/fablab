@@ -569,7 +569,6 @@ describe("notify service API additions", () => {
       notifyService.cancelNotificationsForAggregate,
       notifyService.cancelPendingNotificationsForAggregate,
       notifyService.listNotificationsForOrg,
-      notifyService.listNotificationDeliveriesForOrg,
       notifyService.listNotificationFailureProjectionForOrg,
       notifyService.getNotificationStatusCountsForOrg,
       notifyService.scheduleReminders,
@@ -651,9 +650,9 @@ describe("notify service API additions", () => {
     } as unknown as Parameters<typeof processEmailEvent>[1];
 
     await expect(processEmailEvent(ctx, args)).rejects.toThrow(
-      /Notification deliveries for provider message exceeds the maximum of 500 rows/,
+      /Notifications for provider message exceeds the maximum of 500 rows/,
     );
-    expect(requestedTable).toBe("notificationDeliveries");
+    expect(requestedTable).toBe("notifications");
     expect(requestedIndex).toBe("by_provider_message");
     expect(requestedTake).toBe(501);
   });

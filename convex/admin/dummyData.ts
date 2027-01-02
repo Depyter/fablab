@@ -245,16 +245,7 @@ async function wipeOrganizationData(
   }
   await del("bookings", bookings);
   // Money/platform rows.
-  const notifications = await findOrg("notifications", "by_org_created");
-  for (const notification of notifications) {
-    await wipe(
-      "notificationDeliveries",
-      "by_notification",
-      "notificationId",
-      notification._id,
-    );
-  }
-  await del("notifications", notifications);
+  await wipe("notifications", "by_org_created", "organizationId", org);
   await wipe("reminders", "by_aggregate", "organizationId", org);
   await wipe("webhookDeliveries", "by_org", "organizationId", org);
   await wipe("webhookEndpoints", "by_org", "organizationId", org);
@@ -1383,17 +1374,19 @@ payment.recorded|inApp|Payment recorded|We recorded your payment of {{amount}}.
     bEvent,
     bPending,
   };
-  const notificationIds = new Map<string, Id<"notifications">>();
-  // key|recipient|aggregate|subject|body|status|idempotency|fireOffset|nextOffset|attempts|sentOffset|lastError
+  // recipient|aggregate|subject|body|status|idempotency|fireOffset|attempts|sentOffset|lastError|messageId|providerStatus|statusUpdatedOffset
   for (const row of parseRows(`
-sent|jose|bEvent|Booking confirmed: Intro to 3D printing seat|Your seat is confirmed.|sent|dummy-notif-sent-1|-120|-120|1|-120|-
-dead|maya|bPending|Booking received: Laser mug set|We received your booking request.|deadLetter|dummy-notif-dead-1|-60|0|5|-|Dummy downstream timeout (503)
+jose|bEvent|Booking confirmed: Intro to 3D printing seat|Your seat is confirmed.|sent|dummy-notif-sent-1|-120|1|-120|-|dummy-msg-1|delivered|-120
+maya|bPending|Booking received: Laser mug set|We received your booking request.|deadLetter|dummy-notif-dead-1|-60|5|-|Dummy downstream timeout (503)|-|-|-
 `)) {
-    const sentOffset = cell(row, 10);
-    const lastError = cell(row, 11);
-    const recipient = cell(row, 1);
-    const aggregateKey = cell(row, 2);
-    const id = await ctx.db.insert("notifications", {
+    const recipient = cell(row, 0);
+    const aggregateKey = cell(row, 1);
+    const sentOffset = cell(row, 8);
+    const lastError = cell(row, 9);
+    const providerMessageId = cell(row, 10);
+    const providerStatus = cell(row, 11);
+    const statusUpdatedOffset = cell(row, 12);
+    await ctx.db.insert("notifications", {
       organizationId: base.organizationId,
       recipientProfileId: requireFixture(people[recipient], recipient),
       channel: "email",
@@ -1403,45 +1396,21 @@ dead|maya|bPending|Booking received: Laser mug set|We received your booking requ
       aggregateId: String(
         requireFixture(aggregates[aggregateKey], aggregateKey),
       ),
-      subject: cell(row, 3),
-      body: cell(row, 4),
-      payload: "{}",
-      status: cell(row, 5) as "sent" | "deadLetter",
-      idempotencyKey: cell(row, 6),
-      fireAt: base.now + num(row, 7) * MINUTE,
-      nextAttemptAt: base.now + num(row, 8) * MINUTE,
-      attempts: num(row, 9),
+      subject: cell(row, 2),
+      body: cell(row, 3),
+      status: cell(row, 4) as "sent" | "deadLetter",
+      idempotencyKey: cell(row, 5),
+      fireAt: base.now + num(row, 6) * MINUTE,
+      attempts: num(row, 7),
       ...(sentOffset !== "-"
-        ? { sentAt: base.now + num(row, 10) * MINUTE }
+        ? { sentAt: base.now + num(row, 8) * MINUTE }
         : {}),
       ...(lastError !== "-" ? { lastError } : {}),
-    });
-    notificationIds.set(cell(row, 0), id);
-  }
-  // notificationKey|attempt|status|messageId|providerStatus|statusUpdatedOffset|error
-  for (const row of parseRows(`
-sent|1|sent|dummy-msg-1|delivered|-120|-
-dead|5|failed|-|-|-|Dummy downstream timeout (503)
-`)) {
-    const key = cell(row, 0);
-    const providerMessageId = cell(row, 3);
-    const providerStatus = cell(row, 4);
-    const statusUpdatedOffset = cell(row, 5);
-    const error = cell(row, 6);
-    await ctx.db.insert("notificationDeliveries", {
-      organizationId: base.organizationId,
-      notificationId: requireFixture(notificationIds.get(key), key),
-      attempt: num(row, 1),
-      provider: "resend",
-      status: cell(row, 2) as "sent" | "failed",
       ...(providerMessageId !== "-" ? { providerMessageId } : {}),
       ...(providerStatus !== "-" ? { providerStatus } : {}),
       ...(statusUpdatedOffset !== "-"
-        ? {
-            providerStatusUpdatedAt: base.now + num(row, 5) * MINUTE,
-          }
+        ? { providerStatusUpdatedAt: base.now + num(row, 12) * MINUTE }
         : {}),
-      ...(error !== "-" ? { error } : {}),
     });
   }
 }

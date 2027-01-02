@@ -64,16 +64,6 @@ const insertPendingEmail = (
     fireAt: now,
   });
 
-const firstDelivery = (ctx: Ctx, notificationId: Id<"notifications">) =>
-  ctx.t.run((c) =>
-    c.db
-      .query("notificationDeliveries")
-      .withIndex("by_notification", (q) =>
-        q.eq("notificationId", notificationId),
-      )
-      .first(),
-  );
-
 describe("Notify review fixes", () => {
   test("provider send failures dead-letter immediately, never retry, and bound persisted/DTO errors", async () => {
     const ctx = await setupUsers();
@@ -116,16 +106,7 @@ describe("Notify review fixes", () => {
       /^dead-lettered after 1 attempts: Test mode is enabled/,
     );
     expect(notification?.lastError?.length).toBeLessThanOrEqual(MAX_ERR);
-
-    const delivery = await firstDelivery(ctx, notifId);
-    expect(delivery).toMatchObject({
-      attempt: 1,
-      provider: "resend",
-      status: "failed",
-    });
-    expect(delivery?.error).toMatch(/^Test mode is enabled/);
-    expect(delivery?.error?.length).toBeLessThanOrEqual(MAX_ERR);
-    expect(delivery?.providerMessageId).toBeUndefined();
+    expect(notification?.providerMessageId).toBeUndefined();
 
     const oversizedN = "N".repeat(900);
     await ctx.t.run(async (c) => {
@@ -183,58 +164,45 @@ describe("Notify review fixes", () => {
     expect(rows[0]?.lastError).toMatch(
       /^dead-lettered after 1 attempts: Recipient email is missing/,
     );
+    expect(rows[0]?.providerMessageId).toBeUndefined();
     expect(rows[1]).toMatchObject({ status: "deadLetter", attempts: 1 });
     expect(rows[1]?.lastError).toMatch(
       /^dead-lettered after 1 attempts: Recipient email is invalid/,
     );
-    for (const [idx, id] of notifIds.entries()) {
-      const delivery = await firstDelivery(ctx, id);
-      expect(delivery).toMatchObject({
-        attempt: 1,
-        provider: "resend",
-        status: "failed",
-        error:
-          idx === 0
-            ? "Recipient email is missing"
-            : "Recipient email is invalid",
-      });
-      expect(delivery?.providerMessageId).toBeUndefined();
-    }
+    expect(rows[1]?.providerMessageId).toBeUndefined();
   });
 
   test("cancelled and unknown stored provider statuses are terminal/fail-closed for webhook events", async () => {
     const ctx = await setupUsers();
     const orgId = await setupFixture(ctx);
-    const notificationId = await insertPendingEmail(
+    const cancelledId = await insertPendingEmail(
       ctx,
       orgId,
       Date.now(),
-      "notify-review-webhook-rank",
+      "notify-review-webhook-rank-cancelled",
+    );
+    const unknownId = await insertPendingEmail(
+      ctx,
+      orgId,
+      Date.now(),
+      "notify-review-webhook-rank-unknown",
     );
     const cancelledMsg = "re_review_cancelled" as EmailId;
     const unknownMsg = "re_review_unknown" as EmailId;
-    const { cancelledId, unknownId } = await ctx.t.run(async (c) => ({
-      cancelledId: await c.db.insert("notificationDeliveries", {
-        organizationId: orgId,
-        notificationId,
-        attempt: 1,
-        provider: "resend",
-        status: "failed",
+    await ctx.t.run(async (c) => {
+      await c.db.patch("notifications", cancelledId, {
+        status: "cancelled",
         providerMessageId: cancelledMsg,
         providerStatus: "cancelled",
         providerStatusUpdatedAt: 10,
-      }),
-      unknownId: await c.db.insert("notificationDeliveries", {
-        organizationId: orgId,
-        notificationId,
-        attempt: 2,
-        provider: "resend",
+      });
+      await c.db.patch("notifications", unknownId, {
         status: "sent",
         providerMessageId: unknownMsg,
         providerStatus: "mystery_status",
         providerStatusUpdatedAt: 10,
-      }),
-    }));
+      });
+    });
 
     const sendEvt = (id: EmailId, event: EmailEvent) =>
       ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
@@ -258,15 +226,15 @@ describe("Notify review fixes", () => {
     });
 
     const rows = await ctx.t.run(async (c) => ({
-      cancelled: await c.db.get("notificationDeliveries", cancelledId),
-      unknown: await c.db.get("notificationDeliveries", unknownId),
+      cancelled: await c.db.get("notifications", cancelledId),
+      unknown: await c.db.get("notifications", unknownId),
     }));
     expect(rows.cancelled).toMatchObject({
-      status: "failed",
+      status: "cancelled",
       providerStatus: "cancelled",
       providerStatusUpdatedAt: 10,
     });
-    expect(rows.cancelled?.error).toBeUndefined();
+    expect(rows.cancelled?.lastError).toBeUndefined();
     expect(rows.unknown).toMatchObject({
       status: "sent",
       providerStatus: "mystery_status",
@@ -356,12 +324,8 @@ describe("Notify review fixes", () => {
       "notify-review-prototype-event",
     );
     const providerMessageId = "re_review_prototype_guard" as EmailId;
-    const deliveryId = await ctx.t.run((c) =>
-      c.db.insert("notificationDeliveries", {
-        organizationId: orgId,
-        notificationId,
-        attempt: 1,
-        provider: "resend",
+    await ctx.t.run((c) =>
+      c.db.patch("notifications", notificationId, {
         status: "sent",
         providerMessageId,
         providerStatus: "sent",
@@ -379,13 +343,13 @@ describe("Notify review fixes", () => {
     }
 
     expect(
-      await ctx.t.run((c) => c.db.get("notificationDeliveries", deliveryId)),
+      await ctx.t.run((c) => c.db.get("notifications", notificationId)),
     ).toMatchObject({
       status: "sent",
       providerStatus: "sent",
     });
     expect(
-      (await ctx.t.run((c) => c.db.get("notificationDeliveries", deliveryId)))
+      (await ctx.t.run((c) => c.db.get("notifications", notificationId)))
         ?.providerStatusUpdatedAt,
     ).toBeUndefined();
     expect(await ctx.t.run((c) => c.db.query("auditEvents").collect())).toEqual(

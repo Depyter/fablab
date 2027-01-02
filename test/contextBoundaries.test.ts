@@ -52,7 +52,6 @@ const CONTEXT_TABLES = {
     "notificationTemplates",
     "notificationSettings",
     "notifications",
-    "notificationDeliveries",
     "reminders",
     "commsAnnouncements",
     "notificationPreferences",

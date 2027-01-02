@@ -1241,15 +1241,8 @@ describe("comms-review email event status rank", () => {
       status: "sent",
     });
     const providerMessageId = "re_rank_review";
-    const deliveryId = await ctx.t.run((c) =>
-      c.db.insert("notificationDeliveries", {
-        organizationId: org,
-        notificationId,
-        attempt: 1,
-        provider: "resend",
-        status: "sent",
-        providerMessageId,
-      }),
+    await ctx.t.run((c) =>
+      c.db.patch("notifications", notificationId, { providerMessageId }),
     );
     const makeEvent = (type: string) => ({
       type,
@@ -1287,7 +1280,7 @@ describe("comms-review email event status rank", () => {
       ).toEqual({ updated, providerStatus });
     }
     expect(
-      (await getDoc(ctx, "notificationDeliveries", deliveryId))?.providerStatus,
+      (await getDoc(ctx, "notifications", notificationId))?.providerStatus,
     ).toBe("bounced");
   });
 });

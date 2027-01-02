@@ -1,14 +1,12 @@
-// Resend delivery-event service: monotonic provider-status patches.
+// Resend delivery-event service: monotonic provider-status patches on notifications.
 import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import type { MutationCtx } from "../../_generated/server";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
-import {
-  applyProviderStatusUpdate,
-  deliveryErrorForEvent,
-} from "./providerStatus";
+import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
 
-const MAX_PROVIDER_MESSAGE_DELIVERIES = 500;
+const MAX_PROVIDER_MESSAGE_NOTIFICATIONS = 500;
+const MAX_PROVIDER_ERROR_LENGTH = 500;
 
 const EVENT_STATUS: Readonly<Record<string, string>> = {
   "email.sent": "sent",
@@ -31,6 +29,30 @@ const STATUS_RANK: Readonly<Record<string, number>> = {
   cancelled: 100,
 };
 const TERMINAL_STATUSES = new Set(["bounced", "failed", "cancelled"]);
+
+function providerStatusAuditAction(status: string): string | undefined {
+  switch (status) {
+    case "failed":
+      return "notification.emailFailed";
+    case "bounced":
+      return "notification.emailBounced";
+    case "complained":
+      return "notification.emailComplained";
+    default:
+      return undefined;
+  }
+}
+
+function deliveryErrorForEvent(event: EmailEvent): string | null {
+  if (event.type === "email.failed") {
+    const data: { failed?: { reason?: unknown } } = event.data;
+    return sanitizeProviderErrorMessage(data.failed?.reason, {
+      fallback: "Email failed",
+      maxLength: MAX_PROVIDER_ERROR_LENGTH,
+    });
+  }
+  return event.type === "email.bounced" ? "Email bounced" : null;
+}
 
 export function shouldAdvanceProviderStatus(
   currentStatus: string | undefined,
@@ -56,37 +78,49 @@ export async function processEmailEvent(
   }
   const providerMessageId = String(args.id);
   const updatedAt = Date.now();
-  const deliveryError = deliveryErrorForEvent(args.event);
-  const deliveries = assertBoundedRows(
+  const failure = deliveryErrorForEvent(args.event);
+  const notifications = assertBoundedRows(
     await ctx.db
-      .query("notificationDeliveries")
+      .query("notifications")
       .withIndex("by_provider_message", (q) =>
         q.eq("providerMessageId", providerMessageId),
       )
-      .take(MAX_PROVIDER_MESSAGE_DELIVERIES + 1),
-    MAX_PROVIDER_MESSAGE_DELIVERIES,
-    "Notification deliveries for provider message",
+      .take(MAX_PROVIDER_MESSAGE_NOTIFICATIONS + 1),
+    MAX_PROVIDER_MESSAGE_NOTIFICATIONS,
+    "Notifications for provider message",
   );
-  const organizationIds = new Set(deliveries.map((row) => row.organizationId));
+  const organizationIds = new Set(
+    notifications.map((row) => row.organizationId),
+  );
   if (organizationIds.size > 1) {
     await writeAudit(ctx, {
       action: "notification.emailProviderMessageCollision",
-      targetType: "notificationDelivery",
+      targetType: "notification",
       targetId: providerMessageId,
-      details: `providerStatus=${providerStatus} deliveries=${deliveries.length} organizations=${organizationIds.size}`,
+      details: `providerStatus=${providerStatus} notifications=${notifications.length} organizations=${organizationIds.size}`,
     });
     return { updated: 0, providerStatus };
   }
+  const auditAction = providerStatusAuditAction(providerStatus);
   let updated = 0;
-  for (const row of deliveries) {
+  for (const row of notifications) {
     if (!shouldAdvanceProviderStatus(row.providerStatus, providerStatus)) {
       continue;
     }
-    await applyProviderStatusUpdate(ctx, row, {
+    await ctx.db.patch("notifications", row._id, {
       providerStatus,
       providerStatusUpdatedAt: updatedAt,
-      failure: deliveryError,
+      ...(failure !== null ? { lastError: failure } : {}),
     });
+    if (auditAction !== undefined) {
+      await writeAudit(ctx, {
+        organizationId: row.organizationId,
+        action: auditAction,
+        targetType: "notification",
+        targetId: String(row._id),
+        details: `providerStatus=${providerStatus}`,
+      });
+    }
     updated++;
   }
   return { updated, providerStatus };

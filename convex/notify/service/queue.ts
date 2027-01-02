@@ -307,13 +307,6 @@ async function deliverPreparedNotification(
 ): Promise<"sent" | "deadLettered"> {
   const attemptNumber = notification.attempts + 1;
   if (notification.channel === "inApp") {
-    await ctx.db.insert("notificationDeliveries", {
-      organizationId: notification.organizationId,
-      notificationId: notification._id,
-      attempt: attemptNumber,
-      provider: "inApp",
-      status: "sent",
-    });
     await ctx.db.patch("notifications", notification._id, {
       status: "sent",
       attempts: attemptNumber,
@@ -324,16 +317,12 @@ async function deliverPreparedNotification(
     return "sent";
   }
   const failEmail = async (reason: string): Promise<"deadLettered"> => {
-    const failure = boundProviderError(reason);
-    await ctx.db.insert("notificationDeliveries", {
-      organizationId: notification.organizationId,
-      notificationId: notification._id,
-      attempt: attemptNumber,
-      provider: "resend",
-      status: "failed",
-      error: failure,
-    });
-    await deadLetterNotification(ctx, notification, attemptNumber, failure);
+    await deadLetterNotification(
+      ctx,
+      notification,
+      attemptNumber,
+      boundProviderError(reason),
+    );
     return "deadLettered";
   };
   if (!recipient) return await failEmail("Recipient profile not found");
@@ -354,20 +343,13 @@ async function deliverPreparedNotification(
         idempotencyKey: notification.idempotencyKey,
       }),
     });
-    await ctx.db.insert("notificationDeliveries", {
-      organizationId: notification.organizationId,
-      notificationId: notification._id,
-      attempt: attemptNumber,
-      provider: "resend",
-      status: "sent",
-      providerMessageId,
-    });
     await ctx.db.patch("notifications", notification._id, {
       status: "sent",
       attempts: attemptNumber,
       sentAt: now,
       lastError: undefined,
       scheduledFunctionId: undefined,
+      providerMessageId,
     });
     return "sent";
   } catch (error) {
@@ -883,36 +865,6 @@ export async function getNotificationStatusCountsForOrg(
   };
   for (const row of sample) counts[row.status]++;
   return { counts, total: sample.length, truncated };
-}
-
-export async function listNotificationDeliveriesForOrg(
-  ctx: { db: QueryCtx["db"] },
-  args: {
-    organizationId: Id<"organizations">;
-    notificationId: Id<"notifications">;
-  },
-) {
-  const notification = await ctx.db.get("notifications", args.notificationId);
-  if (!notification || notification.organizationId !== args.organizationId) {
-    throw new ConvexError("Notification not found in this organization");
-  }
-  const rows = await ctx.db
-    .query("notificationDeliveries")
-    .withIndex("by_notification", (q) =>
-      q.eq("notificationId", notification._id),
-    )
-    .order("asc")
-    .take(200);
-  return rows.map((row) => ({
-    attempt: row.attempt,
-    provider: row.provider,
-    status: row.status,
-    error: boundNullableError(row.error),
-    providerMessageId: row.providerMessageId ?? null,
-    providerStatus: row.providerStatus ?? null,
-    providerStatusUpdatedAt: row.providerStatusUpdatedAt ?? null,
-    createdAt: row._creationTime,
-  }));
 }
 
 export { MAX_NOTIFICATION_STATUS_SCAN_ROWS };

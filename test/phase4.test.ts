@@ -237,16 +237,6 @@ const rems = (ctx: TestSetup, orgId: Id<"organizations">) =>
       .collect(),
   );
 
-const notifDeliveries = (ctx: TestSetup, notificationId: Id<"notifications">) =>
-  ctx.t.run((c) =>
-    c.db
-      .query("notificationDeliveries")
-      .withIndex("by_notification", (q) =>
-        q.eq("notificationId", notificationId),
-      )
-      .collect(),
-  );
-
 const setStatus = (
   actor: TestActor,
   orgId: Id<"organizations">,
@@ -651,16 +641,13 @@ describe("Phase 4 comms + notify", () => {
         now: expectedFireAt,
       }),
     ).toEqual({ status: "sent" });
-    expect(
-      await doc(ctx, "notifications", enqueued.notificationId),
-    ).toMatchObject({ status: "sent", attempts: 1, sentAt: expectedFireAt });
-    const quietDeliveries = await notifDeliveries(ctx, enqueued.notificationId);
-    expect(quietDeliveries).toHaveLength(1);
-    expect(quietDeliveries[0]).toMatchObject({
-      provider: "resend",
+    const sentQuiet = await doc(ctx, "notifications", enqueued.notificationId);
+    expect(sentQuiet).toMatchObject({
       status: "sent",
+      attempts: 1,
+      sentAt: expectedFireAt,
     });
-    expect(quietDeliveries[0]?.providerMessageId).toBeTruthy();
+    expect(sentQuiet?.providerMessageId).toBeTruthy();
 
     const { profileId: blankProfileId } = await authProfile(
       ctx,
@@ -684,6 +671,7 @@ describe("Phase 4 comms + notify", () => {
     );
     expect(afterBlank).toMatchObject({ status: "deadLetter", attempts: 1 });
     expect(afterBlank?.lastError).toMatch(/email is missing/);
+    expect(afterBlank?.providerMessageId).toBeUndefined();
 
     await ctx.t.run((c) =>
       c.db.patch("userProfile", blankProfileId, {
@@ -697,29 +685,13 @@ describe("Phase 4 comms + notify", () => {
       idempotencyKey: "direct-send-1",
       now: baseNow,
     });
-    expect(
-      await doc(ctx, "notifications", sentEnqueue.notificationId),
-    ).toMatchObject({ status: "sent", attempts: 1, sentAt: baseNow });
-
-    const deliveries = await notifDeliveries(ctx, sentEnqueue.notificationId);
-    expect(deliveries).toHaveLength(1);
-    expect(deliveries[0]).toMatchObject({
-      attempt: 1,
-      provider: "resend",
+    const sentRow = await doc(ctx, "notifications", sentEnqueue.notificationId);
+    expect(sentRow).toMatchObject({
       status: "sent",
+      attempts: 1,
+      sentAt: baseNow,
     });
-    expect(deliveries[0]?.providerMessageId).toBeTruthy();
-    const blankDeliveries = await notifDeliveries(
-      ctx,
-      blankEnqueue.notificationId,
-    );
-    expect(blankDeliveries).toHaveLength(1);
-    expect(blankDeliveries[0]).toMatchObject({
-      attempt: 1,
-      provider: "resend",
-      status: "failed",
-    });
-    expect(blankDeliveries[0]?.providerMessageId).toBeUndefined();
+    expect(sentRow?.providerMessageId).toBeTruthy();
 
     expect(await notifs(ctx, orgId, { status: "sent" })).toHaveLength(2);
     const mine = await myNotifs(ctx, orgId, harleyId);
@@ -1135,15 +1107,13 @@ describe("Phase 4 comms + notify", () => {
       idempotencyKey: "inapp-no-email",
       now: afterQuiet,
     });
-    expect(
-      (await doc(ctx, "notifications", inApp.notificationId))?.status,
-    ).toBe("sent");
-    const inAppDeliveries = await notifDeliveries(ctx, inApp.notificationId);
-    expect(inAppDeliveries[0]).toMatchObject({
-      provider: "inApp",
+    const inAppRow = await doc(ctx, "notifications", inApp.notificationId);
+    expect(inAppRow).toMatchObject({
+      channel: "inApp",
       status: "sent",
+      attempts: 1,
     });
-    expect(inAppDeliveries[0]?.providerMessageId).toBeUndefined();
+    expect(inAppRow?.providerMessageId).toBeUndefined();
 
     const { profileId: offId, membershipId: offMembershipId } =
       await authProfile(
@@ -1168,10 +1138,9 @@ describe("Phase 4 comms + notify", () => {
       now: afterQuiet,
     });
     const offRow = await doc(ctx, "notifications", offNotif.notificationId);
-    expect(offRow?.status).toBe("cancelled");
+    expect(offRow).toMatchObject({ status: "cancelled", attempts: 0 });
     expect(offRow?.lastError).toMatch(/active member/);
-    const offDeliveries = await notifDeliveries(ctx, offNotif.notificationId);
-    expect(offDeliveries).toEqual([]);
+    expect(offRow?.providerMessageId).toBeUndefined();
   });
 
   test("threads limit validation", async () => {

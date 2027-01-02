@@ -11,7 +11,6 @@ import {
   cancelNotificationsForAggregate,
   continueCancelNotificationsForAggregate as continueCancelNotificationsForAggregateService,
   enqueueNotification,
-  listNotificationDeliveriesForOrg,
   listNotificationsForOrg,
   sendScheduledNotification as sendScheduledNotificationService,
 } from "./service/queue";
@@ -62,19 +61,6 @@ export const listNotifications = authzQuery({
       organizationId: org._id,
       status: args.status,
       limit: args.limit,
-    });
-  },
-});
-
-export const listNotificationDeliveries = authzQuery({
-  args: { notificationId: v.id("notifications") },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    requireStaffTier(ctx.actor);
-    return await listNotificationDeliveriesForOrg(ctx, {
-      organizationId: org._id,
-      notificationId: args.notificationId,
     });
   },
 });

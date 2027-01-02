@@ -52,20 +52,6 @@ const enqueue = (ctx: Ctx, args: EnqueueArgs) =>
     }),
   );
 
-const deliveries = (
-  ctx: Ctx,
-  _organizationId: Id<"organizations">,
-  notificationId: Id<"notifications">,
-) =>
-  ctx.t.run((c) =>
-    c.db
-      .query("notificationDeliveries")
-      .withIndex("by_notification", (q) =>
-        q.eq("notificationId", notificationId),
-      )
-      .collect(),
-  );
-
 const getNotif = (ctx: Ctx, id: Id<"notifications">) =>
   ctx.t.run((c) => c.db.get("notifications", id));
 
@@ -110,25 +96,16 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       idempotencyKey: "resend-ok-1",
       now,
     });
-    expect(await getNotif(ctx, emailQueued.notificationId)).toMatchObject({
+    const emailRow = await getNotif(ctx, emailQueued.notificationId);
+    expect(emailRow).toMatchObject({
+      channel: "email",
       status: "sent",
       attempts: 1,
       sentAt: now,
     });
-    const emailDeliveries = await deliveries(
-      ctx,
-      organizationId,
-      emailQueued.notificationId,
-    );
-    expect(emailDeliveries).toHaveLength(1);
-    expect(emailDeliveries[0]).toMatchObject({
-      attempt: 1,
-      provider: "resend",
-      status: "sent",
-    });
-    expect(emailDeliveries[0]?.providerStatus).toBeUndefined();
-    expect(emailDeliveries[0]?.providerStatusUpdatedAt).toBeUndefined();
-    expect(emailDeliveries[0]?.providerMessageId).toBeTruthy();
+    expect(emailRow?.providerStatus).toBeUndefined();
+    expect(emailRow?.providerStatusUpdatedAt).toBeUndefined();
+    expect(emailRow?.providerMessageId).toBeTruthy();
 
     const inAppQueued = await enqueue(ctx, {
       organizationId,
@@ -140,16 +117,13 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       idempotencyKey: "inapp-ok-1",
       now: now + 1,
     });
-    const inAppDeliveries = await deliveries(
-      ctx,
-      organizationId,
-      inAppQueued.notificationId,
-    );
-    expect(inAppDeliveries[0]).toMatchObject({
-      provider: "inApp",
+    const inAppRow = await getNotif(ctx, inAppQueued.notificationId);
+    expect(inAppRow).toMatchObject({
+      channel: "inApp",
       status: "sent",
+      attempts: 1,
     });
-    expect(inAppDeliveries[0]?.providerMessageId).toBeUndefined();
+    expect(inAppRow?.providerMessageId).toBeUndefined();
 
     // Invalid recipient address fails permanently in Resend test mode and
     // dead-letters immediately instead of exhausting five retry attempts.
@@ -175,17 +149,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     expect(row?.lastError).toMatch(/dead-lettered after 1 attempts/);
     expect(row?.lastError).toMatch(/valid resend test address/);
     expect(row?.lastError?.length).toBeLessThanOrEqual(500);
-
-    const badDeliveries = await deliveries(
-      ctx,
-      organizationId,
-      badQueued.notificationId,
-    );
-    expect(badDeliveries.map((d) => [d.attempt, d.status, d.provider])).toEqual(
-      [[1, "failed", "resend"]],
-    );
-    expect(badDeliveries[0]?.error).toMatch(/valid resend test address/);
-    expect(badDeliveries[0]?.error?.length).toBeLessThanOrEqual(500);
+    expect(row?.providerMessageId).toBeUndefined();
     const deadList = await ctx.t.run((c) =>
       c.db
         .query("notifications")
@@ -250,12 +214,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
         now: expectedFireAt,
       }),
     ).toEqual({ status: "sent" });
-    expect(await getNotif(ctx, queued.notificationId)).toMatchObject({
-      status: "sent",
-    });
-    expect(
-      (await deliveries(ctx, organizationId, queued.notificationId))[0],
-    ).toMatchObject({ provider: "resend", status: "sent" });
+    const sentQueued = await getNotif(ctx, queued.notificationId);
+    expect(sentQueued).toMatchObject({ status: "sent", attempts: 1 });
+    expect(sentQueued?.providerMessageId).toBeTruthy();
 
     await setQuiet(false);
     await ctx.tHarley.mutation(
@@ -289,11 +250,13 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       reminderQueued.notificationId,
       announcementQueued.notificationId,
     ]) {
-      expect(await getNotif(ctx, id)).toMatchObject({
+      const cancelled = await getNotif(ctx, id);
+      expect(cancelled).toMatchObject({
         status: "cancelled",
+        attempts: 0,
         lastError: "Recipient opted out",
       });
-      expect(await deliveries(ctx, organizationId, id)).toEqual([]);
+      expect(cancelled?.providerMessageId).toBeUndefined();
     }
     await flushScheduledFunctions(ctx.t);
   });

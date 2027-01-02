@@ -253,7 +253,7 @@ describe("Resend email.failed reason redaction", () => {
     );
     expect(result).toEqual({ updated: 1, providerStatus: "failed" });
     expect(patches).toHaveLength(1);
-    const error = String(patches[0]?.error ?? "");
+    const error = String(patches[0]?.lastError ?? "");
     for (const secret of [
       SECRET,
       "victim@example.com",
@@ -265,7 +265,6 @@ describe("Resend email.failed reason redaction", () => {
     expect(hasControlChars(error)).toBe(false);
     expect(error.length).toBeLessThanOrEqual(500);
     expect(patches[0]).toMatchObject({
-      status: "failed",
       providerStatus: "failed",
     });
     for (const audit of audits) {
@@ -281,7 +280,7 @@ describe("Resend email.failed reason redaction", () => {
       [{ detail: SECRET }, "Email failed"],
     ] as const) {
       const { patches } = await runFailedEvent(reason);
-      expect(patches[0]?.error).toBe(expected);
+      expect(patches[0]?.lastError).toBe(expected);
       expect(JSON.stringify(patches)).not.toContain(SECRET);
     }
   });

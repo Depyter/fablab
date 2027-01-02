@@ -1,7 +1,7 @@
 import type { EmailEvent, EmailId } from "@convex-dev/resend";
 import { Webhook } from "standardwebhooks";
 import { describe, expect, test } from "vitest";
-import { api, components, internal } from "../convex/_generated/api";
+import { components, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
   addMember,
@@ -60,23 +60,27 @@ async function createFixture(ctx: TestSetup) {
   return { orgId, notifId };
 }
 
-const addDelivery = (
+const addSentNotif = async (
   ctx: TestSetup,
   organizationId: Id<"organizations">,
-  notificationId: Id<"notifications">,
   providerMessageId: string,
-  attempt = 1,
-) =>
-  ctx.t.run((c) =>
-    c.db.insert("notificationDeliveries", {
-      organizationId,
-      notificationId,
-      attempt,
-      provider: "resend",
-      status: "sent",
-      providerMessageId,
-    }),
+  suffix = "1",
+) => {
+  const id = await insertNotification(ctx, {
+    organizationId,
+    status: "sent",
+    idempotencyKey: `resend-webhook-${providerMessageId}-${suffix}`,
+    subject: "Test notification",
+    body: "Test body",
+    fireAt: 1,
+    attempts: 1,
+    sentAt: 1,
+  });
+  await ctx.t.run((c) =>
+    c.db.patch("notifications", id, { providerMessageId }),
   );
+  return id;
+};
 
 const sendEv = (
   ctx: TestSetup,
@@ -89,8 +93,8 @@ const sendEv = (
     event: makeEvent(type, extra),
   });
 
-const getDel = (ctx: TestSetup, id: Id<"notificationDeliveries">) =>
-  ctx.t.run((c) => c.db.get("notificationDeliveries", id));
+const getNotif = (ctx: TestSetup, id: Id<"notifications">) =>
+  ctx.t.run((c) => c.db.get("notifications", id));
 
 const allAudits = (ctx: TestSetup) =>
   ctx.t.run((c) => c.db.query("auditEvents").collect());
@@ -100,19 +104,11 @@ const resetPending = (ctx: TestSetup, id: Id<"notifications">) =>
     c.db.patch("notifications", id, {
       status: "pending",
       attempts: 0,
-      nextAttemptAt: 0,
       sentAt: undefined,
+      providerMessageId: undefined,
+      providerStatus: undefined,
+      providerStatusUpdatedAt: undefined,
     }),
-  );
-
-const delRowsFor = (ctx: TestSetup, notificationId: Id<"notifications">) =>
-  ctx.t.run((c) =>
-    c.db
-      .query("notificationDeliveries")
-      .withIndex("by_notification", (q) =>
-        q.eq("notificationId", notificationId),
-      )
-      .collect(),
   );
 
 const markSent = (ctx: TestSetup, emailIdValue: string, resendId: string) =>
@@ -137,7 +133,7 @@ const postHook = (ctx: TestSetup, init: RequestInit) =>
 describe("Phase 7 Resend delivery-event webhook", () => {
   test("sent, delivered, and delivery_delayed update provider status without auditing", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { orgId } = await createFixture(ctx);
 
     for (const [eventType, expectedStatus] of [
       ["email.sent", "sent"],
@@ -145,19 +141,19 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       ["email.delivery_delayed", "delivery_delayed"],
     ] as const) {
       const msgId = `re_${expectedStatus}`;
-      const delId = await addDelivery(ctx, orgId, notifId, msgId);
+      const rowId = await addSentNotif(ctx, orgId, msgId);
       const before = Date.now();
       const result = await sendEv(ctx, msgId, eventType);
       const after = Date.now();
 
       expect(result).toEqual({ updated: 1, providerStatus: expectedStatus });
-      const row = await getDel(ctx, delId);
+      const row = await getNotif(ctx, rowId);
       expect(row).toMatchObject({
         status: "sent",
         providerMessageId: msgId,
         providerStatus: expectedStatus,
       });
-      expect(row?.error).toBeUndefined();
+      expect(row?.lastError).toBeUndefined();
       expect(row?.providerStatusUpdatedAt).toBeGreaterThanOrEqual(before);
       expect(row?.providerStatusUpdatedAt).toBeLessThanOrEqual(after);
     }
@@ -167,7 +163,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("engagement events are ignored and do not overwrite provider status", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { orgId } = await createFixture(ctx);
     const openPayload = {
       open: {
         ipAddress: "127.0.0.1",
@@ -176,26 +172,25 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       },
     };
 
-    const untouchedId = await addDelivery(ctx, orgId, notifId, "re_untouched");
+    const untouchedId = await addSentNotif(ctx, orgId, "re_untouched");
     expect(
       await sendEv(ctx, "re_untouched", "email.opened", openPayload),
     ).toEqual({
       updated: 0,
       ignored: true,
     });
-    const untouched = await getDel(ctx, untouchedId);
+    const untouched = await getNotif(ctx, untouchedId);
     expect(untouched).toMatchObject({ status: "sent" });
     expect(untouched?.providerStatus).toBeUndefined();
     expect(untouched?.providerStatusUpdatedAt).toBeUndefined();
 
-    const deliveredId = await addDelivery(
+    const deliveredId = await addSentNotif(
       ctx,
       orgId,
-      notifId,
       "re_open_after_delivered",
     );
     await sendEv(ctx, "re_open_after_delivered", "email.delivered");
-    const before = await getDel(ctx, deliveredId);
+    const before = await getNotif(ctx, deliveredId);
     expect(before?.providerStatus).toBe("delivered");
 
     expect(
@@ -212,7 +207,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       }),
     ).toEqual({ updated: 0, ignored: true });
 
-    expect(await getDel(ctx, deliveredId)).toMatchObject({
+    expect(await getNotif(ctx, deliveredId)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: before?.providerStatusUpdatedAt,
       status: "sent",
@@ -222,8 +217,8 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
   test("provider status is monotonic and terminal failures ignore later events", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
-    const delId = await addDelivery(ctx, orgId, notifId, "re_ordered");
+    const { orgId } = await createFixture(ctx);
+    const rowId = await addSentNotif(ctx, orgId, "re_ordered");
     const send = (type: string, extra?: Record<string, unknown>) =>
       sendEv(ctx, "re_ordered", type, extra);
     const bounce = bouncePayload("Mailbox does not exist");
@@ -250,12 +245,12 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     ] as const) {
       expect(await send(type)).toEqual({ updated: 0, providerStatus });
     }
-    const complained = await getDel(ctx, delId);
+    const complained = await getNotif(ctx, rowId);
     expect(complained).toMatchObject({
       status: "sent",
       providerStatus: "complained",
     });
-    expect(complained?.error).toBeUndefined();
+    expect(complained?.lastError).toBeUndefined();
 
     expect(await send("email.bounced", bounce)).toEqual({
       updated: 1,
@@ -272,9 +267,9 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       expect(await send(type, extra)).toEqual({ updated: 0, providerStatus });
     }
 
-    expect(await getDel(ctx, delId)).toMatchObject({
-      status: "failed",
-      error: "Email bounced",
+    expect(await getNotif(ctx, rowId)).toMatchObject({
+      status: "sent",
+      lastError: "Email bounced",
       providerStatus: "bounced",
     });
 
@@ -285,7 +280,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       "notification.emailComplained",
     ]);
     for (const audit of audits) {
-      expect(audit.targetId).toBe(String(delId));
+      expect(audit.targetId).toBe(String(rowId));
       const expected =
         audit.action === "notification.emailBounced" ? "bounced" : "complained";
       expect(audit.details).toBe(`providerStatus=${expected}`);
@@ -293,14 +288,14 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     }
   });
 
-  test("multiple deliveries skip rows with a higher current rank", async () => {
+  test("multiple notifications skip rows with a higher current rank", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { orgId } = await createFixture(ctx);
     const msgId = "re_mixed_rank";
-    const firstId = await addDelivery(ctx, orgId, notifId, msgId, 1);
-    const secondId = await addDelivery(ctx, orgId, notifId, msgId, 2);
+    const firstId = await addSentNotif(ctx, orgId, msgId, "1");
+    const secondId = await addSentNotif(ctx, orgId, msgId, "2");
     await ctx.t.run((c) =>
-      c.db.patch("notificationDeliveries", secondId, {
+      c.db.patch("notifications", secondId, {
         providerStatus: "delivered",
         providerStatusUpdatedAt: 123,
       }),
@@ -310,8 +305,8 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       updated: 1,
       providerStatus: "sent",
     });
-    expect((await getDel(ctx, firstId))?.providerStatus).toBe("sent");
-    expect(await getDel(ctx, secondId)).toMatchObject({
+    expect((await getNotif(ctx, firstId))?.providerStatus).toBe("sent");
+    expect(await getNotif(ctx, secondId)).toMatchObject({
       providerStatus: "delivered",
       providerStatusUpdatedAt: 123,
     });
@@ -336,11 +331,11 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     );
   });
 
-  test("bounced, failed, and complained update deliveries and audit correctly", async () => {
+  test("bounced, failed, and complained update notifications and audit correctly", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { orgId } = await createFixture(ctx);
 
-    const bouncedId = await addDelivery(ctx, orgId, notifId, "re_bounced");
+    const bouncedId = await addSentNotif(ctx, orgId, "re_bounced");
     const beforeBounce = Date.now();
     expect(
       await sendEv(
@@ -351,10 +346,10 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       ),
     ).toEqual({ updated: 1, providerStatus: "bounced" });
     const afterBounce = Date.now();
-    const bounced = await getDel(ctx, bouncedId);
+    const bounced = await getNotif(ctx, bouncedId);
     expect(bounced).toMatchObject({
-      status: "failed",
-      error: "Email bounced",
+      status: "sent",
+      lastError: "Email bounced",
       providerStatus: "bounced",
     });
     expect(bounced?.providerStatusUpdatedAt).toBeGreaterThanOrEqual(
@@ -362,58 +357,46 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     );
     expect(bounced?.providerStatusUpdatedAt).toBeLessThanOrEqual(afterBounce);
 
-    const failedId = await addDelivery(ctx, orgId, notifId, "re_failed", 2);
+    const failedId = await addSentNotif(ctx, orgId, "re_failed", "2");
     expect(
       await sendEv(ctx, "re_failed", "email.failed", {
         failed: { reason: "Mailbox unavailable" },
       }),
     ).toEqual({ updated: 1, providerStatus: "failed" });
-    const failed = await getDel(ctx, failedId);
+    const failed = await getNotif(ctx, failedId);
     expect(failed).toMatchObject({
-      status: "failed",
-      error: "Mailbox unavailable",
+      status: "sent",
+      lastError: "Mailbox unavailable",
       providerStatus: "failed",
     });
     expect(failed?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
-    const longId = await addDelivery(ctx, orgId, notifId, "re_failed_long", 3);
+    const longId = await addSentNotif(ctx, orgId, "re_failed_long", "3");
     await sendEv(ctx, "re_failed_long", "email.failed", {
       failed: { reason: "x".repeat(700) },
     });
-    expect((await getDel(ctx, longId))?.error).toBe("x".repeat(500));
+    expect((await getNotif(ctx, longId))?.lastError).toBe("x".repeat(500));
 
-    const defId = await addDelivery(
-      ctx,
-      orgId,
-      notifId,
-      "re_failed_default",
-      4,
-    );
+    const defId = await addSentNotif(ctx, orgId, "re_failed_default", "4");
     await sendEv(ctx, "re_failed_default", "email.failed", {
       failed: { reason: "   " },
     });
-    expect(await getDel(ctx, defId)).toMatchObject({
-      status: "failed",
-      error: "Email failed",
+    expect(await getNotif(ctx, defId)).toMatchObject({
+      status: "sent",
+      lastError: "Email failed",
     });
 
-    const complainedId = await addDelivery(
-      ctx,
-      orgId,
-      notifId,
-      "re_complained",
-      5,
-    );
+    const complainedId = await addSentNotif(ctx, orgId, "re_complained", "5");
     expect(await sendEv(ctx, "re_complained", "email.complained")).toEqual({
       updated: 1,
       providerStatus: "complained",
     });
-    const complained = await getDel(ctx, complainedId);
+    const complained = await getNotif(ctx, complainedId);
     expect(complained).toMatchObject({
       status: "sent",
       providerStatus: "complained",
     });
-    expect(complained?.error).toBeUndefined();
+    expect(complained?.lastError).toBeUndefined();
     expect(complained?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
     const audits = await allAudits(ctx);
@@ -429,7 +412,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       expect(byTarget.get(String(id))).toMatchObject({
         organizationId: orgId,
         action,
-        targetType: "notificationDelivery",
+        targetType: "notification",
         targetId: String(id),
         details: `providerStatus=${status}`,
       });
@@ -453,12 +436,12 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     expect(await allAudits(ctx)).toEqual([]);
   });
 
-  test("multiple deliveries with the same providerMessageId all update", async () => {
+  test("multiple notifications with the same providerMessageId all update", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { orgId } = await createFixture(ctx);
     const msgId = "re_shared";
-    const firstId = await addDelivery(ctx, orgId, notifId, msgId, 1);
-    const secondId = await addDelivery(ctx, orgId, notifId, msgId, 2);
+    const firstId = await addSentNotif(ctx, orgId, msgId, "1");
+    const secondId = await addSentNotif(ctx, orgId, msgId, "2");
 
     expect(
       await sendEv(
@@ -470,10 +453,10 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     ).toEqual({ updated: 2, providerStatus: "bounced" });
 
     for (const id of [firstId, secondId]) {
-      const row = await getDel(ctx, id);
+      const row = await getNotif(ctx, id);
       expect(row).toMatchObject({
-        status: "failed",
-        error: "Email bounced",
+        status: "sent",
+        lastError: "Email bounced",
         providerStatus: "bounced",
         providerMessageId: msgId,
       });
@@ -488,7 +471,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       expect(audit).toMatchObject({
         organizationId: orgId,
         action: "notification.emailBounced",
-        targetType: "notificationDelivery",
+        targetType: "notification",
         details: "providerStatus=bounced",
       });
     }
@@ -539,9 +522,9 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     });
   });
 
-  test("POST /resend-webhook accepts validly signed event and onEmailEvent updates delivery", async () => {
+  test("POST /resend-webhook accepts validly signed event and onEmailEvent updates notification", async () => {
     const ctx = await setupUsers();
-    const { orgId, notifId } = await createFixture(ctx);
+    const { notifId } = await createFixture(ctx);
 
     await resetPending(ctx, notifId);
     expect(
@@ -550,11 +533,9 @@ describe("Phase 7 Resend delivery-event webhook", () => {
         now: Date.now(),
       }),
     ).toEqual({ status: "sent" });
-    const delivery = (await delRowsFor(ctx, notifId)).find(
-      (r) => r.providerMessageId !== undefined,
-    );
-    const msgId = delivery?.providerMessageId;
-    if (!delivery || !msgId) throw new Error("missing provider message id");
+    const sent = await getNotif(ctx, notifId);
+    const msgId = sent?.providerMessageId;
+    if (!msgId) throw new Error("missing provider message id");
 
     const resendId = "re_signed_webhook_1";
     await markSent(ctx, msgId, resendId);
@@ -571,23 +552,13 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     });
 
     await flushScheduledFunctions(ctx.t);
-    const updated = await getDel(ctx, delivery._id);
+    const updated = await getNotif(ctx, notifId);
     expect(updated).toMatchObject({
+      providerMessageId: msgId,
       providerStatus: "delivered",
       status: "sent",
     });
     expect(updated?.providerStatusUpdatedAt).toBeGreaterThan(0);
-
-    const dto = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: notifId },
-    );
-    expect(dto).toHaveLength(1);
-    expect(dto[0]).toMatchObject({
-      providerMessageId: msgId,
-      providerStatus: "delivered",
-    });
-    expect(dto[0]?.providerStatusUpdatedAt).toBeGreaterThan(0);
 
     await flushScheduledFunctions(ctx.t);
   });
@@ -674,10 +645,9 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     ).toEqual({ status: "sent" });
 
     const providerIds = (
-      await Promise.all([delRowsFor(ctx, notifId), delRowsFor(ctx, secondId)])
+      await Promise.all([getNotif(ctx, notifId), getNotif(ctx, secondId)])
     )
-      .flat()
-      .map((r) => r.providerMessageId)
+      .map((r) => r?.providerMessageId)
       .filter((id): id is string => id !== undefined);
     expect(providerIds).toHaveLength(2);
 

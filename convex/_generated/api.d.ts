@@ -115,7 +115,6 @@ import type * as notify_service from "../notify/service.js";
 import type * as notify_service_announcements from "../notify/service/announcements.js";
 import type * as notify_service_emailEvents from "../notify/service/emailEvents.js";
 import type * as notify_service_preferences from "../notify/service/preferences.js";
-import type * as notify_service_providerStatus from "../notify/service/providerStatus.js";
 import type * as notify_service_queue from "../notify/service/queue.js";
 import type * as notify_service_reminders from "../notify/service/reminders.js";
 import type * as notify_service_settings from "../notify/service/settings.js";
@@ -250,7 +249,6 @@ declare const fullApi: ApiFromModules<{
   "notify/service/announcements": typeof notify_service_announcements;
   "notify/service/emailEvents": typeof notify_service_emailEvents;
   "notify/service/preferences": typeof notify_service_preferences;
-  "notify/service/providerStatus": typeof notify_service_providerStatus;
   "notify/service/queue": typeof notify_service_queue;
   "notify/service/reminders": typeof notify_service_reminders;
   "notify/service/settings": typeof notify_service_settings;

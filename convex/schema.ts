@@ -702,6 +702,9 @@ export default defineSchema({
     lastError: v.optional(v.string()),
     sentAt: v.optional(v.number()),
     scheduledFunctionId: v.optional(v.id("_scheduled_functions")),
+    providerMessageId: v.optional(v.string()),
+    providerStatus: v.optional(v.string()),
+    providerStatusUpdatedAt: v.optional(v.number()),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
     .index("by_org_status", ["organizationId", "status"])
@@ -713,20 +716,7 @@ export default defineSchema({
       "aggregateType",
       "aggregateId",
       "status",
-    ]),
-
-  notificationDeliveries: defineTable({
-    organizationId: v.id("organizations"),
-    notificationId: v.id("notifications"),
-    attempt: v.number(),
-    provider: v.string(),
-    status: v.union(v.literal("sent"), v.literal("failed")),
-    error: v.optional(v.string()),
-    providerMessageId: v.optional(v.string()),
-    providerStatus: v.optional(v.string()),
-    providerStatusUpdatedAt: v.optional(v.number()),
-  })
-    .index("by_notification", ["notificationId"])
+    ])
     .index("by_provider_message", ["providerMessageId"]),
 
   reminders: defineTable({

@@ -266,65 +266,34 @@ describe("notify tenant adversarial fixes", () => {
     expect(notifB.deduplicated).toBe(false);
     expect(notifA.notificationId).not.toBe(notifB.notificationId);
 
-    const deliveriesFor = (id: Id<"notifications">) =>
-      ctx.t.run((c) =>
-        c.db
-          .query("notificationDeliveries")
-          .withIndex("by_notification", (q) => q.eq("notificationId", id))
-          .first(),
-      );
-    const [delA, delB] = await Promise.all([
-      deliveriesFor(notifA.notificationId),
-      deliveriesFor(notifB.notificationId),
+    const [rowA, rowB] = await Promise.all([
+      doc(ctx, "notifications", notifA.notificationId),
+      doc(ctx, "notifications", notifB.notificationId),
     ]);
-    expect(delA).toMatchObject({ provider: "resend", status: "sent" });
-    expect(delB).toMatchObject({ provider: "resend", status: "sent" });
-    expect(delA?.providerMessageId).toBeTruthy();
-    expect(delB?.providerMessageId).toBeTruthy();
+    expect(rowA).toMatchObject({ status: "sent", idempotencyKey: rawKey });
+    expect(rowB).toMatchObject({ status: "sent", idempotencyKey: rawKey });
+    expect(rowA?.providerMessageId).toBeTruthy();
+    expect(rowB?.providerMessageId).toBeTruthy();
     // Distinct provider emails prove the tenant-namespaced idempotency keys
     // did not collide at the component even though the raw key is identical.
-    expect(delA?.providerMessageId).not.toBe(delB?.providerMessageId);
-    for (const id of [notifA.notificationId, notifB.notificationId]) {
-      const row = await doc(ctx, "notifications", id);
-      expect(row?.status).toBe("sent");
-      expect(row?.idempotencyKey).toBe(rawKey);
-    }
+    expect(rowA?.providerMessageId).not.toBe(rowB?.providerMessageId);
   });
 
   test("email webhook providerMessageId spanning organizations fails closed; same-org attempts still update", async () => {
     const ctx = await setupUsers();
     const orgA = await insertOrg(ctx, "Webhook Org A", "webhook-org-a");
     const orgB = await insertOrg(ctx, "Webhook Org B", "webhook-org-b");
-    const notifA = await mkNotif(
-      ctx,
-      orgA,
-      "sent",
-      "booking.created",
-      "webhook-collision-a",
-    );
-    const notifB = await mkNotif(
-      ctx,
-      orgB,
-      "sent",
-      "booking.created",
-      "webhook-collision-b",
-    );
-    const addDeliv = (
+    const addSentNotif = async (
       org: OrgId,
-      notificationId: Id<"notifications">,
+      key: string,
       providerMessageId: string,
-      attempt: number,
-    ) =>
-      ctx.t.run((c) =>
-        c.db.insert("notificationDeliveries", {
-          organizationId: org,
-          notificationId,
-          attempt,
-          provider: "resend",
-          status: "sent",
-          providerMessageId,
-        }),
+    ) => {
+      const id = await mkNotif(ctx, org, "sent", "booking.created", key);
+      await ctx.t.run((c) =>
+        c.db.patch("notifications", id, { providerMessageId }),
       );
+      return id;
+    };
     const sendEvt = (
       id: string,
       type: string,
@@ -336,16 +305,16 @@ describe("notify tenant adversarial fixes", () => {
       });
 
     const collisionId = "re_cross_org_collision";
-    const dA1 = await addDeliv(orgA, notifA, collisionId, 1);
-    const dA2 = await addDeliv(orgA, notifA, collisionId, 2);
-    const dB1 = await addDeliv(orgB, notifB, collisionId, 1);
+    const dA1 = await addSentNotif(orgA, "webhook-collision-a1", collisionId);
+    const dA2 = await addSentNotif(orgA, "webhook-collision-a2", collisionId);
+    const dB1 = await addSentNotif(orgB, "webhook-collision-b1", collisionId);
 
     expect(await sendEvt(collisionId, "email.delivered")).toEqual({
       updated: 0,
       providerStatus: "delivered",
     });
     for (const id of [dA1, dA2, dB1]) {
-      const row = await doc(ctx, "notificationDeliveries", id);
+      const row = await doc(ctx, "notifications", id);
       expect(row?.status).toBe("sent");
       expect(row?.providerStatus).toBeUndefined();
       expect(row?.providerStatusUpdatedAt).toBeUndefined();
@@ -355,13 +324,13 @@ describe("notify tenant adversarial fixes", () => {
     const cAudit = audits[0];
     expect(cAudit).toMatchObject({
       action: "notification.emailProviderMessageCollision",
-      targetType: "notificationDelivery",
+      targetType: "notification",
       targetId: collisionId,
     });
     expect(cAudit?.organizationId).toBeUndefined();
     for (const part of [
       "providerStatus=delivered",
-      "deliveries=3",
+      "notifications=3",
       "organizations=2",
     ]) {
       expect(cAudit?.details).toContain(part);
@@ -372,8 +341,8 @@ describe("notify tenant adversarial fixes", () => {
     expect(JSON.stringify(cAudit)).not.toContain(SECRET);
 
     const sameOrgId = "re_same_org_attempts";
-    const sA1 = await addDeliv(orgA, notifA, sameOrgId, 1);
-    const sA2 = await addDeliv(orgA, notifA, sameOrgId, 2);
+    const sA1 = await addSentNotif(orgA, "webhook-same-a1", sameOrgId);
+    const sA2 = await addSentNotif(orgA, "webhook-same-a2", sameOrgId);
     const failedReason = `Mailbox victim@example.com rejected api_key=${SECRET} ${"x".repeat(700)}`;
     expect(
       await sendEvt(sameOrgId, "email.failed", {
@@ -381,12 +350,12 @@ describe("notify tenant adversarial fixes", () => {
       }),
     ).toEqual({ updated: 2, providerStatus: "failed" });
     for (const id of [sA1, sA2]) {
-      const row = await doc(ctx, "notificationDeliveries", id);
-      expect(row?.status).toBe("failed");
+      const row = await doc(ctx, "notifications", id);
+      expect(row?.status).toBe("sent");
       expect(row?.providerStatus).toBe("failed");
-      expect(row?.error).not.toContain(SECRET);
-      expect(row?.error).not.toContain("victim@example.com");
-      expect((row?.error ?? "").length).toBeLessThanOrEqual(500);
+      expect(row?.lastError).not.toContain(SECRET);
+      expect(row?.lastError).not.toContain("victim@example.com");
+      expect((row?.lastError ?? "").length).toBeLessThanOrEqual(500);
     }
     const allAuditRows = await aud(ctx);
     expect(allAuditRows).toHaveLength(3);
