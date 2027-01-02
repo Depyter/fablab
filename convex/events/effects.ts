@@ -7,8 +7,6 @@ import { internalMutation } from "../_generated/server";
 import {
   getBookingById,
   listBookingDocsByOccurrence,
-  listBookingLinesByBooking,
-  moveBookingLinesForOccurrenceReschedule,
   transitionBooking,
 } from "../bookings/service";
 import { ensureEntityConversation, postSystemMessage } from "../comms/service";
@@ -178,7 +176,6 @@ export const onOccurrenceRescheduled = internalMutation({
     if (!eventType) return;
     const startsAtIso = new Date(args.startsAt).toISOString();
     const endsAtIso = new Date(args.endsAt).toISOString();
-    const newDurationMinutes = (args.endsAt - args.startsAt) / 60_000;
     const linkedBookings = await loadLinkedBookings(
       ctx,
       occurrence.organizationId,
@@ -191,29 +188,6 @@ export const onOccurrenceRescheduled = internalMutation({
       }
       if (booking.moderationStatus !== "clean") continue;
       linkedParticipantIds.add(booking.participantProfileId);
-      const lines = await listBookingLinesByBooking(ctx, {
-        organizationId: booking.organizationId,
-        bookingId: booking._id,
-      });
-      const movingLines = lines.filter(
-        (line) =>
-          line.organizationId === booking.organizationId &&
-          line.startsAt === args.previousStartsAt &&
-          line.endsAt === args.previousEndsAt &&
-          !(
-            line.startsAt === args.startsAt &&
-            line.endsAt === args.endsAt &&
-            line.durationMinutes === newDurationMinutes
-          ),
-      );
-      if (movingLines.length > 0) {
-        await moveBookingLinesForOccurrenceReschedule(ctx, {
-          organizationId: booking.organizationId,
-          startsAt: args.startsAt,
-          endsAt: args.endsAt,
-          movingLines,
-        });
-      }
       await postBookingMessage(
         ctx,
         booking,
@@ -327,9 +301,16 @@ export const onOccurrenceCancelled = internalMutation({
     const roleKind = orgActorKindForRole(activeMembershipOrgRole(membership));
     const actorKind =
       roleKind === "owner" || roleKind === "admin" ? roleKind : "staff";
-    const activeLinkedBookings = (
-      await loadLinkedBookings(ctx, occurrence.organizationId, occurrence._id)
-    ).filter(
+    const linkedBookings = await loadLinkedBookings(
+      ctx,
+      occurrence.organizationId,
+      occurrence._id,
+    );
+    const updatedStatuses = new Map<
+      Id<"bookings">,
+      Doc<"bookings">["status"]
+    >();
+    const activeLinkedBookings = linkedBookings.filter(
       (booking) =>
         booking.status !== "cancelled" && booking.status !== "rejected",
     );
@@ -347,29 +328,26 @@ export const onOccurrenceCancelled = internalMutation({
       ) {
         continue;
       }
-      await transitionBooking(ctx, {
+      const transitioned = await transitionBooking(ctx, {
         booking: fresh,
         to: "cancelled",
         actorKind,
         actorProfileId: args.actorProfileId,
       });
+      updatedStatuses.set(booking._id, transitioned.to);
     }
-    const linkedBookings = await loadLinkedBookings(
-      ctx,
-      occurrence.organizationId,
-      occurrence._id,
-    );
     const linkedParticipantIds = new Set<Id<"userProfile">>();
     const recipientIds = new Set<Id<"userProfile">>();
     for (const booking of linkedBookings) {
-      if (booking.status !== "rejected") {
+      const status = updatedStatuses.get(booking._id) ?? booking.status;
+      if (status !== "rejected") {
         linkedParticipantIds.add(booking.participantProfileId);
       }
       if (
-        booking.status !== "pending" &&
-        booking.status !== "approved" &&
-        booking.status !== "cancelled" &&
-        booking.status !== "rejected"
+        status !== "pending" &&
+        status !== "approved" &&
+        status !== "cancelled" &&
+        status !== "rejected"
       ) {
         recipientIds.add(booking.participantProfileId);
       }

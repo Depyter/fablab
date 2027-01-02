@@ -2001,7 +2001,7 @@ describe("Phase 7 queued server-side text moderation", () => {
     });
   });
 
-  test("retryTargetModeration bypass wakes booking moderation-deferred outbox events", async () => {
+  test("retryTargetModeration bypass schedules booking.created effect", async () => {
     await withQueueOrg("Retry Bypass Wake Lab", async (ctx, org) => {
       const bookingId = await ctx.t.run((c) =>
         c.db.insert("bookings", {
@@ -2018,22 +2018,6 @@ describe("Phase 7 queued server-side text moderation", () => {
           moderationStatus: "failed",
         }),
       );
-      const eventId = await ctx.t.run((c) =>
-        c.db.insert("domainEvents", {
-          organizationId: org,
-          aggregateType: "booking",
-          aggregateId: bookingId,
-          eventType: "booking.created",
-          payload: "{}",
-          consumedAt: 0,
-          attempts: 1,
-          nextAttemptAt: Date.now() + 60_000,
-          lastError:
-            "Booking moderation pending: deferring booking-derived effects until moderation resolves",
-          lane: "effect",
-          sequence: 1,
-        }),
-      );
       const result = await withEnv(
         { ...Q_ENV, ALLOW_UNMODERATED_TEXT: "true" },
         () => retryMod(ctx.tMaker, org, "booking", bookingId),
@@ -2042,19 +2026,15 @@ describe("Phase 7 queued server-side text moderation", () => {
       const booking = await dbGet(ctx, "bookings", bookingId);
       expect(booking).toMatchObject({ moderationStatus: "clean" });
       expect(booking?.moderationTaskId).toBeUndefined();
-      const event = await ctx.t.run((c) => c.db.get("domainEvents", eventId));
-      expect(event).toMatchObject({
-        consumedAt: 0,
-        attempts: 0,
-        nextAttemptAt: 0,
-        lane: "effect",
-      });
-      expect(event?.lastError).toBeUndefined();
-      const scheduled = await ctx.t.run((c) =>
+      const scheduled = (await ctx.t.run((c) =>
         c.db.system.query("_scheduled_functions").collect(),
-      );
+      )) as Array<{ name?: unknown; args?: Array<{ bookingId?: string }> }>;
       expect(
-        scheduled.some((j) => String(j.name).includes("processDomainEvents")),
+        scheduled.some(
+          (job) =>
+            String(job.name ?? "").includes("onBookingCreated") &&
+            job.args?.[0]?.bookingId === bookingId,
+        ),
       ).toBe(true);
     });
   });

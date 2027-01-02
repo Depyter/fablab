@@ -273,7 +273,14 @@ async function applyModerationBypassClean(
     organizationId,
   );
   if (targetType === "booking") {
-    await wakeBookingModerationEffects(ctx, { bookingId: targetId });
+    const bookingId = ctx.db.normalizeId("bookings", targetId);
+    if (bookingId) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.bookings.effects.onBookingCreated,
+        { bookingId },
+      );
+    }
   }
 }
 

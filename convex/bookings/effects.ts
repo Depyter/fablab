@@ -7,7 +7,10 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internalMutation } from "../_generated/server";
 import { ensureEntityConversation, postSystemMessage } from "../comms/service";
-import { getOccurrenceById } from "../events/service";
+import {
+  getOccurrenceById,
+  getRegistrationStatusForBooking,
+} from "../events/service";
 import { getOrganizationById, getProfileById } from "../identity/service";
 import type { ModerationStatus } from "../lib/moderationState";
 import {
@@ -25,7 +28,6 @@ import {
 } from "./service";
 
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
-const MAX_MODERATION_RETRY_ATTEMPTS = 10;
 const MODERATION_RETRY_DELAY_MS = 30_000;
 const STALE_REACTIVATION_TEMPLATES = [
   "booking.cancelled",
@@ -67,10 +69,7 @@ async function retryIfModerationPending(
   schedule: (attempt: number) => Promise<unknown>,
 ): Promise<boolean> {
   if (!isPendingModeration(booking)) return false;
-  const nextAttempt = (currentAttempt ?? 0) + 1;
-  if (nextAttempt <= MAX_MODERATION_RETRY_ATTEMPTS) {
-    await schedule(nextAttempt);
-  }
+  await schedule((currentAttempt ?? 0) + 1);
   return true;
 }
 
@@ -239,6 +238,13 @@ export const onBookingCreated = internalMutation({
     if (!loaded) return;
     const { booking, participantName } = loaded;
     if (isPendingModeration(booking)) return;
+    const registrationStatus =
+      args.registrationStatus !== undefined
+        ? args.registrationStatus
+        : await getRegistrationStatusForBooking(ctx, {
+            bookingId: booking._id,
+            organizationId: booking.organizationId,
+          });
     const token = `booking-created:${args.bookingId}`;
     await enqueueWebhook(ctx, {
       organizationId: booking.organizationId,
@@ -248,7 +254,7 @@ export const onBookingCreated = internalMutation({
         bookingId: booking._id,
         kind: booking.kind,
         totalCents: booking.totalCents,
-        registrationStatus: args.registrationStatus ?? null,
+        registrationStatus,
       },
     });
     if (booking.status !== "pending" && booking.status !== "approved") return;
@@ -455,20 +461,6 @@ export const onBookingUpdated = internalMutation({
     const loaded = await loadBookingContext(ctx, args.bookingId);
     if (!loaded) return;
     const { booking } = loaded;
-    if (
-      await retryIfModerationPending(
-        booking,
-        args.moderationAttempt,
-        (attempt) =>
-          ctx.scheduler.runAfter(
-            MODERATION_RETRY_DELAY_MS,
-            internal.bookings.effects.onBookingUpdated,
-            { ...args, moderationAttempt: attempt },
-          ),
-      )
-    ) {
-      return;
-    }
     await enqueueWebhook(ctx, {
       organizationId: booking.organizationId,
       eventId: args.token,
@@ -483,6 +475,20 @@ export const onBookingUpdated = internalMutation({
       booking.status === "cancelled" ||
       booking.status === "rejected" ||
       booking.status === "claimed"
+    ) {
+      return;
+    }
+    if (
+      await retryIfModerationPending(
+        booking,
+        args.moderationAttempt,
+        (attempt) =>
+          ctx.scheduler.runAfter(
+            MODERATION_RETRY_DELAY_MS,
+            internal.bookings.effects.onBookingUpdated,
+            { ...args, moderationAttempt: attempt },
+          ),
+      )
     ) {
       return;
     }
@@ -510,6 +516,14 @@ export const onPaymentRecorded = internalMutation({
     const loaded = await loadBookingContext(ctx, args.bookingId);
     if (!loaded) return;
     const { booking, participantName } = loaded;
+    const payment = await getPaymentById(ctx, {
+      organizationId: booking.organizationId,
+      paymentId: args.paymentId,
+    });
+    if (!payment || payment.bookingId !== booking._id) return;
+    if (payment.kind !== "payment") return;
+    if (payment.status === "void") return;
+    if (args.verified && payment.status !== "recorded") return;
     if (!isPendingModeration(booking)) {
       await enqueueWebhook(ctx, {
         organizationId: booking.organizationId,
@@ -524,14 +538,6 @@ export const onPaymentRecorded = internalMutation({
         },
       });
     }
-    const payment = await getPaymentById(ctx, {
-      organizationId: booking.organizationId,
-      paymentId: args.paymentId,
-    });
-    if (!payment || payment.bookingId !== booking._id) return;
-    if (payment.kind !== "payment") return;
-    if (payment.status === "void") return;
-    if (args.verified && payment.status !== "recorded") return;
     if (
       await retryIfModerationPending(
         booking,

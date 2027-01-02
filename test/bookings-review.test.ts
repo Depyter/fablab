@@ -1538,6 +1538,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       async (c) =>
         (await c.db.system.query("_scheduled_functions").collect()) as Array<{
           name?: unknown;
+          args?: Array<{ moderationAttempt?: number }>;
         }>,
     );
     expect(
@@ -1553,9 +1554,35 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       messages: await c.db.query("commsMessages").collect(),
       notifications: await c.db.query("notifications").collect(),
     }));
-    expect(whilePending.deliveries).toHaveLength(0);
+    expect(whilePending.deliveries).toHaveLength(1);
+    expect(whilePending.deliveries[0]).toMatchObject({
+      eventType: "booking.updated",
+      eventId: token,
+    });
     expect(whilePending.messages).toHaveLength(0);
     expect(whilePending.notifications).toHaveLength(0);
+
+    await ctx.t.mutation(internal.bookings.effects.onBookingUpdated, {
+      bookingId,
+      changed: ["title"],
+      actorProfileId: ctx.makerId,
+      token,
+      moderationAttempt: 11,
+    });
+    const afterLongPending = await ctx.t.run(
+      async (c) =>
+        (await c.db.system.query("_scheduled_functions").collect()) as Array<{
+          name?: unknown;
+          args?: Array<{ moderationAttempt?: number }>;
+        }>,
+    );
+    expect(
+      afterLongPending.some(
+        (job) =>
+          String(job.name ?? "").includes("onBookingUpdated") &&
+          job.args?.[0]?.moderationAttempt === 12,
+      ),
+    ).toBe(true);
 
     await ctx.t.run((c) =>
       c.db.patch("bookings", bookingId, { moderationStatus: "clean" }),
@@ -1565,7 +1592,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       changed: ["title"],
       actorProfileId: ctx.makerId,
       token,
-      moderationAttempt: 1,
+      moderationAttempt: 12,
     });
     const afterClean = await ctx.t.run(async (c) => ({
       deliveries: await c.db
@@ -1582,6 +1609,87 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     expect(
       afterClean.messages.some((m) => m.content === "Booking details updated."),
     ).toBe(true);
+  });
+
+  test("voided payment never emits payment.recorded webhook", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Void Payment Webhook Lab");
+    const orgId = shop.organizationId;
+    const e = env(ctx, orgId, shop.flatTypeId);
+    const { endpointId } = await ctx.tMaker.mutation(
+      api.webhooks.endpoints.createWebhookEndpoint,
+      {
+        organizationId: orgId,
+        url: "https://example.org/void-payment-hook",
+        events: ["payment.recorded"],
+        secret: "void-payment-secret-0123456789abcdef",
+      },
+    );
+    const created = await e.book(e.h, "Voided payment booking");
+    const payment = await e.pay(
+      e.h,
+      created.bookingId,
+      1_000,
+      "gcash",
+      "VOID-WEBHOOK-1",
+    );
+    await e.voidPay(payment.paymentId);
+    await e.outbox();
+    const deliveries = await ctx.t.run((c) =>
+      c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+    );
+    expect(deliveries).toHaveLength(0);
+  });
+
+  test("deferred booking.created effect resolves registration status without args", async () => {
+    const ctx = await setupUsers();
+    const shop = await setupShop(ctx, "Deferred Registration Status Lab");
+    const orgId = shop.organizationId;
+    const e = env(ctx, orgId, shop.flatTypeId);
+    const start = nextMonday9am();
+    const { occurrenceId } = await e.m.mutation(
+      api.events.occurrences.createOccurrence,
+      {
+        organizationId: orgId,
+        eventTypeId: shop.flatTypeId,
+        startsAt: start,
+        endsAt: start + HOUR_MS,
+      },
+    );
+    const { endpointId } = await ctx.tMaker.mutation(
+      api.webhooks.endpoints.createWebhookEndpoint,
+      {
+        organizationId: orgId,
+        url: "https://example.org/deferred-booking-created-hook",
+        events: ["booking.created"],
+        secret: "deferred-booking-secret-0123456789ab",
+      },
+    );
+    const created = await e.book(e.h, "Deferred status booking", {
+      occurrenceId,
+      startsAt: start,
+    });
+    expect(created.registrationStatus).toBe("registered");
+    await ctx.t.mutation(internal.bookings.effects.onBookingCreated, {
+      bookingId: created.bookingId,
+    });
+    const deliveries = await ctx.t.run((c) =>
+      c.db
+        .query("webhookDeliveries")
+        .withIndex("by_endpoint", (q) => q.eq("endpointId", endpointId))
+        .collect(),
+    );
+    const delivery = deliveries.find(
+      (row) => row.eventId === `booking-created:${created.bookingId}`,
+    );
+    expect(delivery).toBeDefined();
+    expect(JSON.parse(delivery?.payload ?? "{}")).toMatchObject({
+      bookingId: created.bookingId,
+      registrationStatus: "registered",
+    });
   });
 
   test("flagged cancelled booking still schedules conversation archival", async () => {

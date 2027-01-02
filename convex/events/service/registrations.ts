@@ -243,6 +243,27 @@ export async function getRegistrationById(
 ) {
   return await ctx.db.get("registrations", registrationId);
 }
+export async function getRegistrationStatusForBooking(
+  ctx: DbCtx,
+  args: { bookingId: Id<"bookings">; organizationId?: Id<"organizations"> },
+): Promise<Doc<"registrations">["status"] | null> {
+  const rows = assertBoundedRows(
+    await ctx.db
+      .query("registrations")
+      .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
+      .take(MAX_OCCURRENCE_PARTICIPANT_REGS + 1),
+    MAX_OCCURRENCE_PARTICIPANT_REGS,
+    "Registrations for booking",
+  );
+  const scoped =
+    args.organizationId === undefined
+      ? rows
+      : rows.filter((row) => row.organizationId === args.organizationId);
+  return (
+    (scoped.find((row) => row.status !== "cancelled") ?? scoped[0])?.status ??
+    null
+  );
+}
 export async function getRegistrationForOrganization(
   ctx: ReadCtx,
   args: {
