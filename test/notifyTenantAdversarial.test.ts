@@ -906,7 +906,6 @@ describe("notify tenant adversarial fixes", () => {
       expect(deferred.row).toMatchObject({
         status: "pending",
         fireAt: quietEnd,
-        nextAttemptAt: quietEnd,
         scheduledFunctionId: deferred.scheduled[0]?.jobId,
       });
 

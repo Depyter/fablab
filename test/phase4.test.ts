@@ -638,7 +638,6 @@ describe("Phase 4 comms + notify", () => {
       body: "Hi Harley, your booking is in.",
       status: "pending",
       fireAt: expectedFireAt,
-      nextAttemptAt: expectedFireAt,
     });
     expect(quietRow?.scheduledFunctionId).toBeTruthy();
     expect(expectedFireAt).toBeGreaterThan(quietAt);
@@ -1105,7 +1104,6 @@ describe("Phase 4 comms + notify", () => {
     expect(deferredRow).toMatchObject({
       status: "pending",
       fireAt: quietEnd,
-      nextAttemptAt: quietEnd,
       attempts: 0,
     });
     expect(deferredRow?.scheduledFunctionId).toBeTruthy();

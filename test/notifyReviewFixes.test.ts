@@ -111,7 +111,6 @@ describe("Notify review fixes", () => {
     expect(notification).toMatchObject({
       status: "deadLetter",
       attempts: 1,
-      nextAttemptAt: now,
     });
     expect(notification?.lastError).toMatch(
       /^dead-lettered after 1 attempts: Test mode is enabled/,

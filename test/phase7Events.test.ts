@@ -548,11 +548,6 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     expect(bookingRescheduled.body).toContain("Harley Seat");
     expect(bookingRescheduled.body).toContain(new Date(newStart).toISOString());
     expect(bookingRescheduled.subject).toBe("Booking rescheduled");
-    expect(JSON.parse(bookingRescheduled.payload)).toMatchObject({
-      title: "Harley Seat",
-      startsAt: new Date(newStart).toISOString(),
-      endsAt: new Date(newStart + HOUR_MS).toISOString(),
-    });
     const occRescheduled = notifications.find(
       (n) =>
         n.templateKey === "occurrence.rescheduled" &&

@@ -1150,7 +1150,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
         (n) =>
           n.templateKey === "booking.statusChanged" &&
           n.status === "sent" &&
-          n.payload.includes('"to":"pending"'),
+          n.body.includes("pending"),
       ),
     ).toBe(true);
     expect(
@@ -1336,10 +1336,9 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       (n) => n.templateKey === "booking.rescheduled",
     );
     expect(rescheduled).toHaveLength(1);
-    const parsed = JSON.parse(rescheduled[0]?.payload ?? "{}") as {
-      startsAt?: string;
-    };
-    expect(parsed.startsAt).toBe(new Date(finalMoveStart).toISOString());
+    expect(rescheduled[0]?.body).toContain(
+      new Date(finalMoveStart).toISOString(),
+    );
     await flushScheduledFunctions(ctx.t);
   });
 
@@ -1780,16 +1779,10 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     for (const notification of newNotifications) {
       expect(notification).toMatchObject({
         status: "pending",
+        attempts: 0,
         scheduledFunctionId: expect.anything(),
       });
-    }
-    const deliveries = await ctx.t.run((c) =>
-      c.db.query("notificationDeliveries").collect(),
-    );
-    for (const notification of newNotifications) {
-      expect(
-        deliveries.some((d) => d.notificationId === notification._id),
-      ).toBe(false);
+      expect(notification.sentAt).toBeUndefined();
     }
 
     const { occurrenceId: cancelledState } = await e.m.mutation(

@@ -1116,7 +1116,6 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     expect(created).toMatchObject({
       status: "sent",
       fireAt: dispatchAt,
-      nextAttemptAt: dispatchAt,
     });
 
     const legacy = await mkRem(ctx, org, harleyId, ref, dispatchAt, {

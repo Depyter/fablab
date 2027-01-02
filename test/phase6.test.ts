@@ -346,10 +346,6 @@ describe("Phase 6 announcements + notification preferences", () => {
         body: "Please read: &lt;b&gt;bring&lt;/b&gt; tools &amp; masks.",
         status: "sent",
       });
-      expect(JSON.parse(n.payload)).toEqual({
-        title: "Studio <closed> & update",
-        message: "Please read: <b>bring</b> tools & masks.",
-      });
     }
     for (const id of [dana.id, eve.id, ctx.makerId]) {
       expect(notifs.some((n) => n.recipientProfileId === id)).toBe(false);

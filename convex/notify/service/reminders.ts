@@ -100,7 +100,6 @@ async function failUnschedulableReminder(
   await ctx.db.patch("reminders", reminderId, {
     status: "failed",
     lastError: unschedulableReminderError(fireAt, now),
-    nextAttemptAt: undefined,
     scheduledFunctionId: undefined,
   });
 }
@@ -186,7 +185,6 @@ export async function scheduleReminders(
           recipientProfileId: args.recipientProfileId,
           channel,
           fireAt,
-          nextAttemptAt: fireAt,
           context: JSON.stringify(args.context),
           status: "scheduled",
           attempts: 0,
@@ -219,7 +217,6 @@ export async function scheduleReminders(
       idempotencyKey: dedupKey,
       context: JSON.stringify(args.context),
       attempts: 0,
-      nextAttemptAt: fireAt,
     });
     reminderIds.push(reminderId);
     if (await scheduleReminderJob(ctx, reminderId, fireAt, now)) {
@@ -384,7 +381,6 @@ async function recordReminderFailure(
     status: "failed",
     attempts,
     lastError,
-    nextAttemptAt: undefined,
     scheduledFunctionId: undefined,
   });
   await writeAudit(ctx, {

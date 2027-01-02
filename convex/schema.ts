@@ -688,7 +688,7 @@ export default defineSchema({
     aggregateId: v.optional(v.string()),
     subject: v.string(),
     body: v.string(),
-    payload: v.string(),
+    payload: v.optional(v.string()),
     status: v.union(
       v.literal("pending"),
       v.literal("sent"),
@@ -697,10 +697,7 @@ export default defineSchema({
     ),
     idempotencyKey: v.string(),
     fireAt: v.number(),
-    // Original requested schedule time when quiet hours deferred `fireAt`;
-    // absent means `fireAt` was not adjusted.
-    requestedFireAt: v.optional(v.number()),
-    nextAttemptAt: v.number(),
+    nextAttemptAt: v.optional(v.number()),
     attempts: v.number(),
     lastError: v.optional(v.string()),
     sentAt: v.optional(v.number()),

@@ -136,7 +136,6 @@ export interface RenderedNotification {
   subject: string;
   body: string;
   fireAt: number;
-  requestedFireAt: number;
 }
 
 export async function renderNotificationContent(
@@ -163,7 +162,7 @@ export async function renderNotificationContent(
   const fireAt = clampScheduledTimestamp(
     await quietDeferredAt(ctx, args.organizationId, args.now),
   );
-  return { subject, body, fireAt, requestedFireAt: args.now };
+  return { subject, body, fireAt };
 }
 
 type EligibleResult =
@@ -241,13 +240,11 @@ async function cancelNotification(
     Doc<"notifications">,
     "_id" | "organizationId" | "templateKey" | "eventType"
   >,
-  now: number,
   reason: string,
   audit?: { action: string; details: string },
 ): Promise<void> {
   await ctx.db.patch("notifications", notification._id, {
     status: "cancelled",
-    nextAttemptAt: now,
     lastError: reason,
     scheduledFunctionId: undefined,
   });
@@ -267,12 +264,10 @@ async function deadLetterNotification(
   notification: Pick<Doc<"notifications">, "_id">,
   attemptNumber: number,
   failure: string,
-  now: number,
 ): Promise<void> {
   await ctx.db.patch("notifications", notification._id, {
     status: "deadLetter",
     attempts: attemptNumber,
-    nextAttemptAt: now,
     lastError: boundProviderError(
       `dead-lettered after ${attemptNumber} attempts: ${failure}`,
     ),
@@ -297,7 +292,6 @@ async function scheduleNotificationJob(
   );
   await ctx.db.patch("notifications", notificationId, {
     scheduledFunctionId: jobId,
-    nextAttemptAt: target,
   });
   return true;
 }
@@ -324,7 +318,6 @@ async function deliverPreparedNotification(
       status: "sent",
       attempts: attemptNumber,
       sentAt: now,
-      nextAttemptAt: now,
       lastError: undefined,
       scheduledFunctionId: undefined,
     });
@@ -340,13 +333,7 @@ async function deliverPreparedNotification(
       status: "failed",
       error: failure,
     });
-    await deadLetterNotification(
-      ctx,
-      notification,
-      attemptNumber,
-      failure,
-      now,
-    );
+    await deadLetterNotification(ctx, notification, attemptNumber, failure);
     return "deadLettered";
   };
   if (!recipient) return await failEmail("Recipient profile not found");
@@ -379,7 +366,6 @@ async function deliverPreparedNotification(
       status: "sent",
       attempts: attemptNumber,
       sentAt: now,
-      nextAttemptAt: now,
       lastError: undefined,
       scheduledFunctionId: undefined,
     });
@@ -400,7 +386,6 @@ async function prepareNotification(
     await cancelNotification(
       ctx,
       notification,
-      now,
       evaluated.cancelReason,
       evaluated.organizationCancellation
         ? {
@@ -426,7 +411,7 @@ async function prepareNotification(
     (isReminderNotification && preferences.remindersOptOut) ||
     (isAnnouncementNotification && preferences.announcementsOptOut)
   ) {
-    await cancelNotification(ctx, notification, now, "Recipient opted out", {
+    await cancelNotification(ctx, notification, "Recipient opted out", {
       action: "notification.cancelledOptOut",
       details: `${notification.templateKey} (${notification.eventType})`,
     });
@@ -449,7 +434,6 @@ async function prepareNotification(
       notification,
       notification.attempts + 1,
       "Scheduled fire time is out of range",
-      now,
     );
     return "deadLettered";
   }
@@ -463,7 +447,6 @@ async function prepareNotification(
         notification,
         notification.attempts + 1,
         sanitizeFailure(error),
-        now,
       );
       return "deadLettered";
     }
@@ -475,13 +458,11 @@ async function prepareNotification(
           notification,
           notification.attempts + 1,
           "Quiet-hours deferral exceeds maximum Date range",
-          now,
         );
         return "deadLettered";
       }
       await ctx.db.patch("notifications", notification._id, {
         fireAt: deferredTarget,
-        nextAttemptAt: deferredTarget,
       });
       if (
         !(await scheduleNotificationJob(
@@ -497,7 +478,6 @@ async function prepareNotification(
           notification,
           notification.attempts + 1,
           "Quiet-hours deferral exceeds maximum Date range",
-          now,
         );
         return "deadLettered";
       }
@@ -530,7 +510,6 @@ export async function enqueueNotification(
       subject: string;
       body: string;
       fireAt: number;
-      requestedFireAt?: number;
     };
   },
 ) {
@@ -554,7 +533,6 @@ export async function enqueueNotification(
   }
   let subject: string;
   let body: string;
-  let requestedFireAt: number;
   let fireAt: number;
   if (input.preRendered !== undefined) {
     subject = input.preRendered.subject;
@@ -562,12 +540,6 @@ export async function enqueueNotification(
     fireAt = clampScheduledTimestamp(
       assertEpochMs(input.preRendered.fireAt, "fireAt"),
     );
-    requestedFireAt =
-      input.preRendered.requestedFireAt !== undefined
-        ? clampScheduledTimestamp(
-            assertEpochMs(input.preRendered.requestedFireAt, "requestedFireAt"),
-          )
-        : fireAt;
   } else {
     const rendered = await renderNotificationContent(ctx, {
       organizationId: input.organizationId,
@@ -578,7 +550,6 @@ export async function enqueueNotification(
     });
     subject = rendered.subject;
     body = rendered.body;
-    requestedFireAt = rendered.requestedFireAt;
     fireAt = rendered.fireAt;
   }
   const notificationId = await ctx.db.insert("notifications", {
@@ -591,12 +562,9 @@ export async function enqueueNotification(
     aggregateId: input.aggregateId,
     subject,
     body,
-    payload: JSON.stringify(input.payload),
     status: "pending",
     idempotencyKey: dedupKey,
     fireAt,
-    ...(requestedFireAt !== fireAt ? { requestedFireAt } : {}),
-    nextAttemptAt: fireAt,
     attempts: 0,
   });
   if (input.deferDelivery === true) {
@@ -616,7 +584,6 @@ export async function enqueueNotification(
     }
     await ctx.db.patch("notifications", notificationId, {
       scheduledFunctionId: jobId,
-      nextAttemptAt: Math.max(fireAt, now),
     });
     return { notificationId, deduplicated: false };
   }
@@ -833,7 +800,7 @@ export async function listNotificationsForOrg(
     body: row.body,
     status: row.status,
     fireAt: row.fireAt,
-    nextAttemptAt: row.nextAttemptAt,
+    nextAttemptAt: row.nextAttemptAt ?? row.fireAt,
     attempts: row.attempts,
     lastError: boundNullableError(row.lastError),
     sentAt: row.sentAt ?? null,

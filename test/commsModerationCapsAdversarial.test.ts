@@ -44,7 +44,9 @@ async function expectNoLeak(ctx: Ctx, secrets: string[]) {
     expect(
       rows.notifications.some(
         (r) =>
-          r.payload.includes(s) || r.subject.includes(s) || r.body.includes(s),
+          (r.payload ?? "").includes(s) ||
+          r.subject.includes(s) ||
+          r.body.includes(s),
       ),
       `notification leaked ${s}`,
     ).toBe(false);
@@ -178,9 +180,11 @@ describe("booking-derived moderation gating (outbox effects)", () => {
       content: `Booking created: ${title}.`,
       moderationStatus: "clean",
     });
-    expect(rows.notifications.some((r) => r.payload.includes(title))).toBe(
-      true,
-    );
+    expect(
+      rows.notifications.some(
+        (r) => r.subject.includes(title) || r.body.includes(title),
+      ),
+    ).toBe(true);
     expect(rows.conversations[0]?.title).toBe(`Booking: ${title}`);
 
     const threadId = rows.threads[0]?._id;
