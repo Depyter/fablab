@@ -45,8 +45,6 @@ const RATE_LIMITS = {
   // Staff moderation retries: occasional by design, so a tight bucket is
   // fine and stops retry spam against the moderation worker.
   retryFileModeration: tokenBucket(10, 5),
-  // Text-moderation preflight: 30 checks/min per user, bursts up to 10.
-  validateTextContent: tokenBucket(30, 10),
   // Booking writes: generous buckets to stop spam while normal usage stays far
   // below the limits.
   createBooking: tokenBucket(60, 30),

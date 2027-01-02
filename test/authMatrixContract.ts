@@ -754,16 +754,6 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "Conversation participant or staff tier; lists online conversation members only.",
   ],
   [
-    "api.content.moderation.validateTextContent",
-    "content.moderation",
-    "validateTextContent",
-    "authzAction",
-    "member",
-    true,
-    true,
-    "authzAction; org.read plus org membership, rate-limited; fail-closed when provider key missing unless explicit text bypass.",
-  ],
-  [
     "api.content.moderationQueue.retryTargetModeration",
     "content.moderationQueue",
     "retryTargetModeration",

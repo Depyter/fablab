@@ -11,7 +11,6 @@ import { evaluateFileModerationTask } from "../../filesGateway/service";
 import { writeAudit } from "../../lib/audit";
 import {
   type ModerationInput,
-  ModerationRequestError,
   moderateInputs,
 } from "../../lib/providers/openai";
 import { MODERATION_LIMITS } from "./limits";
@@ -417,13 +416,8 @@ export async function runModerationAction(
       categories: result.categories.join(", "),
     };
   } catch (error) {
-    const message = sanitizeModerationErrorMessage(
-      error instanceof Error ? error.message : String(error),
-    );
-    const permanent =
-      isNonRetryableError(error) ||
-      (error instanceof ModerationRequestError && !error.retryable);
-    if (permanent) throw new NonRetryableError(message);
+    const message = sanitizeModerationErrorMessage(error);
+    if (isNonRetryableError(error)) throw new NonRetryableError(message);
     throw new Error(message);
   }
 }

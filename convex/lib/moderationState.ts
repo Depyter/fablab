@@ -1,5 +1,4 @@
-// Pure moderation status guards, strict transition matrix, and fail-closed
-// visibility gate. No ctx/db/env/clock reads.
+// Moderation statuses, single transition rule, and fail-closed visibility gate.
 import { ConvexError } from "convex/values";
 
 export const MODERATION_STATUSES = [
@@ -16,85 +15,47 @@ export const FILE_MODERATION_STATUSES = [
 ] as const;
 export type FileModerationStatus = (typeof FILE_MODERATION_STATUSES)[number];
 
-const MODERATION_STATUS_SET: ReadonlySet<string> = new Set(MODERATION_STATUSES);
-const FILE_MODERATION_STATUS_SET: ReadonlySet<string> = new Set(
-  FILE_MODERATION_STATUSES,
-);
-
-export function isModerationStatus(value: unknown): value is ModerationStatus {
-  return typeof value === "string" && MODERATION_STATUS_SET.has(value);
-}
-
-export function isFileModerationStatus(
-  value: unknown,
-): value is FileModerationStatus {
-  return typeof value === "string" && FILE_MODERATION_STATUS_SET.has(value);
-}
+const CONTENT_STATUS_SET: ReadonlySet<string> = new Set(MODERATION_STATUSES);
+const FILE_STATUS_SET: ReadonlySet<string> = new Set(FILE_MODERATION_STATUSES);
 
 export function assertModerationStatus(
   value: unknown,
 ): asserts value is ModerationStatus {
-  if (!isModerationStatus(value)) {
+  if (typeof value !== "string" || !CONTENT_STATUS_SET.has(value)) {
     throw new ConvexError(`Unknown moderation status: ${String(value)}`);
   }
 }
 
-export function assertFileModerationStatus(
-  value: unknown,
-): asserts value is FileModerationStatus {
-  if (!isFileModerationStatus(value)) {
-    throw new ConvexError(`Unknown moderation status: ${String(value)}`);
-  }
-}
-
-const CONTENT_TRANSITIONS: Readonly<
-  Record<ModerationStatus, readonly ModerationStatus[]>
-> = {
-  pending: ["clean", "flagged", "failed"],
-  clean: ["pending"],
-  flagged: ["pending"],
-  failed: ["pending"],
-};
-
-const FILE_TRANSITIONS: Readonly<
-  Record<FileModerationStatus, readonly FileModerationStatus[]>
-> = {
-  pending: ["clean", "flagged", "failed", "skipped"],
-  clean: ["pending"],
-  flagged: ["pending"],
-  failed: ["pending"],
-  skipped: ["pending"],
-};
-
-function assertTransition<T extends string>(
-  from: T | undefined,
-  to: T,
-  assertValid: (value: unknown) => asserts value is T,
-  transitions: Readonly<Record<T, readonly T[]>>,
+function assertTransition(
+  from: string | undefined,
+  to: string,
+  allowed: ReadonlySet<string>,
 ): void {
-  assertValid(to);
-  if (from === undefined) return;
-  assertValid(from);
-  if (from === to) return;
-  if (!transitions[from].includes(to)) {
-    throw new ConvexError(
-      `Invalid moderation status transition: ${from} -> ${to}`,
-    );
+  if (!allowed.has(to)) {
+    throw new ConvexError(`Unknown moderation status: ${to}`);
   }
+  if (from === undefined) return;
+  if (!allowed.has(from)) {
+    throw new ConvexError(`Unknown moderation status: ${from}`);
+  }
+  if (from === to || from === "pending" || to === "pending") return;
+  throw new ConvexError(
+    `Invalid moderation status transition: ${from} -> ${to}`,
+  );
 }
 
 export function assertModerationTransition(
   from: ModerationStatus | undefined,
   to: ModerationStatus,
 ): void {
-  assertTransition(from, to, assertModerationStatus, CONTENT_TRANSITIONS);
+  assertTransition(from, to, CONTENT_STATUS_SET);
 }
 
 export function assertFileModerationTransition(
   from: FileModerationStatus | undefined,
   to: FileModerationStatus,
 ): void {
-  assertTransition(from, to, assertFileModerationStatus, FILE_TRANSITIONS);
+  assertTransition(from, to, FILE_STATUS_SET);
 }
 
 /** Fail-closed: only `clean`, plus explicit `skipped` bypass for files. */

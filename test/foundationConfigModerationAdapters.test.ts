@@ -1,20 +1,17 @@
+import { isNonRetryableError } from "@convex-dev/workpool";
+import { ConvexError } from "convex/values";
 import { describe, expect, it, vi } from "vitest";
 import {
   assertFileModerationTransition,
+  assertModerationStatus,
   assertModerationTransition,
   FILE_MODERATION_STATUSES,
-  isFileModerationStatus,
-  isModerationStatus,
   isModerationVisible,
   MODERATION_STATUSES,
 } from "../convex/lib/moderationState";
 import {
-  isPermanentModerationError,
   type ModerationInput,
-  ModerationRequestError,
   moderateInputs,
-  moderateTexts,
-  parseModerationResponse,
 } from "../convex/lib/providers/openai";
 import { captureError } from "./fixtures";
 
@@ -23,12 +20,18 @@ const openaiMock = vi.hoisted(() => ({
   constructorArgs: [] as unknown[],
 }));
 vi.mock("openai", () => ({
-  default: class MockOpenAI {
-    moderations = { create: openaiMock.create };
-    constructor(options: unknown) {
-      openaiMock.constructorArgs.push(options);
-    }
-  },
+  default: Object.assign(
+    class MockOpenAI {
+      moderations = { create: openaiMock.create };
+      constructor(options: unknown) {
+        openaiMock.constructorArgs.push(options);
+      }
+    },
+    {
+      APIError: class MockAPIError extends Error {},
+      APIConnectionTimeoutError: class MockTimeoutError extends Error {},
+    },
+  ),
 }));
 
 const ENV_KEYS = (
@@ -63,16 +66,22 @@ async function envCase<T>(
 }
 
 describe("moderation state machine and visibility gate", () => {
-  it("accepts only exact statuses in guards", () => {
+  it("assertModerationStatus accepts only exact content statuses", () => {
     for (const status of MODERATION_STATUSES) {
-      expect(isModerationStatus(status)).toBe(true);
-      expect(isFileModerationStatus(status)).toBe(true);
+      expect(() => assertModerationStatus(status)).not.toThrow();
     }
-    expect(isFileModerationStatus("skipped")).toBe(true);
-    expect(isModerationStatus("skipped")).toBe(false);
-    for (const bad of [undefined, null, "", "CLEAN", "superseded", 1]) {
-      expect(isModerationStatus(bad)).toBe(false);
-      expect(isFileModerationStatus(bad)).toBe(false);
+    for (const bad of [
+      undefined,
+      null,
+      "",
+      "CLEAN",
+      "skipped",
+      "superseded",
+      1,
+    ]) {
+      expect(() => assertModerationStatus(bad)).toThrow(
+        /Unknown moderation status/,
+      );
     }
   });
 
@@ -131,6 +140,19 @@ describe("moderation state machine and visibility gate", () => {
   });
 });
 
+const errorText = (error: unknown): string => {
+  if (
+    error instanceof ConvexError &&
+    typeof error.data === "object" &&
+    error.data !== null &&
+    "message" in error.data &&
+    typeof (error.data as { message?: unknown }).message === "string"
+  ) {
+    return (error.data as { message: string }).message;
+  }
+  return error instanceof Error ? error.message : String(error);
+};
+
 describe("OpenAI moderation adapter", () => {
   it("posts text and image inputs through the stock SDK and normalizes labels", async () => {
     openaiMock.create.mockReset();
@@ -174,7 +196,7 @@ describe("OpenAI moderation adapter", () => {
     });
   });
 
-  it("fails closed when categories are active despite flagged:false or results are malformed", () => {
+  it("fails closed as NonRetryableError when categories contradict flagged or results are malformed", async () => {
     for (const [payload, count, pattern] of [
       [
         {
@@ -186,15 +208,17 @@ describe("OpenAI moderation adapter", () => {
       [{ results: [] }, 2, /incomplete/],
       [{ results: [{ flagged: "no", categories: {} }] }, 1, /malformed/],
     ] as const) {
-      let caught: unknown;
-      try {
-        parseModerationResponse(payload, count);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught, String(pattern)).toBeInstanceOf(ModerationRequestError);
-      expect(String((caught as Error).message)).toMatch(pattern);
-      expect(isPermanentModerationError(caught)).toBe(true);
+      openaiMock.create.mockReset();
+      openaiMock.create.mockResolvedValueOnce(payload);
+      const inputs: ModerationInput[] = Array.from({ length: count }, () => ({
+        type: "text",
+        text: "x",
+      }));
+      const caught = await captureError(() =>
+        moderateInputs(inputs, { apiKey: `test-key-malformed-${count}` }),
+      );
+      expect(isNonRetryableError(caught), String(pattern)).toBe(true);
+      expect(errorText(caught)).toMatch(pattern);
     }
   });
 
@@ -212,33 +236,10 @@ describe("OpenAI moderation adapter", () => {
       const error = await captureError(() =>
         moderateInputs([{ type: "text", text: "hello" }]),
       );
-      expect(error).toBeInstanceOf(ModerationRequestError);
-      expect(isPermanentModerationError(error)).toBe(true);
-      expect(String((error as Error).message)).toBe(
-        "OPENAI_API_KEY is not configured",
-      );
+      expect(isNonRetryableError(error)).toBe(true);
+      expect(errorText(error)).toBe("OPENAI_API_KEY is not configured");
     });
-    await expect(
-      moderateTexts(["  ", "\n\t"], { apiKey: "test-key-blank" }),
-    ).resolves.toEqual({ flagged: false, categories: [], results: [] });
     expect(openaiMock.create).not.toHaveBeenCalled();
-
-    openaiMock.create.mockResolvedValueOnce({
-      results: [
-        { flagged: false, categories: {} },
-        { flagged: false, categories: {} },
-      ],
-    });
-    await moderateTexts(["alpha", "   ", "beta"], {
-      apiKey: "test-key-filtered",
-    });
-    expect(openaiMock.create).toHaveBeenCalledWith({
-      model: "omni-moderation-latest",
-      input: [
-        { type: "text", text: "alpha" },
-        { type: "text", text: "beta" },
-      ],
-    });
   });
 
   it("sanitizes provider errors, marks permanent statuses non-retryable, and never retries in-process", async () => {
@@ -261,15 +262,14 @@ describe("OpenAI moderation adapter", () => {
           apiKey: `test-key-status-${status}`,
         }),
       );
-      expect(error).toBeInstanceOf(ModerationRequestError);
-      const err = error as ModerationRequestError;
-      expect(err.message).toBe(
+      expect(error).toBeInstanceOf(Error);
+      const err = error as Error;
+      expect(errorText(err)).toBe(
         `OpenAI moderation request failed with status ${status}`,
       );
-      expect(err.retryable).toBe(retryable);
-      expect(err.status).toBe(status);
+      expect(isNonRetryableError(err)).toBe(!retryable);
       expect(err.cause).toBeUndefined();
-      expect(err.message).not.toContain(secret);
+      expect(errorText(err)).not.toContain(secret);
       expect(openaiMock.create).toHaveBeenCalledTimes(1);
     }
 
@@ -284,8 +284,7 @@ describe("OpenAI moderation adapter", () => {
         apiKey: "test-key-timeout",
       }),
     );
-    expect(timeout).toBeInstanceOf(ModerationRequestError);
-    expect((timeout as ModerationRequestError).retryable).toBe(true);
+    expect(isNonRetryableError(timeout)).toBe(false);
     expect((timeout as Error).message).toBe(
       "OpenAI moderation request timed out",
     );
@@ -300,28 +299,10 @@ describe("OpenAI moderation adapter", () => {
         apiKey: "test-key-network",
       }),
     );
-    expect(transient).toBeInstanceOf(ModerationRequestError);
-    expect((transient as ModerationRequestError).retryable).toBe(true);
+    expect(isNonRetryableError(transient)).toBe(false);
     expect((transient as Error).message).toBe(
       "OpenAI moderation request failed",
     );
     expect((transient as Error).message).not.toContain(secret);
-  });
-
-  it("throws malformed payloads as permanent errors", async () => {
-    openaiMock.create.mockReset();
-    openaiMock.create.mockResolvedValueOnce({ results: [] });
-    const error = await captureError(() =>
-      moderateInputs(
-        [
-          { type: "text", text: "a" },
-          { type: "text", text: "b" },
-        ],
-        { apiKey: "test-key-malformed" },
-      ),
-    );
-    expect(error).toBeInstanceOf(ModerationRequestError);
-    expect(isPermanentModerationError(error)).toBe(true);
-    expect(String((error as Error).message)).toMatch(/incomplete/);
   });
 });

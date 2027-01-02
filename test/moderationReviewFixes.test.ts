@@ -3,10 +3,6 @@ import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { applyMessageModerationState } from "../convex/comms/service";
 import {
-  moderateTextItems,
-  validateTextContent,
-} from "../convex/content/service/moderation";
-import {
   applyModerationTargetState,
   loadModerationTargetState,
   type ModerationTargetType,
@@ -168,54 +164,6 @@ afterEach(() => {
 });
 
 describe("moderation review fixes: provider error sanitization", () => {
-  test("moderateTextItems sanitizes raw SDK errors instead of rethrowing them", async () => {
-    await withEnv({ OPENAI_API_KEY: "sk-review-secret" }, async () => {
-      openaiMock.create.mockRejectedValueOnce(
-        Object.assign(new Error(`provider body ${RAW_SECRET}`), {
-          status: 503,
-          cause: new Error(RAW_CAUSE),
-        }),
-      );
-      const error = (await moderateTextItems(["hello"]).catch(
-        (e: unknown) => e,
-      )) as Error;
-      expect(error).toBeInstanceOf(Error);
-      expect(String(error.message)).toBe(
-        "OpenAI moderation request failed with status 503",
-      );
-      expect(String(error.message)).not.toContain(RAW_SECRET);
-      expect(error.cause).toBeUndefined();
-      expect(String(error.cause)).not.toContain(RAW_CAUSE);
-    });
-  });
-
-  test("validateTextContent logs only sanitized classification, never raw SDK errors", async () => {
-    const consoleError = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => {});
-    await withEnv(
-      { OPENAI_API_KEY: "sk-review-secret", ALLOW_UNMODERATED_TEXT: undefined },
-      async () => {
-        openaiMock.create.mockRejectedValueOnce(
-          Object.assign(new Error(`provider body ${RAW_SECRET}`), {
-            status: 400,
-            cause: new Error(RAW_CAUSE),
-          }),
-        );
-        await expect(validateTextContent(["hello"])).rejects.toThrow(
-          /Text moderation is unavailable/,
-        );
-      },
-    );
-    const logged = consoleError.mock.calls.flat().map(String).join(" ");
-    expect(logged).toContain(
-      "OpenAI moderation request failed with status 400",
-    );
-    expect(logged).not.toContain(RAW_SECRET);
-    expect(logged).not.toContain(RAW_CAUSE);
-    expect(logged).not.toContain("provider body");
-  });
-
   test("queue terminal failure stores/audits bounded sanitized errors without raw provider bodies", async () => {
     await withEnv(
       { ...MOD_ENV, OPENAI_API_KEY: "sk-review-secret" },

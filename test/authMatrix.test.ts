@@ -773,17 +773,6 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toMatchObject({ sessionToken: expect.any(String) }),
   },
   {
-    ref: "api.content.moderation.validateTextContent",
-    access: "member",
-    expiredBanAllowed: true,
-    call: (a, fx) =>
-      a.action(api.content.moderation.validateTextContent, {
-        ...orgArg(fx),
-        texts: ["auth matrix text"],
-      }),
-    assertAllowed: (r) => expect(r).toEqual({ flagged: false, categories: "" }),
-  },
-  {
     ref: "api.content.moderationQueue.retryTargetModeration",
     access: "staff",
     call: async (a, fx) => {

@@ -1,18 +1,23 @@
+import { isNonRetryableError } from "@convex-dev/workpool";
+import { ConvexError } from "convex/values";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sanitizeProviderErrorMessage } from "../convex/lib/providers/errors";
-import {
-  ModerationRequestError,
-  moderateInputs,
-} from "../convex/lib/providers/openai";
+import { moderateInputs } from "../convex/lib/providers/openai";
 import { processEmailEvent } from "../convex/notify/service/emailEvents";
 import { validateWebhookUrl } from "../shared/webhook";
 import { captureError } from "./fixtures";
 
 const openaiMock = vi.hoisted(() => ({ create: vi.fn() }));
 vi.mock("openai", () => ({
-  default: class MockOpenAI {
-    moderations = { create: openaiMock.create };
-  },
+  default: Object.assign(
+    class MockOpenAI {
+      moderations = { create: openaiMock.create };
+    },
+    {
+      APIError: class MockAPIError extends Error {},
+      APIConnectionTimeoutError: class MockTimeoutError extends Error {},
+    },
+  ),
 }));
 
 const SECRET = "SECRET_MARKER_DO_NOT_LEAK_123456";
@@ -22,9 +27,21 @@ afterEach(() => {
 });
 const hasControlChars = (v: string) =>
   [...v].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
-function expectNoSecret(error: unknown): ModerationRequestError {
-  expect(error).toBeInstanceOf(ModerationRequestError);
-  const err = error as ModerationRequestError;
+function errorText(error: unknown): string {
+  if (
+    error instanceof ConvexError &&
+    typeof error.data === "object" &&
+    error.data !== null &&
+    "message" in error.data &&
+    typeof (error.data as { message?: unknown }).message === "string"
+  ) {
+    return (error.data as { message: string }).message;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+function expectNoSecret(error: unknown): Error {
+  expect(error).toBeInstanceOf(Error);
+  const err = error as Error;
   expect(err.message).not.toContain(SECRET);
   expect(err.cause).toBeUndefined();
   expect(String(err.cause)).not.toContain(SECRET);
@@ -86,51 +103,43 @@ describe("OpenAI provider error sanitization", () => {
           }),
         ),
       );
-      expect(err.retryable).toBe(retryable);
-      expect(err).toMatchObject({
-        message: `OpenAI moderation request failed with status ${status}`,
-        status,
-      });
+      expect(isNonRetryableError(err)).toBe(!retryable);
+      expect(errorText(err)).toBe(
+        `OpenAI moderation request failed with status ${status}`,
+      );
     }
     const plain = expectNoSecret(
       await rejectModeration(new Error(`network down ${SECRET}`)),
     );
-    expect(plain.retryable).toBe(true);
-    expect(plain).toMatchObject({
-      message: "OpenAI moderation request failed",
-      status: undefined,
-    });
+    expect(isNonRetryableError(plain)).toBe(false);
+    expect(errorText(plain)).toBe("OpenAI moderation request failed");
   });
 
   it("sanitizes thrown strings and plain objects without leaking cause or detail", async () => {
-    for (const [label, thrown, retryable, message, status] of [
+    for (const [label, thrown, retryable, message] of [
       [
         "thrown string",
         `fetch exploded ${SECRET}`,
         true,
         "OpenAI moderation request failed",
-        undefined,
       ],
       [
         "plain object 401",
         { status: 401, message: SECRET, cause: new Error(SECRET) },
         false,
         "OpenAI moderation request failed with status 401",
-        401,
       ],
       [
         "plain object 429",
         { status: 429, code: "rate_limit", detail: SECRET },
         true,
         "OpenAI moderation request failed with status 429",
-        429,
       ],
       [
         "plain object without status",
         { message: SECRET, nested: { cause: SECRET } },
         true,
         "OpenAI moderation request failed",
-        undefined,
       ],
       [
         "spoofed ProviderError",
@@ -142,13 +151,11 @@ describe("OpenAI provider error sanitization", () => {
         }),
         false,
         "OpenAI moderation request failed with status 400",
-        400,
       ],
     ] as const) {
       const err = expectNoSecret(await rejectModeration(thrown));
-      expect(err.retryable, label).toBe(retryable);
-      expect(err.message, label).toBe(message);
-      expect(err.status, label).toBe(status);
+      expect(isNonRetryableError(err), label).toBe(!retryable);
+      expect(errorText(err), label).toBe(message);
     }
   });
 
@@ -156,8 +163,10 @@ describe("OpenAI provider error sanitization", () => {
     const error = expectNoSecret(
       await rejectModeration({ status: 503, message: SECRET }),
     );
-    expect(error.retryable).toBe(true);
-    expect(error.status).toBe(503);
+    expect(isNonRetryableError(error)).toBe(false);
+    expect(error.message).toBe(
+      "OpenAI moderation request failed with status 503",
+    );
     expect(openaiMock.create).toHaveBeenCalledTimes(1);
   });
 
@@ -169,8 +178,7 @@ describe("OpenAI provider error sanitization", () => {
         }),
       ),
     );
-    expect(error.retryable).toBe(true);
-    expect(error.status).toBeUndefined();
+    expect(isNonRetryableError(error)).toBe(false);
     expect(error.message).toContain("timed out");
   });
 });

@@ -54,7 +54,6 @@ import type * as comms_service_chatMessages from "../comms/service/chatMessages.
 import type * as comms_service_chatSystem from "../comms/service/chatSystem.js";
 import type * as comms_service_presence from "../comms/service/presence.js";
 import type * as constants from "../constants.js";
-import type * as content_moderation from "../content/moderation.js";
 import type * as content_moderationQueue from "../content/moderationQueue.js";
 import type * as content_service from "../content/service.js";
 import type * as content_service_limits from "../content/service/limits.js";
@@ -190,7 +189,6 @@ declare const fullApi: ApiFromModules<{
   "comms/service/chatSystem": typeof comms_service_chatSystem;
   "comms/service/presence": typeof comms_service_presence;
   constants: typeof constants;
-  "content/moderation": typeof content_moderation;
   "content/moderationQueue": typeof content_moderationQueue;
   "content/service": typeof content_service;
   "content/service/limits": typeof content_service_limits;

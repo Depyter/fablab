@@ -32,7 +32,6 @@ import {
   getFileRecordById,
 } from "../../filesGateway/service";
 import {
-  assertFileModerationStatus,
   assertFileModerationTransition,
   assertModerationStatus,
   assertModerationTransition,
@@ -434,7 +433,6 @@ export async function applyModerationTargetState(
   if (targetType === "fileRecord") {
     const id = ctx.db.normalizeId("fileRecords", targetId);
     if (!id) return false;
-    assertFileModerationStatus(patch.moderationStatus);
     const record = await getFileRecordById(ctx, id);
     if (
       !record ||

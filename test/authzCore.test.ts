@@ -30,8 +30,8 @@ import {
   POLICY_ACTIONS,
   type Relationship,
 } from "../shared/policy";
+import { storeBlob } from "./fixtures";
 import { setupUsers, type TestActor, type TestSetup } from "./helper";
-import { withEnv } from "./testEnv";
 
 type OId = Id<"organizations">;
 const ROLES: ReadonlyArray<OrgRole | null> = [null, ...ORG_ROLES];
@@ -398,11 +398,24 @@ const updProf = (a: TestActor | TestSetup["t"], oId?: OId) =>
     api.identity.profiles.updateMyProfile,
     oId ? { organizationId: oId } : {},
   );
-const valText = (a: TestActor | TestSetup["t"], texts: string[], oId?: OId) =>
-  a.action(api.content.moderation.validateTextContent, {
+const PNG_BYTES = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0,
+]);
+const trackAction = async (
+  ctx: TestSetup,
+  a: TestActor | TestSetup["t"],
+  name: string,
+  oId?: OId,
+) => {
+  const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
+  return await a.action(api.filesGateway.files.trackUpload, {
     ...(oId ? { organizationId: oId } : {}),
-    texts,
+    upload: storageId,
+    originalName: `${name}.png`,
+    type: "image/png",
+    size: PNG_BYTES.byteLength,
   });
+};
 const getOrg = (a: TestActor, oId: OId) =>
   a.query(api.identity.organizations.getOrganization, { organizationId: oId });
 const makeOrg = async (ctx: TestSetup, name: string, slug: string) =>
@@ -480,7 +493,9 @@ describe("convex-test authz wrappers populate enriched actor fields", () => {
       /Unauthenticated/,
     );
     await expect(updProf(ctx.t)).rejects.toThrow(/Unauthenticated/);
-    await expect(valText(ctx.t, ["hello"])).rejects.toThrow(/Unauthenticated/);
+    await expect(trackAction(ctx, ctx.t, "unauth")).rejects.toThrow(
+      /Unauthenticated/,
+    );
 
     await ctx.t.run((c) =>
       c.db.patch("userProfile", ctx.aeraId, { accountStatus: "suspended" }),
@@ -490,7 +505,7 @@ describe("convex-test authz wrappers populate enriched actor fields", () => {
     );
     await expect(getProf(ctx.tAera)).rejects.toThrow(/Account suspended/);
     await expect(updProf(ctx.tAera)).rejects.toThrow(/Account suspended/);
-    await expect(valText(ctx.tAera, ["hello"])).rejects.toThrow(
+    await expect(trackAction(ctx, ctx.tAera, "susp")).rejects.toThrow(
       /Account suspended/,
     );
 
@@ -509,23 +524,26 @@ describe("convex-test authz wrappers populate enriched actor fields", () => {
 
 describe("convex-test authz wrapper parity", () => {
   const expectAllReject = async (
+    ctx: TestSetup,
     actor: TestActor,
     orgId: OId,
     pat: RegExp,
-    text = "hello",
+    name = "reject",
   ) => {
     await expect(getProf(actor, orgId)).rejects.toThrow(pat);
     await expect(updProf(actor, orgId)).rejects.toThrow(pat);
-    await expect(valText(actor, [text], orgId)).rejects.toThrow(pat);
+    await expect(trackAction(ctx, actor, name, orgId)).rejects.toThrow(pat);
   };
 
-  const expectTextOk = (actor: TestActor, text: string, orgId?: OId) =>
-    withEnv({ ALLOW_UNMODERATED_TEXT: "true" }, () =>
-      expect(valText(actor, [text], orgId)).resolves.toEqual({
-        flagged: false,
-        categories: "",
-      }),
-    );
+  const expectActionOk = (
+    ctx: TestSetup,
+    actor: TestActor,
+    name: string,
+    orgId?: OId,
+  ) =>
+    expect(trackAction(ctx, actor, name, orgId)).resolves.toMatchObject({
+      fileId: expect.any(String),
+    });
 
   test("query/mutation/action share org and membership resolution semantics", async () => {
     const ctx = await setupUsers();
@@ -537,11 +555,13 @@ describe("convex-test authz wrapper parity", () => {
     );
 
     await expectAllReject(
+      ctx,
       ctx.tHarley,
       activeOrg,
       /Not a member of this organization/,
     );
     await expectAllReject(
+      ctx,
       ctx.tAera,
       activeOrg,
       /Not a member of this organization/,
@@ -563,12 +583,12 @@ describe("convex-test authz wrapper parity", () => {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
 
-    await expectAllReject(ctx.tHarley, archOrg, /Organization archived/);
-    await expectAllReject(ctx.tHarley, suspOrg, /Account suspended/);
+    await expectAllReject(ctx, ctx.tHarley, archOrg, /Organization archived/);
+    await expectAllReject(ctx, ctx.tHarley, suspOrg, /Account suspended/);
 
-    for (const [orgArg, text] of [
-      [undefined, "default org parity"],
-      [activeOrg, "explicit org parity"],
+    for (const [orgArg, label] of [
+      [undefined, "default-org-parity"],
+      [activeOrg, "explicit-org-parity"],
     ] as const) {
       const profile = await getProf(ctx.tHarley, orgArg);
       expect(profile.organization?._id).toBe(activeOrg);
@@ -578,7 +598,7 @@ describe("convex-test authz wrapper parity", () => {
           orgRole: "member",
         });
       await expect(updProf(ctx.tHarley, orgArg)).resolves.toBeNull();
-      await expectTextOk(ctx.tHarley, text, orgArg);
+      await expectActionOk(ctx, ctx.tHarley, label, orgArg);
     }
   });
 
@@ -587,7 +607,7 @@ describe("convex-test authz wrapper parity", () => {
     const org = await makeOrg(ctx, "Parity Ban", "parity-ban");
     const fixedNow = Date.now() + 3_600_000;
 
-    await expect(valText(ctx.t, ["anon"], org)).rejects.toThrow(
+    await expect(trackAction(ctx, ctx.t, "anon", org)).rejects.toThrow(
       /Unauthenticated call/,
     );
 
@@ -606,16 +626,16 @@ describe("convex-test authz wrapper parity", () => {
       await expect(updProf(ctx.tMaker, org)).rejects.toThrow(
         /Account suspended/,
       );
-      await expect(valText(ctx.tMaker, ["still banned"], org)).rejects.toThrow(
-        /Account suspended/,
-      );
+      await expect(
+        trackAction(ctx, ctx.tMaker, "still-banned", org),
+      ).rejects.toThrow(/Account suspended/);
 
       nowSpy.mockReturnValue(fixedNow);
       await expect(getOrg(ctx.tMaker, org)).resolves.toMatchObject({
         _id: org,
       });
       await expect(updProf(ctx.tMaker, org)).resolves.toBeNull();
-      await expectTextOk(ctx.tMaker, "boundary lifted", org);
+      await expectActionOk(ctx, ctx.tMaker, "boundary-lifted", org);
     } finally {
       nowSpy.mockRestore();
     }
@@ -629,7 +649,7 @@ describe("convex-test authz wrapper parity", () => {
         banExpiresAt: Date.now() - 1_000,
       }),
     );
-    await expectTextOk(expCtx.tMaker, "expired ban lifted", expOrg);
+    await expectActionOk(expCtx, expCtx.tMaker, "expired-ban-lifted", expOrg);
   });
 
   test("wrapper rate limits run after actor/org resolution (invalid org does not consume quota)", async () => {

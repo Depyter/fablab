@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { moderateTextItems } from "../convex/content/moderation";
 import { normalizeModerationTexts } from "../convex/content/moderationQueue";
 import { loadModerationTargetState } from "../convex/content/service/moderationTargets";
+import { moderateInputs } from "../convex/lib/providers/openai";
 import {
   auditActions,
   createEventType,
@@ -1776,26 +1776,11 @@ describe("Phase 7 queued server-side text moderation", () => {
         [undefined, ["alpha"], /incomplete|non-array/],
       ] as const) {
         openaiMock.create.mockResolvedValueOnce(response);
-        await expect(moderateTextItems([...texts])).rejects.toThrow(pat);
-      }
-
-      for (const response of [
-        { results: [] },
-        { results: [{ flagged: false, categories: {} }] },
-        {
-          results: [
-            { flagged: false, categories: {} },
-            { flagged: "no", categories: {} },
-          ],
-        },
-      ]) {
-        openaiMock.create.mockResolvedValueOnce(response);
         await expect(
-          ctx.tHarley.action(api.content.moderation.validateTextContent, {
-            organizationId: org,
-            texts: ["hello", "world"],
-          }),
-        ).rejects.toThrow(/Text moderation is unavailable/);
+          moderateInputs(
+            texts.map((text) => ({ type: "text" as const, text })),
+          ),
+        ).rejects.toThrow(pat);
       }
 
       const resId = await makeRes(ctx, org, {
