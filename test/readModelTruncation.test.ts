@@ -217,7 +217,7 @@ describe("read-model truncation contracts", () => {
       }
     });
     const frame = (organizationId: OrgId) =>
-      ctx.tMaker.query(api.calendar.booking.getCalendarFrame, {
+      ctx.tMaker.query(api.calendar.queries.getCalendarFrame, {
         organizationId,
       });
     const typesFrame = await frame(typesOrg);
@@ -298,7 +298,7 @@ describe("read-model truncation contracts", () => {
       ["resources", 1_000],
     ] as const) {
       const res = await ctx.tMaker.query(
-        api.calendar.booking.getCalendarBookings,
+        api.calendar.queries.getCalendarBookings,
         {
           organizationId: bookingsOrg,
           startTime: bookingStart - HOUR_MS,

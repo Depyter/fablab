@@ -662,10 +662,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.calendar.booking.getCalendarFrame",
+    ref: "api.calendar.queries.getCalendarFrame",
     access: "member",
     expiredBanAllowed: true,
-    call: (a, fx) => a.query(api.calendar.booking.getCalendarFrame, orgArg(fx)),
+    call: (a, fx) => a.query(api.calendar.queries.getCalendarFrame, orgArg(fx)),
     assertAllowed: (r) => {
       expect(r).toMatchObject({
         services: expect.any(Array),

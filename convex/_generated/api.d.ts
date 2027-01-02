@@ -35,8 +35,8 @@ import type * as bookings_service_resourceCapacity from "../bookings/service/res
 import type * as bookings_service_resourceCoverage from "../bookings/service/resourceCoverage.js";
 import type * as bookings_service_servicePricing from "../bookings/service/servicePricing.js";
 import type * as bookings_service_workflow from "../bookings/service/workflow.js";
-import type * as calendar_booking from "../calendar/booking.js";
-import type * as calendar_service_booking from "../calendar/service/booking.js";
+import type * as calendar_helpers from "../calendar/helpers.js";
+import type * as calendar_queries from "../calendar/queries.js";
 import type * as catalog_materials from "../catalog/materials.js";
 import type * as catalog_priceBooks from "../catalog/priceBooks.js";
 import type * as catalog_resources from "../catalog/resources.js";
@@ -170,8 +170,8 @@ declare const fullApi: ApiFromModules<{
   "bookings/service/resourceCoverage": typeof bookings_service_resourceCoverage;
   "bookings/service/servicePricing": typeof bookings_service_servicePricing;
   "bookings/service/workflow": typeof bookings_service_workflow;
-  "calendar/booking": typeof calendar_booking;
-  "calendar/service/booking": typeof calendar_service_booking;
+  "calendar/helpers": typeof calendar_helpers;
+  "calendar/queries": typeof calendar_queries;
   "catalog/materials": typeof catalog_materials;
   "catalog/priceBooks": typeof catalog_priceBooks;
   "catalog/resources": typeof catalog_resources;

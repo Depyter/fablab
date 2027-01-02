@@ -114,7 +114,7 @@ const calBookings = (
   endTime: number,
   tab: "services" | "resources",
 ) =>
-  actor.query(api.calendar.booking.getCalendarBookings, {
+  actor.query(api.calendar.queries.getCalendarBookings, {
     organizationId,
     startTime,
     endTime,
@@ -299,7 +299,7 @@ describe("read-model adversarial contracts", () => {
     });
 
     const frame = await ctx.tMaker.query(
-      api.calendar.booking.getCalendarFrame,
+      api.calendar.queries.getCalendarFrame,
       { organizationId: org },
     );
     expect(frame.services).toHaveLength(1);

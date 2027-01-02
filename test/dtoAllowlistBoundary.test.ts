@@ -428,7 +428,7 @@ describe("strict allowlist DTO boundary", () => {
     for (const tab of ["services", "resources"] as const) {
       for (const actor of [ctx.tMaker, ctx.tHarley]) {
         const cal = await actor.query(
-          api.calendar.booking.getCalendarBookings,
+          api.calendar.queries.getCalendarBookings,
           { ...range, tab },
         );
         expectDto(cal, CAL_ENV_KEYS, [], { truncated: false });

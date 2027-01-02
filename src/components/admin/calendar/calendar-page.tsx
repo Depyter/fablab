@@ -59,7 +59,7 @@ const VIEW_CHOICES = [
 type CalendarView = (typeof VIEW_CHOICES)[number]["value"];
 
 type CalendarItem = FunctionReturnType<
-  typeof api.calendar.booking.getCalendarBookings
+  typeof api.calendar.queries.getCalendarBookings
 >["items"][number];
 
 const DEFAULT_START_HOUR = 8;
@@ -347,7 +347,7 @@ export function AdminCalendarPage() {
   const [view, setView] = useState<CalendarView>("week");
 
   const frameQuery = useQuery(
-    convexQuery(api.calendar.booking.getCalendarFrame, {}),
+    convexQuery(api.calendar.queries.getCalendarFrame, {}),
   );
   const frameTimeZone = frameQuery.data?.timeZone;
 
@@ -361,7 +361,7 @@ export function AdminCalendarPage() {
   );
 
   const bookingsQuery = useQuery(
-    convexQuery(api.calendar.booking.getCalendarBookings, {
+    convexQuery(api.calendar.queries.getCalendarBookings, {
       startTime,
       endTime,
       tab,

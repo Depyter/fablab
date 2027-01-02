@@ -1369,7 +1369,7 @@ describe("Phase 7 queued server-side text moderation", () => {
           status: "all",
         });
       const calFrame = (a: TestActor) =>
-        a.query(api.calendar.booking.getCalendarFrame, { organizationId: org });
+        a.query(api.calendar.queries.getCalendarFrame, { organizationId: org });
       const expectMemberHidden = async () => {
         expect(await listEv(ctx.tHarley, org)).toEqual([]);
         await expect(getEv(ctx.tHarley, org, evId)).rejects.toThrow(
@@ -1507,13 +1507,13 @@ describe("Phase 7 queued server-side text moderation", () => {
       };
       for (const tab of ["services", "resources"] as const) {
         expect(
-          await ctx.tHarley.query(api.calendar.booking.getCalendarBookings, {
+          await ctx.tHarley.query(api.calendar.queries.getCalendarBookings, {
             ...calendarRange,
             tab,
           }),
         ).toEqual({ items: [], truncated: false });
         const staffRes = await ctx.tMaker.query(
-          api.calendar.booking.getCalendarBookings,
+          api.calendar.queries.getCalendarBookings,
           { ...calendarRange, tab },
         );
         expect(staffRes.truncated).toBe(false);

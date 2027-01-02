@@ -22,7 +22,7 @@ import { enableUnmoderatedTextForTests } from "./testEnv";
 enableUnmoderatedTextForTests();
 
 const getFrame = (actor: TestActor, organizationId: Id<"organizations">) =>
-  actor.query(api.calendar.booking.getCalendarFrame, { organizationId });
+  actor.query(api.calendar.queries.getCalendarFrame, { organizationId });
 
 async function calQuery(
   actor: TestActor,
@@ -31,7 +31,7 @@ async function calQuery(
   endTime: number,
   tab: "services" | "resources",
 ) {
-  const res = await actor.query(api.calendar.booking.getCalendarBookings, {
+  const res = await actor.query(api.calendar.queries.getCalendarBookings, {
     organizationId,
     startTime,
     endTime,

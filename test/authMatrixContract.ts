@@ -354,8 +354,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "Org-scoped requireStaffTier policy gate (owner/admin/staff or platform.admin org member); returns allowlisted booking audit rows for one org booking, newest 100.",
   ],
   [
-    "api.calendar.booking.getCalendarBookings",
-    "calendar.booking",
+    "api.calendar.queries.getCalendarBookings",
+    "calendar.queries",
     "getCalendarBookings",
     "authzQuery",
     "member",
@@ -364,8 +364,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "org.read: any active member; staff tier sees all org bookings, members see own/redacted resource slots.",
   ],
   [
-    "api.calendar.booking.getCalendarFrame",
-    "calendar.booking",
+    "api.calendar.queries.getCalendarFrame",
+    "calendar.queries",
     "getCalendarFrame",
     "authzQuery",
     "member",

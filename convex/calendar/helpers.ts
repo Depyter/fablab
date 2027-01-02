@@ -1,50 +1,58 @@
-// Calendar read model: projects the calendar frame (visible services + staff
-// resource metadata) and calendar items (services tab bookings/available
-// placeholders, resources tab lines/placeholders with redacted non-owner slots).
-// All reads route through owning service barrels (no direct table access);
-// bounded scans surface honest `truncated` envelopes and every item is a strict
-// 9-key allowlisted DTO.
 import { ConvexError } from "convex/values";
-import type { OrgRole } from "../../../shared/policy";
-import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { QueryCtx } from "../../_generated/server";
+import type { OrgRole } from "../../shared/policy";
+import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../shared/primitives";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
 import {
   getBookingById,
   listBookingDocsByOccurrence,
   listBookingLineDocsByBooking,
   listBookingLineDocsByOrgWindow,
-} from "../../bookings/service";
+} from "../bookings/service";
 import {
   listPriceBookRowsPage,
   listResourceDocsWindow,
-} from "../../catalog/service";
+} from "../catalog/service";
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,
   getOccurrenceById,
   listEventTypeDocsForOrgByStatus,
   listOccurrenceDocsByOrgWindow,
-} from "../../events/service";
-import { getProfileDisplayName } from "../../identity/service";
-import { compareByCreationAsc, compareStrings } from "../../lib/invariants";
-import { isModerationVisible } from "../../lib/moderationState";
+} from "../events/service";
+import { getProfileDisplayName } from "../identity/service";
+import { compareByCreationAsc, compareStrings } from "../lib/invariants";
+import { isModerationVisible } from "../lib/moderationState";
 
 const MAX_RANGE_MS = 366 * MS_PER_DAY;
+
 const LOOKBACK_MS = MAX_WINDOW_DURATION_MS;
+
 const MAX_CANDIDATE_ROWS = 1_000;
+
 const MAX_BOOKING_LINES = 500;
+
 const MAX_FRAME_SERVICES = 500;
+
 const MAX_FRAME_RESOURCES = 500;
+
 const MAX_FRAME_PRICE_BOOK_ROWS = 500;
+
 type ReadCtx = Pick<QueryCtx, "db">;
+
 type TruncationState = { truncated: boolean };
+
 export type CalendarTab = "services" | "resources";
+
 export type CalendarFrameRole = OrgRole | null;
+
 export type CalendarServiceCategoryType = "WORKSHOP" | "FABRICATION";
+
 export type CalendarFrameServiceStatus = "Available" | "Unavailable";
+
 export type CalendarFrameResourceStatus =
   "Available" | "Unavailable" | "Under Maintenance";
+
 export type CalendarFrameServiceDto = {
   _id: Id<"eventTypes">;
   name: string;
@@ -52,6 +60,7 @@ export type CalendarFrameServiceDto = {
   status: CalendarFrameServiceStatus;
   serviceCategoryType: CalendarServiceCategoryType;
 };
+
 export type CalendarFrameResourceDto = {
   _id: Id<"catalogResources">;
   name: string;
@@ -59,6 +68,7 @@ export type CalendarFrameResourceDto = {
   description: string;
   status: CalendarFrameResourceStatus;
 };
+
 export type CalendarFrameDto = {
   role: CalendarFrameRole;
   timeZone: string;
@@ -66,6 +76,7 @@ export type CalendarFrameDto = {
   resources: CalendarFrameResourceDto[];
   truncated: boolean;
 };
+
 export type CalendarBookingItemDto = {
   _id: string;
   startTime: number;
@@ -77,16 +88,19 @@ export type CalendarBookingItemDto = {
   serviceId: Id<"eventTypes"> | null;
   resourceId: Id<"catalogResources"> | null;
 };
+
 export type CalendarBookingsResult = {
   items: CalendarBookingItemDto[];
   truncated: boolean;
 };
+
 export type GetCalendarFrameArgs = {
   organizationId: Id<"organizations">;
   organizationTimeZone: string;
   viewerOrgRole: OrgRole | null;
   viewerIsStaff: boolean;
 };
+
 export type GetCalendarBookingsArgs = {
   organizationId: Id<"organizations">;
   viewerProfileId: Id<"userProfile">;
@@ -95,6 +109,7 @@ export type GetCalendarBookingsArgs = {
   endTime: number;
   tab: CalendarTab;
 };
+
 function isMemberVisibleEventType(
   eventType: Doc<"eventTypes"> | null,
 ): boolean {
@@ -105,9 +120,11 @@ function isMemberVisibleEventType(
     isModerationVisible(eventType.moderationStatus)
   );
 }
+
 function isMemberVisibleBooking(booking: Doc<"bookings">): boolean {
   return isModerationVisible(booking.moderationStatus);
 }
+
 // Pre-filter ineligible bookings before inserting into the bounded candidate
 // map so scanned invisible rows cannot trip the cap.
 function isServiceTabCandidateEligible(
@@ -124,6 +141,7 @@ function isServiceTabCandidateEligible(
     isMemberVisibleBooking(booking)
   );
 }
+
 function compareNameThenCreation(
   a: { name: string; _creationTime: number; _id: string },
   b: { name: string; _creationTime: number; _id: string },
@@ -133,12 +151,14 @@ function compareNameThenCreation(
     compareByCreationAsc(a, b)
   );
 }
+
 function compareCalendarItems(
   a: CalendarBookingItemDto,
   b: CalendarBookingItemDto,
 ): number {
   return a.startTime - b.startTime || compareStrings(a._id, b._id);
 }
+
 function assertCalendarRange(startTime: number, endTime: number): void {
   if (!Number.isSafeInteger(startTime) || !Number.isSafeInteger(endTime)) {
     throw new ConvexError(
@@ -152,6 +172,7 @@ function assertCalendarRange(startTime: number, endTime: number): void {
     throw new ConvexError("Calendar range must not exceed 366 days");
   }
 }
+
 function resourceStatusLabel(
   status: Doc<"catalogResources">["status"],
 ): CalendarFrameResourceStatus {
@@ -159,19 +180,23 @@ function resourceStatusLabel(
   if (status === "unavailable") return "Unavailable";
   return "Under Maintenance";
 }
+
 function serviceAvailabilityLabel(
   availability: Doc<"eventTypes">["availability"],
 ): CalendarFrameServiceStatus {
   return availability === "unavailable" ? "Unavailable" : "Available";
 }
+
 function availableSlotLabel(remaining: number): string {
   if (remaining <= 0) return "Full";
   return `${remaining} slot${remaining === 1 ? "" : "s"} available`;
 }
+
 type PriceBookCategoryCacheEntry = {
   kind: CalendarServiceCategoryType | null;
   truncated: boolean;
 };
+
 function pushCalendarItem(
   items: CalendarBookingItemDto[],
   item: CalendarBookingItemDto,
@@ -184,6 +209,7 @@ function pushCalendarItem(
   items.push(item);
   return true;
 }
+
 async function serviceCategoryTypeFor(
   ctx: ReadCtx,
   cache: Map<Id<"priceBooks">, PriceBookCategoryCacheEntry>,
@@ -212,6 +238,7 @@ async function serviceCategoryTypeFor(
   if (entry.truncated) priceBookTruncation.truncated = true;
   return entry.kind === "FABRICATION" ? "FABRICATION" : "WORKSHOP";
 }
+
 type CalendarCaches = {
   bookings: Map<Id<"bookings">, Doc<"bookings"> | null>;
   occurrences: Map<Id<"occurrences">, Doc<"occurrences"> | null>;
@@ -219,6 +246,7 @@ type CalendarCaches = {
   profiles: Map<Id<"userProfile">, string>;
   linesByBooking: Map<Id<"bookings">, Doc<"bookingLines">[]>;
 };
+
 function createCalendarCaches(): CalendarCaches {
   return {
     bookings: new Map(),
@@ -228,6 +256,7 @@ function createCalendarCaches(): CalendarCaches {
     linesByBooking: new Map(),
   };
 }
+
 async function cachedLookup<TKey, TValue>(
   cache: Map<TKey, TValue>,
   key: TKey,
@@ -239,10 +268,12 @@ async function cachedLookup<TKey, TValue>(
   cache.set(key, value);
   return value;
 }
+
 type ServiceCalendarCandidate = {
   booking: Doc<"bookings">;
   occurrence: Doc<"occurrences"> | null;
 };
+
 async function pushAvailableWorkshopPlaceholders(
   ctx: ReadCtx,
   args: {
@@ -309,6 +340,7 @@ async function pushAvailableWorkshopPlaceholders(
     }
   }
 }
+
 async function loadServiceCalendarBookings(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
@@ -496,12 +528,14 @@ async function loadServiceCalendarBookings(
   items.sort(compareCalendarItems);
   return { items, truncated: truncationState.truncated };
 }
+
 type ResourceCalendarCandidate = {
   line: Doc<"bookingLines">;
   booking: Doc<"bookings">;
   serviceId: Id<"eventTypes">;
   resourceId: Id<"catalogResources">;
 };
+
 async function loadResourceCalendarBookings(
   ctx: ReadCtx,
   organizationId: Id<"organizations">,
@@ -642,6 +676,7 @@ async function loadResourceCalendarBookings(
   items.sort(compareCalendarItems);
   return { items, truncated: truncationState.truncated };
 }
+
 export async function getCalendarFrameForViewer(
   ctx: ReadCtx,
   args: GetCalendarFrameArgs,
@@ -707,6 +742,7 @@ export async function getCalendarFrameForViewer(
     truncated,
   };
 }
+
 export async function getCalendarBookingsForViewer(
   ctx: ReadCtx,
   args: GetCalendarBookingsArgs,

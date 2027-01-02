@@ -13,7 +13,7 @@ export const Route = createFileRoute("/admin/calendar")({
     try {
       const frame = await prefetchStatic(
         context,
-        api.calendar.booking.getCalendarFrame,
+        api.calendar.queries.getCalendarFrame,
         {},
       );
       timeZone = frame.timeZone;
@@ -22,7 +22,7 @@ export const Route = createFileRoute("/admin/calendar")({
     }
     const { startTime, endTime } = weekRange(new Date(), timeZone);
     await Promise.allSettled([
-      prefetchStatic(context, api.calendar.booking.getCalendarBookings, {
+      prefetchStatic(context, api.calendar.queries.getCalendarBookings, {
         startTime,
         endTime,
         tab: "services",

@@ -1,6 +1,3 @@
-// Calendar read model over bookings/events/catalog tables. Thin endpoints:
-// authz + args validators; all table access, caching, bounded scans, and
-// allowlisted DTO projection live in service/booking.ts.
 import { v } from "convex/values";
 import {
   actorIsStaffTier,
@@ -11,22 +8,7 @@ import {
 import {
   getCalendarBookingsForViewer,
   getCalendarFrameForViewer,
-} from "./service/booking";
-
-export type {
-  CalendarBookingItemDto,
-  CalendarBookingsResult,
-  CalendarFrameDto,
-  CalendarFrameResourceDto,
-  CalendarFrameResourceStatus,
-  CalendarFrameRole,
-  CalendarFrameServiceDto,
-  CalendarFrameServiceStatus,
-  CalendarServiceCategoryType,
-  CalendarTab,
-  GetCalendarBookingsArgs,
-  GetCalendarFrameArgs,
-} from "./service/booking";
+} from "./helpers";
 
 export const getCalendarFrame = authzQuery({
   args: {},
