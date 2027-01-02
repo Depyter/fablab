@@ -4,7 +4,6 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internalMutation } from "../_generated/server";
 import {
-  getBookingById,
   listBookingDocsByOccurrence,
   transitionBooking,
 } from "../bookings/service";
@@ -121,30 +120,17 @@ export const onOccurrenceRescheduled = internalMutation({
   args: {
     organizationId: v.id("organizations"),
     occurrenceId: v.id("occurrences"),
-    eventTypeId: v.id("eventTypes"),
     actorProfileId: v.id("userProfile"),
     startsAt: v.number(),
     endsAt: v.number(),
     previousStartsAt: v.number(),
     previousEndsAt: v.number(),
-    capacity: v.number(),
     changed: v.array(v.string()),
     token: v.string(),
   },
   handler: async (ctx, args) => {
     const organization = await getOrganizationById(ctx, args.organizationId);
     if (organization?.status !== "active") return;
-    const payload = {
-      occurrenceId: args.occurrenceId,
-      eventTypeId: args.eventTypeId,
-      startsAt: args.startsAt,
-      endsAt: args.endsAt,
-      previousStartsAt: args.previousStartsAt,
-      previousEndsAt: args.previousEndsAt,
-      capacity: args.capacity,
-      changed: args.changed,
-      actorProfileId: args.actorProfileId,
-    };
     const occurrence = await getOccurrenceById(ctx, {
       organizationId: args.organizationId,
       occurrenceId: args.occurrenceId,
@@ -154,14 +140,24 @@ export const onOccurrenceRescheduled = internalMutation({
       organizationId: args.organizationId,
       eventId: args.token,
       eventType: "occurrence.rescheduled",
-      payload,
+      payload: {
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
+        startsAt: args.startsAt,
+        endsAt: args.endsAt,
+        previousStartsAt: args.previousStartsAt,
+        previousEndsAt: args.previousEndsAt,
+        capacity: occurrence.capacity,
+        changed: args.changed,
+        actorProfileId: args.actorProfileId,
+      },
     });
-    const scheduleChanged =
-      args.startsAt !== args.previousStartsAt ||
-      args.endsAt !== args.previousEndsAt ||
-      args.changed.includes("startsAt") ||
-      args.changed.includes("endsAt");
-    if (!scheduleChanged) return;
+    if (
+      args.startsAt === args.previousStartsAt &&
+      args.endsAt === args.previousEndsAt
+    ) {
+      return;
+    }
     if (
       occurrence.status !== "scheduled" ||
       occurrence.startsAt !== args.startsAt ||
@@ -267,9 +263,8 @@ export const onOccurrenceCancelled = internalMutation({
   args: {
     organizationId: v.id("organizations"),
     occurrenceId: v.id("occurrences"),
-    eventTypeId: v.id("eventTypes"),
     actorProfileId: v.id("userProfile"),
-    notifyProfileIds: v.optional(v.array(v.id("userProfile"))),
+    notifyProfileIds: v.array(v.id("userProfile")),
     token: v.string(),
   },
   handler: async (ctx, args) => {
@@ -285,10 +280,10 @@ export const onOccurrenceCancelled = internalMutation({
       eventId: args.token,
       eventType: "occurrence.cancelled",
       payload: {
-        occurrenceId: args.occurrenceId,
-        eventTypeId: args.eventTypeId,
+        occurrenceId: occurrence._id,
+        eventTypeId: occurrence.eventTypeId,
         actorProfileId: args.actorProfileId,
-        ...(args.notifyProfileIds !== undefined
+        ...(args.notifyProfileIds.length > 0
           ? { notifyProfileIds: args.notifyProfileIds }
           : {}),
       },
@@ -310,26 +305,12 @@ export const onOccurrenceCancelled = internalMutation({
       Id<"bookings">,
       Doc<"bookings">["status"]
     >();
-    const activeLinkedBookings = linkedBookings.filter(
-      (booking) =>
-        booking.status !== "cancelled" && booking.status !== "rejected",
-    );
-    for (const booking of activeLinkedBookings) {
+    for (const booking of linkedBookings) {
       if (booking.status !== "pending" && booking.status !== "approved") {
         continue;
       }
-      const fresh = await getBookingById(ctx, {
-        bookingId: booking._id,
-        organizationId: occurrence.organizationId,
-      });
-      if (
-        !fresh ||
-        (fresh.status !== "pending" && fresh.status !== "approved")
-      ) {
-        continue;
-      }
       const transitioned = await transitionBooking(ctx, {
-        booking: fresh,
+        booking,
         to: "cancelled",
         actorKind,
         actorProfileId: args.actorProfileId,
@@ -352,18 +333,9 @@ export const onOccurrenceCancelled = internalMutation({
         recipientIds.add(booking.participantProfileId);
       }
     }
-    if (args.notifyProfileIds !== undefined) {
-      for (const profileId of args.notifyProfileIds) {
-        if (linkedParticipantIds.has(profileId)) continue;
+    for (const profileId of args.notifyProfileIds) {
+      if (!linkedParticipantIds.has(profileId)) {
         recipientIds.add(profileId);
-      }
-    } else {
-      const registrations = await seatHoldingRegistrations(ctx, occurrence);
-      for (const registration of registrations) {
-        if (linkedParticipantIds.has(registration.participantProfileId)) {
-          continue;
-        }
-        recipientIds.add(registration.participantProfileId);
       }
     }
     const eventType = await getEventTypeById(ctx, {

@@ -1156,13 +1156,11 @@ export async function updateOccurrence(
       {
         organizationId,
         occurrenceId: occurrence._id,
-        eventTypeId: occurrence.eventTypeId,
         actorProfileId: args.actorProfileId,
         startsAt: newStartsAt,
         endsAt: newEndsAt,
         previousStartsAt: occurrence.startsAt,
         previousEndsAt: occurrence.endsAt,
-        capacity: newCapacity,
         changed,
         token: String(auditId),
       },
@@ -1457,9 +1455,8 @@ export async function cancelOccurrenceRecord(
     {
       organizationId,
       occurrenceId: occurrence._id,
-      eventTypeId: occurrence.eventTypeId,
       actorProfileId: args.actorProfileId,
-      ...(notifyProfileIds.length > 0 ? { notifyProfileIds } : {}),
+      notifyProfileIds,
       token: `occurrence-cancelled:${occurrence._id}`,
     },
   );

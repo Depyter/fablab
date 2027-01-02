@@ -1296,13 +1296,11 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
       organizationId: orgId,
       occurrenceId,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
       startsAt: start + 5 * HOUR_MS,
       endsAt: start + 6 * HOUR_MS,
       previousStartsAt: start,
       previousEndsAt: start + HOUR_MS,
-      capacity: 10,
       changed: ["startsAt", "endsAt"],
       token: "stale-reschedule",
     });
@@ -1670,33 +1668,29 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await ctx.t.mutation(internal.events.effects.onOccurrenceCancelled, {
       organizationId: orgId,
       occurrenceId,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
+      notifyProfileIds: [],
       token: "not-cancelled-hook",
     });
     await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
       organizationId: otherOrg,
       occurrenceId,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
       startsAt: start,
       endsAt: end,
       previousStartsAt: start - HOUR_MS,
       previousEndsAt: start,
-      capacity: 10,
       changed: ["startsAt"],
       token: "missing-occurrence-hook",
     });
     await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
       organizationId: orgId,
       occurrenceId,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
       startsAt: start,
       endsAt: end,
       previousStartsAt: start,
       previousEndsAt: end,
-      capacity: 10,
       changed: ["capacity"],
       token: "capacity-only-hook",
     });
@@ -1748,13 +1742,11 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await ctx.t.mutation(internal.events.effects.onOccurrenceRescheduled, {
       organizationId: orgId,
       occurrenceId,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
       startsAt: start,
       endsAt: end,
       previousStartsAt: start - HOUR_MS,
       previousEndsAt: start,
-      capacity: 10,
       changed: ["startsAt"],
       token: "deferred-bulk-reschedule",
     });
@@ -1798,7 +1790,6 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     await ctx.t.mutation(internal.events.effects.onOccurrenceCancelled, {
       organizationId: orgId,
       occurrenceId: cancelledState,
-      eventTypeId: shop.flatTypeId,
       actorProfileId: ctx.makerId,
       notifyProfileIds: [shop.harleyId],
       token: "deferred-bulk-cancel",
