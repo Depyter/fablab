@@ -13,12 +13,14 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import {
-  assertEpochMs,
-  MAX_DATE_MS,
-  resolveScanLimit,
-} from "../../lib/invariants";
+import { getResendConfig } from "../../lib/config";
+import { assertEpochMs, resolveScanLimit } from "../../lib/invariants";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
+import {
+  cancelScheduledJob,
+  clampScheduledTimestamp,
+  resolveFutureScheduleTime,
+} from "../../lib/scheduling";
 import { truncateUtf16Safe } from "../../lib/text";
 import { sendNotificationEmail } from "../resend";
 import {
@@ -46,7 +48,8 @@ const DEFAULT_NOTIFICATION_FAILURE_RECENT_LIMIT = 5;
 const MAX_NOTIFICATION_STATUS_SCAN_ROWS = 2000;
 const DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT = 2000;
 const MAX_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
-const MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS = 5000;
+const AGGREGATE_CANCEL_PAGE_SIZE = 200;
+const AGGREGATE_CANCEL_MAX_SCAN_PAGES = 5;
 const MAX_CANCEL_REASON_LENGTH = 500;
 
 type PayloadValue = string | number | boolean;
@@ -64,20 +67,7 @@ export function assertCancelReason(reason: string): string {
   return trimmed;
 }
 
-export function clampScheduledTimestamp(value: number): number {
-  if (!Number.isFinite(value)) return MAX_DATE_MS;
-  return Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, Math.trunc(value)));
-}
-
-export function resolveFutureScheduleTime(
-  now: number,
-  timestamp: number,
-): number | null {
-  if (!Number.isFinite(now) || !Number.isFinite(timestamp)) return null;
-  if (now >= MAX_DATE_MS) return null;
-  const clamped = Math.min(MAX_DATE_MS, Math.trunc(timestamp));
-  return clamped > now ? clamped : null;
-}
+export { clampScheduledTimestamp, resolveFutureScheduleTime };
 
 function boundProviderError(message: string): string {
   return truncateUtf16Safe(message, MAX_ERROR_LENGTH);
@@ -87,10 +77,18 @@ function boundNullableError(error: string | null | undefined): string | null {
   return error == null ? null : boundProviderError(error);
 }
 
-function sanitizeFailure(error: unknown, fallback = "Delivery failed"): string {
+export function sanitizeFailure(
+  error: unknown,
+  fallback = "Delivery failed",
+): string {
+  const config = getResendConfig();
   return sanitizeProviderErrorMessage(error, {
     fallback,
     maxLength: MAX_ERROR_LENGTH,
+    extraSecrets: [config.apiKey, config.webhookSecret].filter(
+      (secret): secret is string =>
+        typeof secret === "string" && secret.length > 0,
+    ),
   });
 }
 
@@ -282,18 +280,6 @@ async function deadLetterNotification(
     ),
     scheduledFunctionId: undefined,
   });
-}
-
-async function cancelScheduledJob(
-  ctx: Pick<MutationCtx, "scheduler">,
-  jobId: Id<"_scheduled_functions"> | undefined,
-): Promise<void> {
-  if (!jobId) return;
-  try {
-    await ctx.scheduler.cancel(jobId);
-  } catch {
-    // Already fired, canceled, or self-canceled; row status gates delivery.
-  }
 }
 
 async function scheduleNotificationJob(
@@ -659,6 +645,107 @@ type AggregateArg = {
   aggregateId: string;
 };
 
+async function cancelNotificationRows(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  rows: ReadonlyArray<Doc<"notifications">>,
+  reason: string,
+  organizationId: Id<"organizations">,
+  aggregateId: string,
+): Promise<number> {
+  for (const row of rows) {
+    await ctx.db.patch("notifications", row._id, {
+      status: "cancelled",
+      lastError: reason,
+      scheduledFunctionId: undefined,
+    });
+    await cancelScheduledJob(ctx, row.scheduledFunctionId);
+  }
+  if (rows.length > 0) {
+    await writeAudit(ctx, {
+      organizationId,
+      action: "notifications.cancelledForAggregate",
+      targetType: "notificationBatch",
+      targetId: aggregateId,
+      details: `cancelled=${rows.length} reason=${reason}`,
+    });
+  }
+  return rows.length;
+}
+
+async function processNotificationCancelPage(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  args: AggregateArg & { reason: string; cursor: string | null },
+): Promise<{ cancelled: number; nextCursor: string | null }> {
+  let cursor = args.cursor;
+  for (
+    let pageIndex = 0;
+    pageIndex < AGGREGATE_CANCEL_MAX_SCAN_PAGES;
+    pageIndex += 1
+  ) {
+    const page = await ctx.db
+      .query("notifications")
+      .withIndex("by_org_aggregate", (q) =>
+        q
+          .eq("organizationId", args.organizationId)
+          .eq("aggregateType", args.aggregateType)
+          .eq("aggregateId", args.aggregateId),
+      )
+      .paginate({ numItems: AGGREGATE_CANCEL_PAGE_SIZE, cursor });
+    const cancellable = page.page.filter((row) => row.status === "pending");
+    if (cancellable.length > 0) {
+      const cancelled = await cancelNotificationRows(
+        ctx,
+        cancellable,
+        args.reason,
+        args.organizationId,
+        args.aggregateId,
+      );
+      return {
+        cancelled,
+        nextCursor: page.isDone ? null : page.continueCursor,
+      };
+    }
+    if (page.isDone) return { cancelled: 0, nextCursor: null };
+    cursor = page.continueCursor;
+  }
+  return { cancelled: 0, nextCursor: cursor };
+}
+
+async function scheduleNotificationCancelContinuation(
+  ctx: Pick<MutationCtx, "scheduler">,
+  args: AggregateArg & { reason: string; cursor: string },
+): Promise<void> {
+  await ctx.scheduler.runAfter(
+    0,
+    internal.notify.queue.continueCancelNotificationsForAggregate,
+    args,
+  );
+}
+
+export async function continueCancelNotificationsForAggregate(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  args: AggregateArg & { reason: string; cursor: string },
+): Promise<number> {
+  const reason = assertCancelReason(args.reason);
+  const result = await processNotificationCancelPage(ctx, {
+    organizationId: args.organizationId,
+    aggregateType: args.aggregateType,
+    aggregateId: args.aggregateId,
+    reason,
+    cursor: args.cursor,
+  });
+  if (result.nextCursor !== null) {
+    await scheduleNotificationCancelContinuation(ctx, {
+      organizationId: args.organizationId,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reason,
+      cursor: result.nextCursor,
+    });
+  }
+  return result.cancelled;
+}
+
 export async function cancelNotificationsForAggregate(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: AggregateArg & { reason?: string },
@@ -667,41 +754,23 @@ export async function cancelNotificationsForAggregate(
   const reason = assertCancelReason(
     options?.reason ?? args.reason ?? "Aggregate cancelled",
   );
-  const cancellable: Array<Doc<"notifications">> = [];
-  for await (const row of ctx.db
-    .query("notifications")
-    .withIndex("by_org_aggregate", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )) {
-    if (row.status !== "pending") continue;
-    cancellable.push(row);
-    if (cancellable.length > MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS) {
-      throw new ConvexError(
-        `Too many notifications for aggregate cancellation (max ${MAX_UNBOUNDED_AGGREGATE_CANCEL_ROWS})`,
-      );
-    }
-  }
-  for (const row of cancellable) {
-    await ctx.db.patch("notifications", row._id, {
-      status: "cancelled",
-      lastError: reason,
-      scheduledFunctionId: undefined,
-    });
-    await cancelScheduledJob(ctx, row.scheduledFunctionId);
-  }
-  if (cancellable.length > 0) {
-    await writeAudit(ctx, {
+  const result = await processNotificationCancelPage(ctx, {
+    organizationId: args.organizationId,
+    aggregateType: args.aggregateType,
+    aggregateId: args.aggregateId,
+    reason,
+    cursor: null,
+  });
+  if (result.nextCursor !== null) {
+    await scheduleNotificationCancelContinuation(ctx, {
       organizationId: args.organizationId,
-      action: "notifications.cancelledForAggregate",
-      targetType: "notificationBatch",
-      targetId: args.aggregateId,
-      details: `cancelled=${cancellable.length} reason=${reason}`,
+      aggregateType: args.aggregateType,
+      aggregateId: args.aggregateId,
+      reason,
+      cursor: result.nextCursor,
     });
   }
-  return cancellable.length;
+  return result.cancelled;
 }
 
 function normalizeTemplateFilter(
@@ -758,24 +827,13 @@ export async function cancelPendingNotificationsForAggregate(
       );
     }
   }
-  for (const row of cancellable) {
-    await ctx.db.patch("notifications", row._id, {
-      status: "cancelled",
-      lastError: reason,
-      scheduledFunctionId: undefined,
-    });
-    await cancelScheduledJob(ctx, row.scheduledFunctionId);
-  }
-  if (cancellable.length > 0) {
-    await writeAudit(ctx, {
-      organizationId: args.organizationId,
-      action: "notifications.cancelledForAggregate",
-      targetType: "notificationBatch",
-      targetId: args.aggregateId,
-      details: `cancelled=${cancellable.length} reason=${reason}`,
-    });
-  }
-  return cancellable.length;
+  return await cancelNotificationRows(
+    ctx,
+    cancellable,
+    reason,
+    args.organizationId,
+    args.aggregateId,
+  );
 }
 
 export async function listNotificationsForOrg(

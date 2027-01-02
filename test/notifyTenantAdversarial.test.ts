@@ -12,6 +12,7 @@ import {
   fireReminder,
   formatReminderDispatchError,
   listRemindersForOrg,
+  sanitizeFailure,
   scheduleReminders,
   sendAnnouncementForOrg,
   sendScheduledNotification,
@@ -29,7 +30,13 @@ import {
   insertNotification,
   insertOrg,
 } from "./fixtures";
-import { setupUsers, type TestSetup, withFakeClock } from "./helper";
+import {
+  flushScheduledFunctions,
+  setupUsers,
+  type TestSetup,
+  withFakeClock,
+} from "./helper";
+import { withEnv } from "./testEnv";
 
 type NotifStatus = Doc<"notifications">["status"];
 type RemStatus = Doc<"reminders">["status"];
@@ -587,6 +594,62 @@ describe("notify tenant adversarial fixes", () => {
     expect(rows.every((r) => r.status === "pending")).toBe(true);
     expect(await aud(ctx)).toHaveLength(0);
   });
+
+  test("notification failure sanitizer redacts configured Resend secrets", async () => {
+    const apiKey = "re_custom_resend_key_marker_123456";
+    const webhookSecret = "resend_webhook_secret_marker_abcdef";
+    await withEnv(
+      { RESEND_API_KEY: apiKey, RESEND_WEBHOOK_SECRET: webhookSecret },
+      () => {
+        const message = sanitizeFailure(
+          new Error(`upstream echoed ${apiKey} and ${webhookSecret}`),
+        );
+        expect(message).not.toContain(apiKey);
+        expect(message).not.toContain(webhookSecret);
+        expect(message).toContain("[redacted]");
+      },
+    );
+  });
+
+  test("aggregate cancellation batches beyond 200 rows and >5000 notifications via scheduler continuations", async () => {
+    const ctx = await setupUsers();
+    const orgA = await insertOrg(
+      ctx,
+      "Batched Cancel Org",
+      "batched-cancel-org",
+    );
+    await rBatch(ctx, orgA, "agg-batched", "scheduled", "batched-rem", 250);
+    await nBatch(ctx, orgA, "agg-batched", "pending", "batched-notif", 5_001);
+    const firstBatch = await ctx.t.run((c) =>
+      cancelRemindersForAggregate(c, {
+        organizationId: orgA,
+        aggregateType: "booking",
+        aggregateId: "agg-batched",
+        reason: "Bulk cancelled",
+      }),
+    );
+    expect(firstBatch).toBe(200);
+    expect(
+      (await rAgg(ctx, orgA, "agg-batched")).filter(
+        (row) => row.status === "cancelled",
+      ),
+    ).toHaveLength(200);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await flushScheduledFunctions(ctx.t);
+      const pendingJobs = await ctx.t.run(async (c) =>
+        (await c.db.system.query("_scheduled_functions").collect()).some(
+          (job) => (job.state as { kind?: string }).kind === "pending",
+        ),
+      );
+      if (!pendingJobs) break;
+    }
+    const reminders = await rAgg(ctx, orgA, "agg-batched");
+    expect(reminders).toHaveLength(250);
+    expect(reminders.every((row) => row.status === "cancelled")).toBe(true);
+    const notifications = await nAgg(ctx, orgA, "agg-batched");
+    expect(notifications).toHaveLength(5_001);
+    expect(notifications.every((row) => row.status === "cancelled")).toBe(true);
+  }, 60_000);
 
   test("aggregate cancellation scans >100 reminders and notifications in one mutation", async () => {
     const ctx = await setupUsers();

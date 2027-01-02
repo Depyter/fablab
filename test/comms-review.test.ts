@@ -1194,6 +1194,15 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     expect(
       await ctx.t.action(internal.bookings.outbox.processDomainEvents, { now }),
     ).toMatchObject({ processed: 1, failed: 0 });
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await flushScheduledFunctions(ctx.t);
+      const pendingJobs = await ctx.t.run(async (c) =>
+        (await c.db.system.query("_scheduled_functions").collect()).some(
+          (job) => (job.state as { kind?: string }).kind === "pending",
+        ),
+      );
+      if (!pendingJobs) break;
+    }
     const after = await ctx.t.run(async (c) => ({
       reminders: await c.db
         .query("reminders")
@@ -1230,7 +1239,6 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     expect(
       cancelledNotifs.every((n) => n.lastError === "Aggregate cancelled"),
     ).toBe(true);
-    await flushScheduledFunctions(ctx.t);
   });
 });
 

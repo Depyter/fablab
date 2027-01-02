@@ -9,6 +9,7 @@ import {
 } from "../lib/authz";
 import {
   cancelNotificationsForAggregate,
+  continueCancelNotificationsForAggregate as continueCancelNotificationsForAggregateService,
   enqueueNotification,
   listMyNotificationsForOrg,
   listNotificationDeliveriesForOrg,
@@ -48,6 +49,18 @@ export const enqueueNotificationInternal = internalMutation({
     now: v.optional(v.number()),
   },
   handler: async (ctx, args) => await enqueueNotification(ctx, args),
+});
+
+export const continueCancelNotificationsForAggregate = internalMutation({
+  args: {
+    organizationId: v.id("organizations"),
+    aggregateType: v.string(),
+    aggregateId: v.string(),
+    reason: v.string(),
+    cursor: v.string(),
+  },
+  handler: async (ctx, args) =>
+    await continueCancelNotificationsForAggregateService(ctx, args),
 });
 
 export const sendScheduledNotification = internalMutation({
