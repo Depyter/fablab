@@ -393,6 +393,7 @@ async function prepareNotification(
   ctx: MutationCtx,
   notification: Doc<"notifications">,
   now: number,
+  options: { skipQuietCheck?: boolean } = {},
 ): Promise<DeliveryOutcome> {
   const evaluated = await evaluateNotificationDelivery(ctx, notification, now);
   if (evaluated.cancelReason !== null) {
@@ -452,54 +453,56 @@ async function prepareNotification(
     );
     return "deadLettered";
   }
-  let deferredTo: number;
-  try {
-    deferredTo = await quietDeferredAt(ctx, notification.organizationId, now);
-  } catch (error) {
-    await deadLetterNotification(
-      ctx,
-      notification,
-      notification.attempts + 1,
-      sanitizeFailure(error),
-      now,
-    );
-    return "deadLettered";
-  }
-  if (deferredTo > now) {
-    const deferredTarget = resolveFutureScheduleTime(now, deferredTo);
-    if (deferredTarget === null) {
+  if (!options.skipQuietCheck) {
+    let deferredTo: number;
+    try {
+      deferredTo = await quietDeferredAt(ctx, notification.organizationId, now);
+    } catch (error) {
       await deadLetterNotification(
         ctx,
         notification,
         notification.attempts + 1,
-        "Quiet-hours deferral exceeds maximum Date range",
+        sanitizeFailure(error),
         now,
       );
       return "deadLettered";
     }
-    await ctx.db.patch("notifications", notification._id, {
-      fireAt: deferredTarget,
-      nextAttemptAt: deferredTarget,
-    });
-    if (
-      !(await scheduleNotificationJob(
-        ctx,
-        notification._id,
-        deferredTarget,
-        now,
-        notification.scheduledFunctionId,
-      ))
-    ) {
-      await deadLetterNotification(
-        ctx,
-        notification,
-        notification.attempts + 1,
-        "Quiet-hours deferral exceeds maximum Date range",
-        now,
-      );
-      return "deadLettered";
+    if (deferredTo > now) {
+      const deferredTarget = resolveFutureScheduleTime(now, deferredTo);
+      if (deferredTarget === null) {
+        await deadLetterNotification(
+          ctx,
+          notification,
+          notification.attempts + 1,
+          "Quiet-hours deferral exceeds maximum Date range",
+          now,
+        );
+        return "deadLettered";
+      }
+      await ctx.db.patch("notifications", notification._id, {
+        fireAt: deferredTarget,
+        nextAttemptAt: deferredTarget,
+      });
+      if (
+        !(await scheduleNotificationJob(
+          ctx,
+          notification._id,
+          deferredTarget,
+          now,
+          notification.scheduledFunctionId,
+        ))
+      ) {
+        await deadLetterNotification(
+          ctx,
+          notification,
+          notification.attempts + 1,
+          "Quiet-hours deferral exceeds maximum Date range",
+          now,
+        );
+        return "deadLettered";
+      }
+      return "deferred";
     }
-    return "deferred";
   }
   return await deliverPreparedNotification(
     ctx,
@@ -619,7 +622,9 @@ export async function enqueueNotification(
   }
   const notification = await ctx.db.get("notifications", notificationId);
   if (notification) {
-    await prepareNotification(ctx, notification, now);
+    await prepareNotification(ctx, notification, now, {
+      skipQuietCheck: input.preRendered === undefined && fireAt <= now,
+    });
   }
   return { notificationId, deduplicated: false };
 }
@@ -911,37 +916,6 @@ export async function getNotificationStatusCountsForOrg(
   };
   for (const row of sample) counts[row.status]++;
   return { counts, total: sample.length, truncated };
-}
-
-export async function listMyNotificationsForOrg(
-  ctx: { db: QueryCtx["db"] },
-  args: {
-    organizationId: Id<"organizations">;
-    recipientProfileId: Id<"userProfile">;
-    limit?: number;
-  },
-) {
-  const limit = resolveScanLimit(args.limit, 100, { defaultLimit: 50 });
-  const rows = await ctx.db
-    .query("notifications")
-    .withIndex("by_org_recipient", (q) =>
-      q
-        .eq("organizationId", args.organizationId)
-        .eq("recipientProfileId", args.recipientProfileId),
-    )
-    .order("desc")
-    .take(limit);
-  return rows.map((row) => ({
-    _id: row._id,
-    channel: row.channel,
-    templateKey: row.templateKey,
-    eventType: row.eventType,
-    subject: row.subject,
-    body: row.body,
-    status: row.status,
-    fireAt: row.fireAt,
-    sentAt: row.sentAt ?? null,
-  }));
 }
 
 export async function listNotificationDeliveriesForOrg(

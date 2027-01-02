@@ -716,8 +716,7 @@ export default defineSchema({
       "aggregateType",
       "aggregateId",
       "status",
-    ])
-    .index("by_org_recipient", ["organizationId", "recipientProfileId"]),
+    ]),
 
   notificationDeliveries: defineTable({
     organizationId: v.id("organizations"),
@@ -759,9 +758,6 @@ export default defineSchema({
     scheduledFunctionId: v.optional(v.id("_scheduled_functions")),
   })
     .index("by_org_idempotency", ["organizationId", "idempotencyKey"])
-    // Needed for org-wide newest-first reminder listing.
-    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
-    .index("by_org_created", ["organizationId"])
     .index("by_aggregate", [
       "organizationId",
       "aggregateType",

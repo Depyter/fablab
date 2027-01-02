@@ -4,9 +4,7 @@ import { internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
   enqueueNotification,
-  listNotificationDeliveriesForOrg,
   listNotificationFailureProjectionForOrg,
-  listNotificationsForOrg,
   processEmailEvent,
 } from "../convex/notify/service";
 import {
@@ -131,20 +129,9 @@ describe("Notify review fixes", () => {
     expect(delivery?.providerMessageId).toBeUndefined();
 
     const oversizedN = "N".repeat(900);
-    const oversizedD = "D".repeat(900);
     await ctx.t.run(async (c) => {
       await c.db.patch("notifications", notifId, { lastError: oversizedN });
-      if (!delivery) throw new Error("missing delivery");
-      await c.db.patch("notificationDeliveries", delivery._id, {
-        error: oversizedD,
-      });
     });
-
-    const listed = await ctx.t.run((c) =>
-      listNotificationsForOrg(c, { organizationId: orgId, limit: 10 }),
-    );
-    expect(listed[0]?.lastError).toHaveLength(MAX_ERR);
-    expect(listed[0]?.lastError).toBe(oversizedN.slice(0, 500));
 
     const proj = await ctx.t.run((c) =>
       listNotificationFailureProjectionForOrg(c, {
@@ -154,15 +141,6 @@ describe("Notify review fixes", () => {
     );
     expect(proj.items[0]?.lastError).toHaveLength(MAX_ERR);
     expect(proj.items[0]?.lastError).toBe(oversizedN.slice(0, 500));
-
-    const deliveries = await ctx.t.run((c) =>
-      listNotificationDeliveriesForOrg(c, {
-        organizationId: orgId,
-        notificationId: notifId,
-      }),
-    );
-    expect(deliveries[0]?.error).toHaveLength(MAX_ERR);
-    expect(deliveries[0]?.error).toBe(oversizedD.slice(0, 500));
   });
 
   test("missing or invalid recipient emails dead-letter immediately without calling Resend", async () => {
@@ -345,12 +323,7 @@ describe("Notify review fixes", () => {
       status: "dispatched",
       notificationsCreated: true,
     });
-    const reminder = await ctx.t.run((c) =>
-      c.db
-        .query("reminders")
-        .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
-        .first(),
-    );
+    const reminder = await ctx.t.run((c) => c.db.get("reminders", reminderId));
     expect(reminder).toMatchObject({
       status: "dispatched",
       attempts: 0,

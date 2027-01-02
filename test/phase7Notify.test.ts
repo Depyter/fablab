@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import { enqueueNotification } from "../convex/notify/service";
 import {
   buildNotificationEmailHtml,
   DEFAULT_NOTIFICATION_TEMPLATES,
@@ -42,22 +43,28 @@ type EnqueueArgs = {
 };
 
 const enqueue = (ctx: Ctx, args: EnqueueArgs) =>
-  ctx.t.mutation(internal.notify.queue.enqueueNotificationInternal, {
-    channel: "email",
-    templateKey: "booking.created",
-    eventType: "booking.created",
-    ...args,
-  });
+  ctx.t.run((c) =>
+    enqueueNotification(c, {
+      channel: "email",
+      templateKey: "booking.created",
+      eventType: "booking.created",
+      ...args,
+    }),
+  );
 
 const deliveries = (
   ctx: Ctx,
-  organizationId: Id<"organizations">,
+  _organizationId: Id<"organizations">,
   notificationId: Id<"notifications">,
 ) =>
-  ctx.tMaker.query(api.notify.queue.listNotificationDeliveries, {
-    organizationId,
-    notificationId,
-  });
+  ctx.t.run((c) =>
+    c.db
+      .query("notificationDeliveries")
+      .withIndex("by_notification", (q) =>
+        q.eq("notificationId", notificationId),
+      )
+      .collect(),
+  );
 
 const getNotif = (ctx: Ctx, id: Id<"notifications">) =>
   ctx.t.run((c) => c.db.get("notifications", id));
@@ -118,9 +125,9 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       attempt: 1,
       provider: "resend",
       status: "sent",
-      providerStatus: null,
-      providerStatusUpdatedAt: null,
     });
+    expect(emailDeliveries[0]?.providerStatus).toBeUndefined();
+    expect(emailDeliveries[0]?.providerStatusUpdatedAt).toBeUndefined();
     expect(emailDeliveries[0]?.providerMessageId).toBeTruthy();
 
     const inAppQueued = await enqueue(ctx, {
@@ -133,13 +140,16 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       idempotencyKey: "inapp-ok-1",
       now: now + 1,
     });
-    expect(
-      (await deliveries(ctx, organizationId, inAppQueued.notificationId))[0],
-    ).toMatchObject({
+    const inAppDeliveries = await deliveries(
+      ctx,
+      organizationId,
+      inAppQueued.notificationId,
+    );
+    expect(inAppDeliveries[0]).toMatchObject({
       provider: "inApp",
       status: "sent",
-      providerMessageId: null,
     });
+    expect(inAppDeliveries[0]?.providerMessageId).toBeUndefined();
 
     // Invalid recipient address fails permanently in Resend test mode and
     // dead-letters immediately instead of exhausting five retry attempts.
@@ -176,9 +186,13 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     );
     expect(badDeliveries[0]?.error).toMatch(/valid resend test address/);
     expect(badDeliveries[0]?.error?.length).toBeLessThanOrEqual(500);
-    const deadList = await ctx.tMaker.query(
-      api.notify.queue.listNotifications,
-      { organizationId, status: "deadLetter" },
+    const deadList = await ctx.t.run((c) =>
+      c.db
+        .query("notifications")
+        .withIndex("by_org_status", (q) =>
+          q.eq("organizationId", organizationId).eq("status", "deadLetter"),
+        )
+        .collect(),
     );
     expect(deadList.map((n) => n._id)).toEqual([badQueued.notificationId]);
     await flushScheduledFunctions(ctx.t);

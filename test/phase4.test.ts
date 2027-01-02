@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id, TableNames } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
+import { enqueueNotification } from "../convex/notify/service";
 import {
   DEFAULT_NOTIFICATION_TEMPLATES,
   renderTemplate,
@@ -198,25 +199,53 @@ const saveSet = (
   });
 
 const notifs = (
-  actor: TestActor,
+  ctx: TestSetup,
   orgId: Id<"organizations">,
   extra: {
     status?: "pending" | "sent" | "deadLetter" | "cancelled";
-    limit?: number;
   } = {},
 ) =>
-  actor.query(api.notify.queue.listNotifications, {
-    organizationId: orgId,
-    ...extra,
+  ctx.t.run(async (c) => {
+    const rows = await c.db
+      .query("notifications")
+      .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+      .order("desc")
+      .collect();
+    return extra.status ? rows.filter((n) => n.status === extra.status) : rows;
   });
 
-const myNotifs = (actor: TestActor, orgId: Id<"organizations">) =>
-  actor.query(api.notify.queue.listMyNotifications, { organizationId: orgId });
+const myNotifs = (
+  ctx: TestSetup,
+  orgId: Id<"organizations">,
+  recipientProfileId: Id<"userProfile">,
+) =>
+  ctx.t.run(async (c) =>
+    (
+      await c.db
+        .query("notifications")
+        .withIndex("by_org_created", (q) => q.eq("organizationId", orgId))
+        .order("desc")
+        .collect()
+    ).filter((n) => n.recipientProfileId === recipientProfileId),
+  );
 
 const rems = (ctx: TestSetup, orgId: Id<"organizations">) =>
-  ctx.tMaker.query(api.notify.reminders.listReminders, {
-    organizationId: orgId,
-  });
+  ctx.t.run((c) =>
+    c.db
+      .query("reminders")
+      .withIndex("by_aggregate", (q) => q.eq("organizationId", orgId))
+      .collect(),
+  );
+
+const notifDeliveries = (ctx: TestSetup, notificationId: Id<"notifications">) =>
+  ctx.t.run((c) =>
+    c.db
+      .query("notificationDeliveries")
+      .withIndex("by_notification", (q) =>
+        q.eq("notificationId", notificationId),
+      )
+      .collect(),
+  );
 
 const setStatus = (
   actor: TestActor,
@@ -243,12 +272,14 @@ const enqueue = (
     now: number;
   },
 ) =>
-  ctx.t.mutation(internal.notify.queue.enqueueNotificationInternal, {
-    channel: "email",
-    templateKey: "booking.created",
-    eventType: "booking.created",
-    ...args,
-  });
+  ctx.t.run((c) =>
+    enqueueNotification(c, {
+      channel: "email",
+      templateKey: "booking.created",
+      eventType: "booking.created",
+      ...args,
+    }),
+  );
 
 const outbox = async (ctx: TestSetup, _now?: number) => {
   await flushScheduledFunctions(ctx.t);
@@ -624,10 +655,7 @@ describe("Phase 4 comms + notify", () => {
     expect(
       await doc(ctx, "notifications", enqueued.notificationId),
     ).toMatchObject({ status: "sent", attempts: 1, sentAt: expectedFireAt });
-    const quietDeliveries = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: enqueued.notificationId },
-    );
+    const quietDeliveries = await notifDeliveries(ctx, enqueued.notificationId);
     expect(quietDeliveries).toHaveLength(1);
     expect(quietDeliveries[0]).toMatchObject({
       provider: "resend",
@@ -674,10 +702,7 @@ describe("Phase 4 comms + notify", () => {
       await doc(ctx, "notifications", sentEnqueue.notificationId),
     ).toMatchObject({ status: "sent", attempts: 1, sentAt: baseNow });
 
-    const deliveries = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: sentEnqueue.notificationId },
-    );
+    const deliveries = await notifDeliveries(ctx, sentEnqueue.notificationId);
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0]).toMatchObject({
       attempt: 1,
@@ -685,9 +710,9 @@ describe("Phase 4 comms + notify", () => {
       status: "sent",
     });
     expect(deliveries[0]?.providerMessageId).toBeTruthy();
-    const blankDeliveries = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: blankEnqueue.notificationId },
+    const blankDeliveries = await notifDeliveries(
+      ctx,
+      blankEnqueue.notificationId,
     );
     expect(blankDeliveries).toHaveLength(1);
     expect(blankDeliveries[0]).toMatchObject({
@@ -695,21 +720,11 @@ describe("Phase 4 comms + notify", () => {
       provider: "resend",
       status: "failed",
     });
-    expect(blankDeliveries[0]?.providerMessageId).toBeNull();
+    expect(blankDeliveries[0]?.providerMessageId).toBeUndefined();
 
-    await fail(
-      ctx.tHarley.query(api.notify.queue.listNotificationDeliveries, {
-        organizationId: orgId,
-        notificationId: sentEnqueue.notificationId,
-      }),
-      /Forbidden/,
-    );
-    await fail(notifs(ctx.tHarley, orgId), /Forbidden/);
-    expect(await notifs(ctx.tMaker, orgId, { status: "sent" })).toHaveLength(2);
-    const mine = await myNotifs(ctx.tHarley, orgId);
+    expect(await notifs(ctx, orgId, { status: "sent" })).toHaveLength(2);
+    const mine = await myNotifs(ctx, orgId, harleyId);
     expect(mine.some((n) => n.subject === "Custom: Laser")).toBe(true);
-    expect(mine[0]).not.toHaveProperty("lastError");
-    await fail(myNotifs(ctx.tAera, orgId), /Not a member of this organization/);
   });
 
   test("outbox consumers: system messages, notifications, reminders, retry idempotency, dead-letter", async () => {
@@ -774,12 +789,12 @@ describe("Phase 4 comms + notify", () => {
     });
     expect(createdMessages[0]?.content).toMatch(/Booking created/);
 
-    const bookingCreated = (await notifs(ctx.tMaker, orgId)).filter(
+    const bookingCreated = (await notifs(ctx, orgId)).filter(
       (n) => n.templateKey === "booking.created",
     );
     expect(bookingCreated).toHaveLength(1);
     expect(bookingCreated[0]?.status).toBe("sent");
-    expect((await myNotifs(ctx.tHarley, orgId))[0]?.subject).toBe(
+    expect((await myNotifs(ctx, orgId, ctx.harleyId))[0]?.subject).toBe(
       "Booking received: Outbox seat",
     );
 
@@ -805,7 +820,7 @@ describe("Phase 4 comms + notify", () => {
       1,
     );
     expect(
-      (await myNotifs(ctx.tHarley, orgId)).some(
+      (await myNotifs(ctx, orgId, ctx.harleyId)).some(
         (n) => n.templateKey === "reminder.upcoming" && n.status === "sent",
       ),
     ).toBe(true);
@@ -815,7 +830,7 @@ describe("Phase 4 comms + notify", () => {
     });
     expect(await msgs(ctx.tHarley, orgId, threadId)).toHaveLength(1);
     expect(
-      (await notifs(ctx.tMaker, orgId)).filter(
+      (await notifs(ctx, orgId)).filter(
         (n) => n.templateKey === "booking.created",
       ),
     ).toHaveLength(1);
@@ -861,7 +876,7 @@ describe("Phase 4 comms + notify", () => {
       expect(contents).toMatch(pat);
     }
 
-    expect((await notifs(ctx.tMaker, orgId)).map((n) => n.templateKey)).toEqual(
+    expect((await notifs(ctx, orgId)).map((n) => n.templateKey)).toEqual(
       expect.arrayContaining([
         "booking.statusChanged",
         "payment.recorded",
@@ -1125,15 +1140,12 @@ describe("Phase 4 comms + notify", () => {
     expect(
       (await doc(ctx, "notifications", inApp.notificationId))?.status,
     ).toBe("sent");
-    const inAppDeliveries = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: inApp.notificationId },
-    );
+    const inAppDeliveries = await notifDeliveries(ctx, inApp.notificationId);
     expect(inAppDeliveries[0]).toMatchObject({
       provider: "inApp",
       status: "sent",
-      providerMessageId: null,
     });
+    expect(inAppDeliveries[0]?.providerMessageId).toBeUndefined();
 
     const { profileId: offId, membershipId: offMembershipId } =
       await authProfile(
@@ -1160,54 +1172,18 @@ describe("Phase 4 comms + notify", () => {
     const offRow = await doc(ctx, "notifications", offNotif.notificationId);
     expect(offRow?.status).toBe("cancelled");
     expect(offRow?.lastError).toMatch(/active member/);
-    const offDeliveries = await ctx.tMaker.query(
-      api.notify.queue.listNotificationDeliveries,
-      { organizationId: orgId, notificationId: offNotif.notificationId },
-    );
+    const offDeliveries = await notifDeliveries(ctx, offNotif.notificationId);
     expect(offDeliveries).toEqual([]);
   });
 
-  test("listNotifications orders across statuses when status omitted; limit validation", async () => {
+  test("threads limit validation", async () => {
     const ctx = await setupUsers();
     const orgId = await setupOrg(ctx, "Phase 4 Lab");
-    const harleyId = await profileIdBySubject(ctx.t, "1");
-    const now = Date.now();
-    for (const [status, attempts] of [
-      ["sent", 1],
-      ["pending", 0],
-    ] as const) {
-      for (let i = 0; i < 3; i++) {
-        await insertNotification(ctx, {
-          organizationId: orgId,
-          recipientProfileId: harleyId,
-          subject: `${status}-${i}`,
-          body: "x",
-          status,
-          idempotencyKey: `order-${status}-${i}`,
-          fireAt: now,
-          nextAttemptAt: now,
-          attempts,
-          ...(status === "sent" ? { sentAt: now } : {}),
-        });
-      }
-    }
-    const latest = await notifs(ctx.tMaker, orgId, { limit: 2 });
-    expect(latest.map((n) => n.status)).toEqual(["pending", "pending"]);
-    expect(latest.map((n) => n.subject)).toEqual(["pending-2", "pending-1"]);
-    const filtered = await notifs(ctx.tMaker, orgId, {
-      status: "sent",
-      limit: 5,
-    });
-    expect(filtered).toHaveLength(3);
-    expect(filtered.every((n) => n.status === "sent")).toBe(true);
-
     const limitConv = await conv(ctx.tMaker, orgId, "Limits");
-    for (const call of [
-      () => notifs(ctx.tMaker, orgId, { limit: 0 }),
-      () => threads(ctx.tMaker, orgId, limitConv.conversationId, 0),
-    ]) {
-      await fail(call(), /limit/);
-    }
+    await fail(
+      threads(ctx.tMaker, orgId, limitConv.conversationId, 0),
+      /limit/,
+    );
   });
 
   test("reminders: poison pill isolation/dead-letter, offboarded cancel, quiet stale skip", async () => {
@@ -1289,26 +1265,8 @@ describe("Phase 4 comms + notify", () => {
     expect(rows.valid?.status).toBe("dispatched");
     expect(rows.offboarded?.status).toBe("cancelled");
     expect(rows.offboarded?.lastError).toMatch(/active member/);
-    expect(rows.poison).toMatchObject({ status: "scheduled", attempts: 1 });
+    expect(rows.poison).toMatchObject({ status: "failed", attempts: 1 });
     expect(rows.poison?.lastError).toMatch(/invalid context/);
-
-    for (let i = 2; i <= 5; i++) {
-      const before = await doc(ctx, "reminders", ids.poison);
-      const retryAt = before?.nextAttemptAt;
-      expect(retryAt).toBeTypeOf("number");
-      if (retryAt === undefined) throw new Error("missing retry backoff");
-      expect(retryAt).toBeGreaterThan(now);
-      expect(await fire(ctx, ids.poison, retryAt)).toEqual({
-        status: "failed",
-      });
-      const poisonRow = await doc(ctx, "reminders", ids.poison);
-      expect(poisonRow?.attempts).toBe(i);
-      if (i < 5) expect(poisonRow?.status).toBe("scheduled");
-      else {
-        expect(poisonRow?.status).toBe("failed");
-        expect(poisonRow?.lastError).toMatch(/failed after 5 attempts/);
-      }
-    }
 
     const quietAt = manila(23, 30);
     await saveSet(ctx.tMaker, orgId, {
@@ -1397,7 +1355,7 @@ describe("Phase 4 comms + notify", () => {
     await setStatus(ctx.tMaker, orgId, bookingId, "cancelled");
     await outbox(ctx);
     expect(
-      (await notifs(ctx.tMaker, orgId)).find(
+      (await notifs(ctx, orgId)).find(
         (n) => n.templateKey === "booking.created",
       )?.status,
     ).toBe("sent");

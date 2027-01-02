@@ -1,16 +1,9 @@
-// Notify reminder scheduling + dispatch endpoints (thin wrappers over service).
+// Notify reminder internal workers (thin wrappers over service).
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
-  authzQuery,
-  requireOrganization,
-  requirePolicy,
-  requireStaffTier,
-} from "../lib/authz";
-import {
   continueCancelRemindersForAggregate as continueCancelRemindersForAggregateService,
   fireReminder as fireReminderService,
-  listRemindersForOrg,
 } from "./service/reminders";
 
 export {
@@ -35,17 +28,4 @@ export const fireReminder = internalMutation({
     now: v.optional(v.number()),
   },
   handler: async (ctx, args) => await fireReminderService(ctx, args),
-});
-
-export const listReminders = authzQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    requireStaffTier(ctx.actor);
-    return await listRemindersForOrg(ctx, {
-      organizationId: org._id,
-      limit: args.limit,
-    });
-  },
 });

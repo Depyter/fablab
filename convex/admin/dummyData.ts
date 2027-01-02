@@ -255,7 +255,7 @@ async function wipeOrganizationData(
     );
   }
   await del("notifications", notifications);
-  await wipe("reminders", "by_org_created", "organizationId", org);
+  await wipe("reminders", "by_aggregate", "organizationId", org);
   await wipe("webhookDeliveries", "by_org", "organizationId", org);
   await wipe("webhookEndpoints", "by_org", "organizationId", org);
   // moderationTasks has no by_org_status index, so page per status with a

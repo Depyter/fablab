@@ -11,8 +11,6 @@ import {
   cancelScheduledRemindersForAggregate,
   enqueueNotification,
   fireReminder,
-  formatReminderDispatchError,
-  listRemindersForOrg,
   sanitizeFailure,
   scheduleReminders,
   sendAnnouncementForOrg,
@@ -399,32 +397,6 @@ describe("notify tenant adversarial fixes", () => {
     ).toHaveLength(1);
   });
 
-  test("formatReminderDispatchError redacts and bounds errors for storage, DTOs, audits, and logs", () => {
-    const longSecret = `api_key=${SECRET} ${SK_SECRET} Bearer abc.def-123 victim@example.com ${"x".repeat(1_200)}\u0000\u0007`;
-    const dead = formatReminderDispatchError(new Error(longSecret), 5);
-    expect(dead.startsWith("failed after 5 attempts:")).toBe(true);
-    expect(dead.length).toBeLessThanOrEqual(500);
-    for (const leak of [
-      SECRET,
-      SK_SECRET,
-      "abc.def-123",
-      "victim@example.com",
-    ]) {
-      expect(dead).not.toContain(leak);
-    }
-    expect([...dead].some((ch) => ch.charCodeAt(0) < 32)).toBe(false);
-    const retryable = formatReminderDispatchError(longSecret, 1);
-    expect(retryable.startsWith("failed after")).toBe(false);
-    expect(retryable.length).toBeLessThanOrEqual(500);
-    expect(retryable).not.toContain(SECRET);
-    expect(
-      formatReminderDispatchError(new Error("Mailbox unavailable"), 1),
-    ).toBe("Mailbox unavailable");
-    expect(formatReminderDispatchError("plain string failure", 2)).toBe(
-      "plain string failure",
-    );
-  });
-
   test("reminder dispatch with poison template stores/logs only sanitized bounded errors", async () => {
     const ctx = await setupUsers();
     const org = await mkOrg(ctx, "Reminder Poison Lab", "reminder-poison-lab");
@@ -449,7 +421,7 @@ describe("notify tenant adversarial fixes", () => {
           participantName: "Maker",
           startsAt: "soon",
         }),
-        attempts: 4,
+        attempts: 0,
         nextAttemptAt: now - 1_000,
       }),
     );
@@ -470,16 +442,13 @@ describe("notify tenant adversarial fixes", () => {
     expect(result).toEqual({ status: "failed" });
 
     const stored = await doc(ctx, "reminders", remId);
-    expect(stored).toMatchObject({ status: "failed", attempts: 5 });
-    expect(stored?.lastError?.startsWith("failed after 5 attempts:")).toBe(
-      true,
-    );
+    expect(stored).toMatchObject({ status: "failed", attempts: 1 });
+    expect((stored?.lastError ?? "").length).toBeGreaterThan(0);
     expect((stored?.lastError ?? "").length).toBeLessThanOrEqual(500);
     for (const leak of [SECRET, SK_SECRET, "victim@example.com"]) {
       expect(stored?.lastError).not.toContain(leak);
       expect(logged).not.toContain(leak);
     }
-    expect(logged).toContain("failed after 5 attempts:");
 
     const audits = await aud(ctx);
     expect(audits).toHaveLength(1);
@@ -492,34 +461,6 @@ describe("notify tenant adversarial fixes", () => {
     });
     expect(JSON.stringify(audits)).not.toContain(SECRET);
     expect(JSON.stringify(audits)).not.toContain("victim@example.com");
-
-    const listed = await ctx.t.run((c) =>
-      listRemindersForOrg(c, { organizationId: org, limit: 10 }),
-    );
-    expect(listed).toHaveLength(1);
-    expect(listed[0]?.lastError).toBe(stored?.lastError);
-    expect((listed[0]?.lastError ?? "").length).toBeLessThanOrEqual(500);
-
-    const legacyId = await ctx.t.run((c) =>
-      mkRem(c, org, ctx.makerId, {
-        aggregateId: "agg-legacy",
-        fireAt: now - 1_000,
-        status: "failed",
-        idempotencyKey: "legacy-reminder-secret",
-        context: "{}",
-        attempts: 5,
-        lastError: `api_key=${SECRET} victim@example.com ${"y".repeat(900)}`,
-      }),
-    );
-    const legacyEntry = (
-      await ctx.t.run((c) =>
-        listRemindersForOrg(c, { organizationId: org, limit: 10 }),
-      )
-    ).find((r) => r._id === legacyId);
-    expect(legacyEntry?.lastError).not.toBeNull();
-    expect((legacyEntry?.lastError ?? "").length).toBeLessThanOrEqual(500);
-    expect(legacyEntry?.lastError).not.toContain(SECRET);
-    expect(legacyEntry?.lastError).not.toContain("victim@example.com");
   });
 
   test("pending notification aggregate cancellation ignores >500 historical rows", async () => {
@@ -1168,7 +1109,7 @@ describe("notify tenant adversarial fixes", () => {
           .sort((a, b) => String(a).localeCompare(String(b))),
       );
 
-      // Malformed reminder contexts schedule a native backoff retry job.
+      // Malformed reminder contexts fail immediately without scheduling retries.
       const malformed = await ctx.t.run(async (c) => {
         const reminderId = await mkRem(c, orgId, ctx.makerId, {
           aggregateType: "custom",
@@ -1194,12 +1135,10 @@ describe("notify tenant adversarial fixes", () => {
         };
       });
       expect(malformed.result).toEqual({ status: "failed" });
-      expect(malformed.runAt).toHaveLength(1);
-      expect(malformed.runAt[0]?.ts).toBe(quietAt + 30_000);
+      expect(malformed.runAt).toHaveLength(0);
       expect(await doc(ctx, "reminders", malformed.reminderId)).toMatchObject({
-        status: "scheduled",
+        status: "failed",
         attempts: 1,
-        scheduledFunctionId: malformed.runAt[0]?.jobId,
       });
     });
   });

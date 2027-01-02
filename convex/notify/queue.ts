@@ -1,4 +1,4 @@
-// Notify queue/log endpoints and internal workers (thin wrappers over service).
+// Notify queue endpoints and internal workers (thin wrappers over service).
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
@@ -11,23 +11,11 @@ import {
   cancelNotificationsForAggregate,
   continueCancelNotificationsForAggregate as continueCancelNotificationsForAggregateService,
   enqueueNotification,
-  listMyNotificationsForOrg,
   listNotificationDeliveriesForOrg,
   listNotificationsForOrg,
   sendScheduledNotification as sendScheduledNotificationService,
 } from "./service/queue";
 
-export {
-  buildNotificationEmailHtml,
-  normalizeRecipientEmail,
-} from "./templateData";
-export { cancelNotificationsForAggregate, enqueueNotification };
-
-const channelArg = v.union(v.literal("email"), v.literal("inApp"));
-const payloadArg = v.record(
-  v.string(),
-  v.union(v.string(), v.number(), v.boolean()),
-);
 const notificationStatusArg = v.union(
   v.literal("pending"),
   v.literal("sent"),
@@ -35,21 +23,11 @@ const notificationStatusArg = v.union(
   v.literal("cancelled"),
 );
 
-export const enqueueNotificationInternal = internalMutation({
-  args: {
-    organizationId: v.id("organizations"),
-    recipientProfileId: v.id("userProfile"),
-    channel: channelArg,
-    templateKey: v.string(),
-    eventType: v.string(),
-    aggregateType: v.optional(v.string()),
-    aggregateId: v.optional(v.string()),
-    payload: payloadArg,
-    idempotencyKey: v.string(),
-    now: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => await enqueueNotification(ctx, args),
-});
+export {
+  buildNotificationEmailHtml,
+  normalizeRecipientEmail,
+} from "./templateData";
+export { cancelNotificationsForAggregate, enqueueNotification };
 
 export const continueCancelNotificationsForAggregate = internalMutation({
   args: {
@@ -83,19 +61,6 @@ export const listNotifications = authzQuery({
     return await listNotificationsForOrg(ctx, {
       organizationId: org._id,
       status: args.status,
-      limit: args.limit,
-    });
-  },
-});
-
-export const listMyNotifications = authzQuery({
-  args: { limit: v.optional(v.number()) },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "org.read");
-    return await listMyNotificationsForOrg(ctx, {
-      organizationId: org._id,
-      recipientProfileId: ctx.actor.profile._id,
       limit: args.limit,
     });
   },

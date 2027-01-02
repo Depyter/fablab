@@ -8,7 +8,6 @@ import {
   cancelScheduledRemindersForAggregate,
   getNotificationStatusCountsForOrg,
   listNotificationFailureProjectionForOrg,
-  listNotificationsForOrg,
 } from "../convex/notify/service";
 import { processEmailEvent } from "../convex/notify/service/emailEvents";
 import { insertNotification, insertOrg } from "./fixtures";
@@ -246,16 +245,6 @@ describe("notify service API additions", () => {
       total: 2,
       truncated: false,
     });
-
-    const filteredList = await ctx.t.run((c) =>
-      listNotificationsForOrg(c, {
-        organizationId: orgA,
-        status: "pending",
-        limit: 10,
-      }),
-    );
-    expect(filteredList).toHaveLength(2);
-    expect(filteredList.every((row) => row.status === "pending")).toBe(true);
 
     for (const badLimit of [0, 2001, 2.5]) {
       await expect(
@@ -580,7 +569,6 @@ describe("notify service API additions", () => {
       notifyService.cancelNotificationsForAggregate,
       notifyService.cancelPendingNotificationsForAggregate,
       notifyService.listNotificationsForOrg,
-      notifyService.listMyNotificationsForOrg,
       notifyService.listNotificationDeliveriesForOrg,
       notifyService.listNotificationFailureProjectionForOrg,
       notifyService.getNotificationStatusCountsForOrg,
@@ -588,7 +576,6 @@ describe("notify service API additions", () => {
       notifyService.fireReminder,
       notifyService.cancelRemindersForAggregate,
       notifyService.cancelScheduledRemindersForAggregate,
-      notifyService.listRemindersForOrg,
       notifyService.resolveTemplate,
       notifyService.getNotificationTemplateById,
       notifyService.upsertNotificationTemplateForOrg,

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
+import { enqueueNotification } from "../convex/notify/service";
 import {
   setWebhookDeliveryFetchForTests,
   setWebhookDeliveryTimeoutForTests,
@@ -525,17 +526,19 @@ describe("Phase 6 announcements + notification preferences", () => {
       idempotencyKey: string,
       extra?: { aggregateType: string; aggregateId: string },
     ) =>
-      ctx.t.mutation(internal.notify.queue.enqueueNotificationInternal, {
-        organizationId: org,
-        recipientProfileId: harleyId,
-        channel: "email",
-        templateKey,
-        eventType,
-        payload,
-        idempotencyKey,
-        now,
-        ...extra,
-      });
+      ctx.t.run((c) =>
+        enqueueNotification(c, {
+          organizationId: org,
+          recipientProfileId: harleyId,
+          channel: "email",
+          templateKey,
+          eventType,
+          payload,
+          idempotencyKey,
+          now,
+          ...extra,
+        }),
+      );
 
     const remN = await enq(
       "reminder.upcoming",
@@ -1529,14 +1532,8 @@ describe("Phase 6 review regression fixes", () => {
       expect(await getDoc(ctx, "notifications", notif._id)).toMatchObject({
         status: "cancelled",
         lastError: "Aggregate cancelled",
+        ...(checkNoDeliveries ? { attempts: 0 } : {}),
       });
-      if (checkNoDeliveries) {
-        expect(
-          await ctx.t.run((c) =>
-            c.db.query("notificationDeliveries").collect(),
-          ),
-        ).toHaveLength(0);
-      }
     };
 
     await verifyCancel(

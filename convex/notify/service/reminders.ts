@@ -3,7 +3,7 @@
 import { ConvexError } from "convex/values";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import type { MutationCtx } from "../../_generated/server";
 import {
   getBookingById,
   listBookingLinesByBooking,
@@ -31,7 +31,6 @@ import {
   clampScheduledTimestamp,
   resolveFutureScheduleTime,
 } from "../../lib/scheduling";
-import { truncateUtf16Safe } from "../../lib/text";
 import { getPreferencesFor } from "./preferences";
 import {
   assertCancelReason,
@@ -42,7 +41,6 @@ import {
 } from "./queue";
 import { getNotificationSettingsForOrg as getSettingsOrDefaults } from "./settings";
 
-const MAX_REMINDER_ATTEMPTS = 5;
 const MAX_REMINDER_ERROR_LENGTH = 500;
 const DEFAULT_SCHEDULED_CANCEL_LIMIT = 500;
 const MAX_SCHEDULED_CANCEL_LIMIT = 500;
@@ -67,18 +65,6 @@ function sanitizeReminderError(
   });
 }
 
-export function formatReminderDispatchError(
-  error: unknown,
-  attempts: number,
-): string {
-  const sanitized = sanitizeReminderError(error);
-  const formatted =
-    attempts >= MAX_REMINDER_ATTEMPTS
-      ? `failed after ${attempts} attempts: ${sanitized}`
-      : sanitized;
-  return truncateUtf16Safe(formatted, MAX_REMINDER_ERROR_LENGTH);
-}
-
 async function scheduleReminderJob(
   ctx: ReminderWriteCtx,
   reminderId: Id<"reminders">,
@@ -94,7 +80,6 @@ async function scheduleReminderJob(
   );
   await ctx.db.patch("reminders", reminderId, {
     scheduledFunctionId: jobId,
-    nextAttemptAt: target,
   });
   return true;
 }
@@ -392,44 +377,24 @@ async function recordReminderFailure(
   ctx: ReminderWriteCtx,
   reminder: Doc<"reminders">,
   error: unknown,
-  now: number,
 ): Promise<void> {
-  const priorAttempts = reminder.attempts ?? 0;
-  const attempts = priorAttempts + 1;
-  const lastError = formatReminderDispatchError(error, attempts);
-  const backoffMs = 30_000 * 2 ** priorAttempts;
-  const retryAt =
-    attempts >= MAX_REMINDER_ATTEMPTS
-      ? null
-      : resolveFutureScheduleTime(now, now + backoffMs);
-  let dead = retryAt === null;
+  const attempts = (reminder.attempts ?? 0) + 1;
+  const lastError = sanitizeReminderError(error);
   await ctx.db.patch("reminders", reminder._id, {
-    status: dead ? "failed" : "scheduled",
+    status: "failed",
     attempts,
     lastError,
-    nextAttemptAt: retryAt ?? undefined,
+    nextAttemptAt: undefined,
     scheduledFunctionId: undefined,
   });
-  if (!dead && retryAt !== null) {
-    if (await scheduleReminderJob(ctx, reminder._id, retryAt, now)) {
-      // Status/attempts/error already persisted; the retry job is scheduled.
-    } else {
-      dead = true;
-      await ctx.db.patch("reminders", reminder._id, {
-        status: "failed",
-        nextAttemptAt: undefined,
-        scheduledFunctionId: undefined,
-      });
-    }
-  }
   await writeAudit(ctx, {
     organizationId: reminder.organizationId,
-    action: dead ? "reminder.failed" : "reminder.dispatchFailed",
+    action: "reminder.failed",
     targetType: "reminder",
     targetId: reminder._id,
     details: lastError,
   });
-  if (dead) console.error(`Reminder ${reminder._id} ${lastError}`);
+  console.error(`Reminder ${reminder._id} failed: ${lastError}`);
 }
 
 export async function fireReminder(
@@ -513,7 +478,7 @@ export async function fireReminder(
       notificationsCreated: !enqueued.deduplicated,
     };
   } catch (error) {
-    await recordReminderFailure(ctx, reminder, error, now);
+    await recordReminderFailure(ctx, reminder, error);
     return { status: "failed" };
   }
 }
@@ -650,35 +615,4 @@ export async function cancelScheduledRemindersForAggregate(
     args.organizationId,
     args.aggregateId,
   );
-}
-
-/** List org reminders newest-first as privacy-safe DTOs (never context). */
-export async function listRemindersForOrg(
-  ctx: { db: QueryCtx["db"] },
-  args: { organizationId: Id<"organizations">; limit?: number },
-) {
-  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 100 });
-  const rows = await ctx.db
-    .query("reminders")
-    .withIndex("by_org_created", (q) =>
-      q.eq("organizationId", args.organizationId),
-    )
-    .order("desc")
-    .take(limit);
-  return rows.map((row) => ({
-    _id: row._id,
-    recipientProfileId: row.recipientProfileId,
-    aggregateType: row.aggregateType,
-    aggregateId: row.aggregateId,
-    reminderKey: row.reminderKey,
-    referenceTime: row.referenceTime,
-    offsetMinutesBefore: row.offsetMinutesBefore,
-    fireAt: row.fireAt,
-    channel: row.channel,
-    status: row.status,
-    attempts: row.attempts ?? 0,
-    lastError:
-      row.lastError === undefined ? null : sanitizeReminderError(row.lastError),
-    dispatchedAt: row.dispatchedAt ?? null,
-  }));
 }

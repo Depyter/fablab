@@ -1364,16 +1364,6 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "org.read: any active member; updates own per-org preferences with audit.",
   ],
   [
-    "api.notify.queue.listMyNotifications",
-    "notify.queue",
-    "listMyNotifications",
-    "authzQuery",
-    "member",
-    true,
-    true,
-    "org.read: any active member; own notifications only, bounded limit.",
-  ],
-  [
     "api.notify.queue.listNotificationDeliveries",
     "notify.queue",
     "listNotificationDeliveries",
@@ -1392,16 +1382,6 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     true,
     true,
     "Org-scoped requireStaffTier check (owner/admin/staff or platform.admin org member); bounded notification read.",
-  ],
-  [
-    "api.notify.reminders.listReminders",
-    "notify.reminders",
-    "listReminders",
-    "authzQuery",
-    "staff",
-    true,
-    true,
-    "Org-scoped requireStaffTier check (owner/admin/staff or platform.admin org member); bounded reminder read.",
   ],
   [
     "api.notify.settings.getNotificationSettings",

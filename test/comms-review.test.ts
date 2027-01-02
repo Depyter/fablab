@@ -1087,14 +1087,8 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     });
     expect(await dispatch(poison, now)).toEqual({ status: "failed" });
     expect(await getRem(poison)).toMatchObject({
-      status: "scheduled",
+      status: "failed",
       attempts: 1,
-      nextAttemptAt: now + 30_000,
-    });
-    expect(await dispatch(poison, now + 30_000)).toEqual({ status: "failed" });
-    expect(await getRem(poison)).toMatchObject({
-      attempts: 2,
-      nextAttemptAt: now + 90_000,
     });
 
     const valid = await mkRem(ctx, org, harleyId, ref, now, {
@@ -1111,11 +1105,13 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
       (
         await c.db
           .query("notifications")
-          .withIndex("by_org_recipient", (q) =>
-            q.eq("organizationId", org).eq("recipientProfileId", harleyId),
-          )
+          .withIndex("by_org_created", (q) => q.eq("organizationId", org))
           .collect()
-      ).find((n) => n.templateKey === "reminder.upcoming"),
+      ).find(
+        (n) =>
+          n.recipientProfileId === harleyId &&
+          n.templateKey === "reminder.upcoming",
+      ),
     );
     expect(created).toMatchObject({
       status: "sent",
