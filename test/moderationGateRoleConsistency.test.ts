@@ -67,7 +67,7 @@ const createOcc = (
     materialIds?: Array<Id<"catalogMaterials">>;
   },
 ) =>
-  ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+  ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
     organizationId: org,
     eventTypeId,
     startsAt,
@@ -229,7 +229,7 @@ describe("strict moderation gate parity", () => {
     });
     const memberView = async () => {
       const res = await ctx.tHarley.query(
-        api.events.workshopEvents.listWorkshopEvents,
+        api.events.queries.listWorkshopEvents,
         { organizationId: org, status: "all" },
       );
       return [...res.upcoming, ...res.past].find(
@@ -277,12 +277,12 @@ describe("strict moderation gate parity", () => {
       name: "Gate Public Event",
       slug: "gate-public-event",
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId: org,
       eventTypeId: et,
       resourceIds: [resourceId],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId: org,
       eventTypeId: et,
       materialIds: [materialId],

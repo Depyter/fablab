@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { SettingsQueryCard } from "./settings-card";
 
-const occurrencesApi = api.events.occurrences;
+const occurrencesApi = api.events.queries;
 type UpcomingOccurrence = FunctionReturnType<
   typeof occurrencesApi.listUpcomingOccurrences
 >[number];

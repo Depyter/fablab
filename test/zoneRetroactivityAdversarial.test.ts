@@ -7,7 +7,7 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { createEventType } from "../convex/events/service/eventTypes";
+import { createEventType } from "../convex/events/helpers";
 import { zonedDayBounds } from "../shared/zonedTime";
 import { createOrg, HOUR_MS, insertBooking, insertEventType } from "./fixtures";
 import { setupUsers } from "./helper";
@@ -191,7 +191,7 @@ describe("L8 span-over-midnight today classification", () => {
       expect(spanningOccItem?.endsAt).toBe(spanningEnd);
       // --- Workshop classification ---
       const listWorkshops = (args: { status?: "all" | "past" } = {}) =>
-        ctx.tMaker.query(api.events.workshopEvents.listWorkshopEvents, {
+        ctx.tMaker.query(api.events.queries.listWorkshopEvents, {
           organizationId: org,
           ...args,
         });

@@ -35,7 +35,7 @@ export function TodayInbox() {
   const currentProfileId = profileQuery.data?._id;
   const confirmPayment = useMutation(api.bookings.payments.confirmPayment);
   const approveRegistration = useMutation(
-    api.events.registrations.approveRegistration,
+    api.events.mutations.approveRegistration,
   );
   const { run } = useAdminAction();
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());

@@ -29,7 +29,7 @@ export const Route = createFileRoute("/admin/settings")({
         api.notify.queries.getMyNotificationPreferences,
         {},
       ).catch(() => null),
-      prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
+      prefetchStatic(context, api.events.queries.listUpcomingOccurrences, {
         limit: 50,
       }).catch(() => null),
     ];

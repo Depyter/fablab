@@ -26,7 +26,7 @@ export type PriceBookRow = FunctionReturnType<
 export type PriceItemRow = PriceBookRow["items"][number];
 
 export type EventTypeRow = FunctionReturnType<
-  typeof api.events.eventTypes.listEventTypes
+  typeof api.events.queries.listEventTypes
 >[number];
 
 const VISIBILITY_CHOICES = [
@@ -176,10 +176,10 @@ function ServiceForm({
     api.catalog.mutations.createPriceBookWithItem,
   );
   const createEventType = useConvexMutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
   );
   const updateEventType = useConvexMutation(
-    api.events.eventTypes.updateEventType,
+    api.events.mutations.updateEventType,
   );
   const { pending, run } = useAdminAction();
   const isEdit = service !== null;

@@ -73,7 +73,7 @@ async function setupShop(ctx: TestSetup): Promise<Shop> {
     amountCents: 12_000,
   });
   const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
     {
       organizationId,
       name: "Adv Workshop",
@@ -87,7 +87,7 @@ async function setupShop(ctx: TestSetup): Promise<Shop> {
   );
   const startsAt = nextMonday9am();
   const { occurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
+    api.events.mutations.createOccurrence,
     {
       organizationId,
       eventTypeId,
@@ -108,7 +108,7 @@ async function setupShop(ctx: TestSetup): Promise<Shop> {
 
 const makeOcc = async (ctx: TestSetup, shop: Shop, startsAt: number) =>
   (
-    await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
       organizationId: shop.organizationId,
       eventTypeId: shop.eventTypeId,
       startsAt,

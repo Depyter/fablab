@@ -16,7 +16,7 @@ import {
   listEventTypeResourceDocs,
   listOccurrenceDocsByOrgWindow,
   listOccurrenceDocsByTypeWindow,
-} from "../events/service";
+} from "../events/helpers";
 import { resolveFileRefForStorageId } from "../filesGateway/helpers";
 import {
   getActiveOrganizationBySlug,

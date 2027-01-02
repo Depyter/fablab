@@ -41,7 +41,7 @@ function WorkshopCard({
 }) {
   const accent = workshopAccent(service.slug);
   const cancelOccurrence = useConvexMutation(
-    api.events.occurrences.cancelOccurrence,
+    api.events.mutations.cancelOccurrence,
   );
   return (
     <ListCard
@@ -135,12 +135,12 @@ export function OccurrencesSection() {
     string | null
   >(null);
   const occurrencesQuery = useQuery(
-    convexQuery(api.events.occurrences.listUpcomingOccurrences, {
+    convexQuery(api.events.queries.listUpcomingOccurrences, {
       limit: 100,
     }),
   );
   const eventTypesQuery = useQuery(
-    convexQuery(api.events.eventTypes.listEventTypes, {}),
+    convexQuery(api.events.queries.listEventTypes, {}),
   );
   const priceBooksQuery = useQuery(
     convexQuery(api.catalog.queries.listPriceBooks, {}),

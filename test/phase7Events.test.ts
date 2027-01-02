@@ -115,7 +115,7 @@ const createOcc = (
     materialIds?: Id<"catalogMaterials">[];
   } = {},
 ) =>
-  ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+  ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
     organizationId: orgId,
     eventTypeId,
     startsAt,
@@ -134,7 +134,7 @@ const updateOcc = (
     endsAt?: number;
   } = {},
 ) =>
-  actor.mutation(api.events.occurrences.updateOccurrence, {
+  actor.mutation(api.events.mutations.updateOccurrence, {
     organizationId: orgId,
     occurrenceId,
     ...extra,
@@ -145,7 +145,7 @@ const cancelOcc = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+  ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
     organizationId: orgId,
     occurrenceId,
   });
@@ -155,7 +155,7 @@ const archiveType = (
   orgId: Id<"organizations">,
   eventTypeId: Id<"eventTypes">,
 ) =>
-  ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+  ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
     organizationId: orgId,
     eventTypeId,
   });
@@ -165,7 +165,7 @@ const regFor = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  actor.mutation(api.events.registrations.registerForOccurrence, {
+  actor.mutation(api.events.mutations.registerForOccurrence, {
     organizationId: orgId,
     occurrenceId,
   });
@@ -175,7 +175,7 @@ const listSeries = (
   orgId: Id<"organizations">,
   seriesId: Id<"eventSeries">,
 ) =>
-  ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+  ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
     organizationId: orgId,
     seriesId,
   });
@@ -189,7 +189,7 @@ const listWorkshops = (
     startTime?: number;
   } = {},
 ) =>
-  actor.query(api.events.workshopEvents.listWorkshopEvents, {
+  actor.query(api.events.queries.listWorkshopEvents, {
     organizationId: orgId,
     ...extra,
   });
@@ -259,12 +259,12 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       name: "Single Class",
       slug: "single-class",
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId: orgId,
       eventTypeId,
       resourceIds: [r1],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId: orgId,
       eventTypeId,
       materialIds: [m1],
@@ -369,7 +369,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     }
 
     await rejects(
-      ctx.tHarley.mutation(api.events.occurrences.createOccurrence, {
+      ctx.tHarley.mutation(api.events.mutations.createOccurrence, {
         organizationId: orgId,
         eventTypeId,
         startsAt: start + 3 * DAY_MS,
@@ -400,7 +400,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     await archiveType(ctx, orgId, eventTypeId);
     expect(
       (
-        await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+        await ctx.tMaker.query(api.events.queries.getEventType, {
           organizationId: orgId,
           eventTypeId,
         })
@@ -425,7 +425,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     );
     expect(
       (
-        await ctx.tMaker.query(api.events.eventTypes.listEventTypes, {
+        await ctx.tMaker.query(api.events.queries.listEventTypes, {
           organizationId: orgId,
         })
       ).some((row) => row._id === eventTypeId),
@@ -726,7 +726,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     );
 
     const completedOcc = await makeOcc(2);
-    await ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
       organizationId: orgId,
       occurrenceId: completedOcc.occurrenceId,
     });
@@ -747,14 +747,14 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     });
     const danaReg = await regFor(dana.t, orgId, target.occurrenceId);
     const eveReg = await regFor(eve.t, orgId, target.occurrenceId);
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: orgId,
       registrationId: eveReg.registrationId,
     });
-    await ctx.tMaker.mutation(
-      api.events.registrations.markAttendedRegistration,
-      { organizationId: orgId, registrationId: eveReg.registrationId },
-    );
+    await ctx.tMaker.mutation(api.events.mutations.markAttendedRegistration, {
+      organizationId: orgId,
+      registrationId: eveReg.registrationId,
+    });
 
     const preExisting = await ctx.t.run(async (c) => ({
       notificationId: await c.db.insert("notifications", {
@@ -916,12 +916,12 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       slug: "pottery",
       priceBookId,
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId: orgId,
       eventTypeId,
       resourceIds: [resourceId],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId: orgId,
       eventTypeId,
       materialIds: [materialId],
@@ -1300,7 +1300,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     const reg = await regFor(ctx.tHarley, orgId, occurrenceId);
 
     const mine = await ctx.tHarley.query(
-      api.events.registrations.getMyRegistrations,
+      api.events.queries.getMyRegistrations,
       {},
     );
     expect(mine).toHaveLength(1);
@@ -1310,7 +1310,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       eventTypeName: "Available Workshop",
     });
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId,
       availability: "unavailable",
@@ -1318,7 +1318,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
     for (const call of [
       () => regFor(ctx.tHarley, orgId, occurrenceId),
       () =>
-        ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
+        ctx.tHarley.mutation(api.events.mutations.transferRegistration, {
           organizationId: orgId,
           registrationId: reg.registrationId,
           targetProfileId: dana.id,
@@ -1349,10 +1349,10 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       membershipId: harleyMembership.membershipId,
     });
     expect(
-      await ctx.tHarley.query(api.events.registrations.getMyRegistrations, {}),
+      await ctx.tHarley.query(api.events.queries.getMyRegistrations, {}),
     ).toEqual([]);
     await rejects(
-      ctx.tHarley.query(api.events.registrations.getMyRegistrations, {
+      ctx.tHarley.query(api.events.queries.getMyRegistrations, {
         organizationId: orgId,
       }),
       /Not a member/,
@@ -1365,7 +1365,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       { privileges: [] },
     );
     await rejects(
-      lonely.t.query(api.events.registrations.getMyRegistrations, {}),
+      lonely.t.query(api.events.queries.getMyRegistrations, {}),
       /Organization required/,
     );
     await flushScheduledFunctions(ctx.t);

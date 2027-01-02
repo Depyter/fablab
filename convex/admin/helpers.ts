@@ -14,7 +14,7 @@ import {
   getOccurrenceById,
   listOccurrenceDocsByOrgWindow,
   listRegistrationDocsByOrgStatus,
-} from "../events/service";
+} from "../events/helpers";
 import { getStaffInboxFilesAttentionProjection } from "../filesGateway/helpers";
 import { getProfileDisplayName } from "../identity/helpers";
 import { compareStrings, sliceLookaheadPage } from "../lib/invariants";

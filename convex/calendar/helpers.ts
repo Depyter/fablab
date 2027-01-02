@@ -19,7 +19,7 @@ import {
   getOccurrenceById,
   listEventTypeDocsForOrgByStatus,
   listOccurrenceDocsByOrgWindow,
-} from "../events/service";
+} from "../events/helpers";
 import { getProfileDisplayName } from "../identity/helpers";
 import { compareByCreationAsc, compareStrings } from "../lib/invariants";
 import { isModerationVisible } from "../lib/moderationState";

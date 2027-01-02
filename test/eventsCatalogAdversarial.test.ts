@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { checkInCodeFor } from "../convex/events/service/registrations";
+import { checkInCodeFor } from "../convex/events/helpers";
 import {
   addMember,
   createEventType,
@@ -29,7 +29,7 @@ const makeOccurrence = async (
   startsAt: number,
 ) =>
   (
-    await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
       organizationId,
       eventTypeId,
       startsAt,
@@ -42,7 +42,7 @@ const registerOcc = (
   organizationId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  actor.mutation(api.events.registrations.registerForOccurrence, {
+  actor.mutation(api.events.mutations.registerForOccurrence, {
     organizationId,
     occurrenceId,
   });
@@ -133,7 +133,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       201,
     );
     await expect(
-      ctx.tHarley.mutation(api.events.registrations.cancelRegistration, {
+      ctx.tHarley.mutation(api.events.mutations.cancelRegistration, {
         organizationId,
         registrationId: reg.registrationId,
       }),
@@ -164,7 +164,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       501,
     );
     await expect(
-      ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
+      ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
         organizationId,
         occurrenceId,
       }),
@@ -220,7 +220,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       });
     });
     const cancelled = await ctx.tHarley.mutation(
-      api.events.registrations.cancelRegistration,
+      api.events.mutations.cancelRegistration,
       {
         organizationId,
         registrationId: seat.registrationId,
@@ -250,7 +250,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       c.db.patch("userProfile", dana.id, { accountDeletedAt: Date.now() }),
     );
     await expect(
-      ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
+      ctx.tHarley.mutation(api.events.mutations.transferRegistration, {
         organizationId,
         registrationId: reg.registrationId,
         targetProfileId: dana.id,
@@ -382,12 +382,12 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       slug: "archived-viewer-workshop",
     });
     const get = (actor: TestActor) =>
-      actor.query(api.events.eventTypes.getEventType, {
+      actor.query(api.events.queries.getEventType, {
         organizationId,
         eventTypeId,
       });
     expect((await get(ctx.tHarley))._id).toBe(eventTypeId);
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
       organizationId,
       eventTypeId,
     });
@@ -424,13 +424,13 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       },
     );
     const setResources = (resourceIds: Array<Id<"catalogResources">>) =>
-      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
         organizationId,
         eventTypeId,
         resourceIds,
       });
     const setMaterials = (materialIds: Array<Id<"catalogMaterials">>) =>
-      ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+      ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
         organizationId,
         eventTypeId,
         materialIds,
@@ -620,7 +620,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     });
 
     const checkIn = (code: string) =>
-      ctx.tMaker.mutation(api.events.registrations.checkInByCode, {
+      ctx.tMaker.mutation(api.events.mutations.checkInByCode, {
         organizationId,
         code,
       });
@@ -648,14 +648,14 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       slug: "timezone-lock-class",
     });
     const setTz = (timeZone: string) =>
-      ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+      ctx.tMaker.mutation(api.events.mutations.updateEventType, {
         organizationId,
         eventTypeId,
         timeZone,
       });
     await setTz("UTC");
     const start = nextMonday9am();
-    await ctx.tMaker.mutation(api.events.occurrences.createEventSeries, {
+    await ctx.tMaker.mutation(api.events.mutations.createEventSeries, {
       organizationId,
       eventTypeId,
       firstStartTime: start,

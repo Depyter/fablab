@@ -5,7 +5,7 @@ import { assertCents, currencyExponent } from "../../../shared/money";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { getOccurrenceById } from "../../events/service";
+import { getOccurrenceById } from "../../events/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,

@@ -339,7 +339,7 @@ describe("strict allowlist DTO boundary", () => {
     const ctx = await setupUsers();
     const fixture = await setupDtoFixture(ctx);
     const listRegs = (a: TestActor) =>
-      a.query(api.events.registrations.listRegistrationsForOccurrence, {
+      a.query(api.events.queries.listRegistrationsForOccurrence, {
         organizationId: fixture.organizationId,
         occurrenceId: fixture.occurrenceId,
       });
@@ -377,7 +377,7 @@ describe("strict allowlist DTO boundary", () => {
     });
 
     const mine = await ctx.tHarley.query(
-      api.events.registrations.getMyRegistrations,
+      api.events.queries.getMyRegistrations,
       {},
     );
     expect(mine).toHaveLength(1);

@@ -14,7 +14,7 @@ import {
   isSeatHoldingStatus,
   listRegistrationDocsByOrgStatus,
   summarizeFeedbackForOrg,
-} from "../events/service";
+} from "../events/helpers";
 import { getProfileDisplayName } from "../identity/helpers";
 import {
   assertEpochMs,

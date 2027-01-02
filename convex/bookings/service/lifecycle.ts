@@ -22,7 +22,7 @@ import {
   getOccurrenceById,
   listRegistrationsForOccurrenceParticipant,
   syncOccurrenceSeat,
-} from "../../events/service";
+} from "../../events/helpers";
 import {
   type Actor,
   actorEffectiveOrgRole,

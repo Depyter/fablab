@@ -64,7 +64,7 @@ async function setupFabShop(ctx: TestSetup, name: string): Promise<FabShop> {
     },
   );
   const { eventTypeId: fabEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
     {
       organizationId,
       name: "Fab Service",

@@ -260,7 +260,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
     capacity: 6,
     visibility: "public",
   });
-  await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+  await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
     organizationId,
     eventTypeId: archivedEventTypeId,
   });
@@ -269,7 +269,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
   const occurrenceEndsAt = startTime + HOUR_MS;
   const makeOcc = async (etId: Id<"eventTypes">) =>
     (
-      await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+      await ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
         organizationId,
         eventTypeId: etId,
         startsAt: startTime,
@@ -319,7 +319,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
       initialStockMilli: 1000,
     },
   );
-  await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+  await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
     organizationId,
     eventTypeId,
     materialIds: [materialId],
@@ -799,10 +799,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toMatchObject({ taskId: null, bypassed: true }),
   },
   {
-    ref: "api.events.eventTypes.getEventTypeBySlug",
+    ref: "api.events.queries.getEventTypeBySlug",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.events.eventTypes.getEventTypeBySlug, {
+      a.query(api.events.queries.getEventTypeBySlug, {
         ...orgArg(fx),
         slug: fx.eventTypeSlug,
       }),
@@ -813,9 +813,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.events.eventTypes.listEventTypes",
+    ref: "api.events.queries.listEventTypes",
     access: "member",
-    call: (a, fx) => a.query(api.events.eventTypes.listEventTypes, orgArg(fx)),
+    call: (a, fx) => a.query(api.events.queries.listEventTypes, orgArg(fx)),
     assertAllowed: (r, fx) =>
       expect(r).toEqual(
         expect.arrayContaining([
@@ -824,20 +824,20 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       ),
   },
   {
-    ref: "api.events.feedback.getMyFeedback",
+    ref: "api.events.queries.getMyFeedback",
     access: "member",
     call: (a, fx) =>
-      a.query(api.events.feedback.getMyFeedback, {
+      a.query(api.events.queries.getMyFeedback, {
         ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
     assertAllowed: expectNull,
   },
   {
-    ref: "api.events.occurrences.listUpcomingOccurrences",
+    ref: "api.events.queries.listUpcomingOccurrences",
     access: "member",
     call: (a, fx) =>
-      a.query(api.events.occurrences.listUpcomingOccurrences, orgArg(fx)),
+      a.query(api.events.queries.listUpcomingOccurrences, orgArg(fx)),
     assertAllowed: (r, fx) =>
       expect(r).toEqual(
         expect.arrayContaining([
@@ -846,10 +846,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       ),
   },
   {
-    ref: "api.events.registrations.exportOccurrenceCsv",
+    ref: "api.events.queries.exportOccurrenceCsv",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.events.registrations.exportOccurrenceCsv, {
+      a.query(api.events.queries.exportOccurrenceCsv, {
         ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
@@ -860,11 +860,11 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.events.registrations.registerForOccurrence",
+    ref: "api.events.mutations.registerForOccurrence",
     access: "member",
     expiredBanAllowed: true,
     call: (a, fx) =>
-      a.mutation(api.events.registrations.registerForOccurrence, {
+      a.mutation(api.events.mutations.registerForOccurrence, {
         ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
       }),
@@ -875,10 +875,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.events.workshopEvents.listWorkshopEvents",
+    ref: "api.events.queries.listWorkshopEvents",
     access: "member",
-    call: (a, fx) =>
-      a.query(api.events.workshopEvents.listWorkshopEvents, orgArg(fx)),
+    call: (a, fx) => a.query(api.events.queries.listWorkshopEvents, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         upcoming: expect.any(Array),

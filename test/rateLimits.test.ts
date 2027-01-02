@@ -67,7 +67,7 @@ describe("per-endpoint rate limit buckets", () => {
     });
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId,
         eventTypeId,
@@ -76,19 +76,19 @@ describe("per-endpoint rate limit buckets", () => {
       },
     );
     const reg = await u1.t.mutation(
-      api.events.registrations.registerForOccurrence,
+      api.events.mutations.registerForOccurrence,
       { organizationId, occurrenceId },
     );
 
     for (let i = 0; i < 5; i++) {
-      await staff.t.mutation(api.events.registrations.transferRegistration, {
+      await staff.t.mutation(api.events.mutations.transferRegistration, {
         organizationId,
         registrationId: reg.registrationId,
         targetProfileId: i % 2 === 0 ? u2.id : u1.id,
       });
     }
     await expect(
-      staff.t.mutation(api.events.registrations.transferRegistration, {
+      staff.t.mutation(api.events.mutations.transferRegistration, {
         organizationId,
         registrationId: reg.registrationId,
         targetProfileId: u1.id,
@@ -114,7 +114,7 @@ describe("per-endpoint rate limit buckets", () => {
     const start = nextMonday9am();
     for (let i = 0; i < 6; i++) {
       const { occurrenceId } = await ctx.tMaker.mutation(
-        api.events.occurrences.createOccurrence,
+        api.events.mutations.createOccurrence,
         {
           organizationId,
           eventTypeId,
@@ -123,7 +123,7 @@ describe("per-endpoint rate limit buckets", () => {
         },
       );
       const reg = await limiter.t.mutation(
-        api.events.registrations.registerForOccurrence,
+        api.events.mutations.registerForOccurrence,
         { organizationId, occurrenceId },
       );
       await ctx.t.run(async (c) => {
@@ -133,7 +133,7 @@ describe("per-endpoint rate limit buckets", () => {
         await c.db.patch("occurrences", occurrenceId, { status: "completed" });
       });
       if (i < 5) {
-        await limiter.t.mutation(api.events.feedback.submitFeedback, {
+        await limiter.t.mutation(api.events.mutations.submitFeedback, {
           organizationId,
           occurrenceId,
           rating: 5,
@@ -141,7 +141,7 @@ describe("per-endpoint rate limit buckets", () => {
         });
       } else {
         await expect(
-          limiter.t.mutation(api.events.feedback.submitFeedback, {
+          limiter.t.mutation(api.events.mutations.submitFeedback, {
             organizationId,
             occurrenceId,
             rating: 5,
@@ -162,7 +162,7 @@ describe("per-endpoint rate limit buckets", () => {
     });
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId,
         eventTypeId,

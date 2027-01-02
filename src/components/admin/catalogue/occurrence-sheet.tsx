@@ -31,10 +31,10 @@ export function OccurrenceSheet({
 }) {
   const [editing, setEditing] = useState(false);
   const updateOccurrence = useConvexMutation(
-    api.events.occurrences.updateOccurrence,
+    api.events.mutations.updateOccurrence,
   );
   const cancelOccurrence = useConvexMutation(
-    api.events.occurrences.cancelOccurrence,
+    api.events.mutations.cancelOccurrence,
   );
   const { pending, run } = useAdminAction();
   const finishEditing = () => setEditing(false);

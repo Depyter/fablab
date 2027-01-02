@@ -5,7 +5,7 @@ import * as fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { checkInCodeFor } from "../convex/events/service/registrations";
+import { checkInCodeFor } from "../convex/events/helpers";
 import { DAY_MS, HOUR_MS } from "./fixtures";
 import { setupUsers } from "./helper";
 import { enableUnmoderatedTextForTests } from "./testEnv";
@@ -894,7 +894,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           unitName: "hour",
         });
         const { eventTypeId } = await owner.mutation(
-          api.events.eventTypes.createEventType,
+          api.events.mutations.createEventType,
           {
             organizationId,
             name: `Stateful Service Type ${runId}`,
@@ -1435,7 +1435,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           amountCents: 12_000,
         });
         const { eventTypeId } = await owner.mutation(
-          api.events.eventTypes.createEventType,
+          api.events.mutations.createEventType,
           {
             organizationId,
             name: `Stateful Seat Event ${runId}`,
@@ -1448,7 +1448,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           },
         );
         const { occurrenceId } = await owner.mutation(
-          api.events.occurrences.createOccurrence,
+          api.events.mutations.createOccurrence,
           {
             organizationId,
             eventTypeId,
@@ -1464,12 +1464,12 @@ describe("stateful booking stock and seats (fast-check)", () => {
           return s;
         };
         const registerOcc = (actor: Actor) =>
-          actor.mutation(api.events.registrations.registerForOccurrence, {
+          actor.mutation(api.events.mutations.registerForOccurrence, {
             organizationId,
             occurrenceId,
           });
         const cancelReg = (actor: Actor, registrationId: Id<"registrations">) =>
-          actor.mutation(api.events.registrations.cancelRegistration, {
+          actor.mutation(api.events.mutations.cancelRegistration, {
             organizationId,
             registrationId,
           });
@@ -1478,7 +1478,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           registrationId: Id<"registrations">,
           targetProfileId: Id<"userProfile">,
         ) =>
-          actor.mutation(api.events.registrations.transferRegistration, {
+          actor.mutation(api.events.mutations.transferRegistration, {
             organizationId,
             registrationId,
             targetProfileId,
@@ -1488,7 +1488,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           endsAt?: number;
           capacity?: number;
         }) =>
-          owner.mutation(api.events.occurrences.updateOccurrence, {
+          owner.mutation(api.events.mutations.updateOccurrence, {
             organizationId,
             occurrenceId,
             ...patch,
@@ -1783,7 +1783,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
             }
           } else if (op.kind === "cancelOccurrence") {
             const call = () =>
-              owner.mutation(api.events.occurrences.cancelOccurrence, {
+              owner.mutation(api.events.mutations.cancelOccurrence, {
                 organizationId,
                 occurrenceId,
               });
@@ -1836,7 +1836,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
               );
             } else if (op.operation === "approve") {
               await reject(
-                owner.mutation(api.events.registrations.approveRegistration, {
+                owner.mutation(api.events.mutations.approveRegistration, {
                   organizationId,
                   registrationId: reg._id,
                 }),
@@ -1844,7 +1844,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
               );
             } else {
               await reject(
-                owner.mutation(api.events.registrations.rejectRegistration, {
+                owner.mutation(api.events.mutations.rejectRegistration, {
                   organizationId,
                   registrationId: reg._id,
                 }),

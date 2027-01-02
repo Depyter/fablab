@@ -51,7 +51,7 @@ async function makeOccurrence(
   extra: { endsAt?: number; resourceIds?: Id<"catalogResources">[] } = {},
 ) {
   const { occurrenceId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createOccurrence,
+    api.events.mutations.createOccurrence,
     {
       organizationId,
       eventTypeId,
@@ -403,7 +403,7 @@ describe("Catalog review: price books", () => {
     await expect(archive(referencedBookId)).rejects.toThrow(
       /referenced by an event type/,
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
       organizationId,
       eventTypeId,
     });
@@ -607,7 +607,7 @@ describe("Catalog review: resources and materials", () => {
       await expect(update(patch)).rejects.toThrow(/committed usage/);
     }
 
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId,
       occurrenceId,
     });
@@ -659,7 +659,7 @@ describe("Catalog review: resources and materials", () => {
       }),
     ).rejects.toThrow(/upcoming occurrences/);
 
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId,
       occurrenceId,
     });

@@ -34,7 +34,7 @@ import {
   applyEventTypeModerationState,
   clearEventTypeModerationTaskReference,
   getEventTypeById,
-} from "../events/service";
+} from "../events/helpers";
 import {
   applyFileModeration,
   clearFileModerationTaskReference,

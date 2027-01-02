@@ -168,7 +168,7 @@ describe("read-model truncation contracts", () => {
       true,
     );
     const listUpcoming = (organizationId: OrgId, limit: number) =>
-      ctx.tMaker.query(api.events.occurrences.listUpcomingOccurrences, {
+      ctx.tMaker.query(api.events.queries.listUpcomingOccurrences, {
         organizationId,
         limit,
       });

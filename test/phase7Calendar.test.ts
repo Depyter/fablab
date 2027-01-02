@@ -242,7 +242,7 @@ describe("Phase 7.2 calendar read model", () => {
 
     const start = nextMonday9am();
     const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId,
         eventTypeId: alphaTypeId,

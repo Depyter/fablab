@@ -8,7 +8,7 @@ import {
   getEventTypeById,
   getOccurrenceById,
   listEventTypeResourceDocs,
-} from "../../events/service";
+} from "../../events/helpers";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {
   assertEpochMs,

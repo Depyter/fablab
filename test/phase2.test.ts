@@ -31,7 +31,7 @@ async function setupSeriesOcc(
   const { firstStart = nextMonday9am(), ...typeOpts } = opts;
   const eventTypeId = await createEventType(ctx, organizationId, typeOpts);
   const { seriesId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createEventSeries,
+    api.events.mutations.createEventSeries,
     {
       organizationId,
       eventTypeId,
@@ -40,7 +40,7 @@ async function setupSeriesOcc(
     },
   );
   const occ = (
-    await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+    await ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
       organizationId,
       seriesId,
     })
@@ -55,7 +55,7 @@ const register = (
   occurrenceId: Id<"occurrences">,
   formResponses?: string,
 ) =>
-  actor.mutation(api.events.registrations.registerForOccurrence, {
+  actor.mutation(api.events.mutations.registerForOccurrence, {
     organizationId,
     occurrenceId,
     ...(formResponses !== undefined ? { formResponses } : {}),
@@ -66,7 +66,7 @@ const listSeriesOccs = (
   organizationId: Id<"organizations">,
   seriesId: Id<"eventSeries">,
 ) =>
-  ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+  ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
     organizationId,
     seriesId,
   });
@@ -113,7 +113,7 @@ describe("Phase 2 events: types, series, occurrences", () => {
       byWeekday: [1, 3],
       recurrenceCount: 4,
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId,
       eventTypeId,
       resourceIds: [resourceId],
@@ -127,7 +127,7 @@ describe("Phase 2 events: types, series, occurrences", () => {
       firstEndTime: firstStart + 2 * HOUR_MS,
     };
     const series = await ctx.tMaker.mutation(
-      api.events.occurrences.createEventSeries,
+      api.events.mutations.createEventSeries,
       seriesArgs,
     );
     expect(series.inserted).toBe(4);
@@ -144,7 +144,7 @@ describe("Phase 2 events: types, series, occurrences", () => {
     }
 
     const second = await ctx.tMaker.mutation(
-      api.events.occurrences.createEventSeries,
+      api.events.mutations.createEventSeries,
       seriesArgs,
     );
     expect(second.inserted).toBe(0);
@@ -171,13 +171,13 @@ describe("Phase 2 events: types, series, occurrences", () => {
     expect(second.status).toBe("waitlisted");
 
     const cancelled = await ctx.tHarley.mutation(
-      api.events.registrations.cancelRegistration,
+      api.events.mutations.cancelRegistration,
       { organizationId, registrationId: first.registrationId },
     );
     expect(cancelled.promotedRegistrationId).toBe(second.registrationId);
 
     const mine = await ctx.tMaker.query(
-      api.events.registrations.getMyRegistrations,
+      api.events.queries.getMyRegistrations,
       {},
     );
     expect(mine[0]?.status).toBe("registered");
@@ -198,13 +198,13 @@ describe("Phase 2 events: types, series, occurrences", () => {
     expect(first.status).toBe("registered");
     expect(second.status).toBe("waitlisted");
 
-    await ctx.tMaker.mutation(api.events.registrations.markNoShowRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.markNoShowRegistration, {
       organizationId,
       registrationId: first.registrationId,
     });
 
     const regs = await ctx.tMaker.query(
-      api.events.registrations.listRegistrationsForOccurrence,
+      api.events.queries.listRegistrationsForOccurrence,
       { organizationId, occurrenceId: occ._id },
     );
     const byId = new Map(regs.map((r) => [r._id, r.status]));
@@ -215,12 +215,12 @@ describe("Phase 2 events: types, series, occurrences", () => {
       (await listSeriesOccs(ctx, organizationId, seriesId))[0]?.registeredCount,
     ).toBe(1);
 
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId,
       registrationId: second.registrationId,
     });
     await expect(
-      ctx.tMaker.mutation(api.events.registrations.cancelRegistration, {
+      ctx.tMaker.mutation(api.events.mutations.cancelRegistration, {
         organizationId,
         registrationId: second.registrationId,
       }),
@@ -257,22 +257,22 @@ describe("Phase 2 events: types, series, occurrences", () => {
     );
     expect(reg.status).toBe("registered");
 
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId,
       registrationId: reg.registrationId,
     });
-    await ctx.tMaker.mutation(
-      api.events.registrations.markAttendedRegistration,
-      { organizationId, registrationId: reg.registrationId },
-    );
+    await ctx.tMaker.mutation(api.events.mutations.markAttendedRegistration, {
+      organizationId,
+      registrationId: reg.registrationId,
+    });
     await expect(
-      ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+      ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
         organizationId,
         registrationId: reg.registrationId,
       }),
     ).rejects.toThrow(/Cannot move registration/);
 
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId,
       occurrenceId: occ._id,
     });
@@ -510,7 +510,7 @@ describe("Phase 2 review regressions", () => {
     });
 
     const first = await register(ctx.tHarley, organizationId, occ._id);
-    await ctx.tHarley.mutation(api.events.registrations.cancelRegistration, {
+    await ctx.tHarley.mutation(api.events.mutations.cancelRegistration, {
       organizationId,
       registrationId: first.registrationId,
     });
@@ -534,12 +534,12 @@ describe("Phase 2 review regressions", () => {
     const second = await register(ctx.tMaker, organizationId, occ._id);
     expect(second.status).toBe("waitlisted");
 
-    await ctx.tMaker.mutation(api.events.registrations.markNoShowRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.markNoShowRegistration, {
       organizationId,
       registrationId: first.registrationId,
     });
     const mine = await ctx.tMaker.query(
-      api.events.registrations.getMyRegistrations,
+      api.events.queries.getMyRegistrations,
       {},
     );
     expect(mine[0]?.status).toBe("registered");
@@ -560,12 +560,12 @@ describe("Phase 2 review regressions", () => {
     );
 
     const memberTypes = await ctx.tHarley.query(
-      api.events.eventTypes.listEventTypes,
+      api.events.queries.listEventTypes,
       { organizationId },
     );
     expect(memberTypes.some((t) => t._id === eventTypeId)).toBe(false);
     const staffTypes = await ctx.tMaker.query(
-      api.events.eventTypes.listEventTypes,
+      api.events.queries.listEventTypes,
       { organizationId },
     );
     expect(staffTypes.some((t) => t._id === eventTypeId)).toBe(true);
@@ -574,7 +574,7 @@ describe("Phase 2 review regressions", () => {
       register(ctx.tHarley, organizationId, occ._id),
     ).rejects.toThrow(/private/);
 
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
       organizationId,
       eventTypeId,
     });
@@ -604,7 +604,7 @@ describe("Phase 2 review regressions", () => {
     });
     const monday = nextMonday9am();
     await expect(
-      ctx.tMaker.mutation(api.events.occurrences.createEventSeries, {
+      ctx.tMaker.mutation(api.events.mutations.createEventSeries, {
         organizationId,
         eventTypeId,
         firstStartTime: monday,
@@ -614,7 +614,7 @@ describe("Phase 2 review regressions", () => {
 
     const wednesday = monday + 2 * DAY_MS;
     const { seriesId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createEventSeries,
+      api.events.mutations.createEventSeries,
       {
         organizationId,
         eventTypeId,

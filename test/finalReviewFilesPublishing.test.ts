@@ -758,7 +758,7 @@ describe("final review: booking attachment precheck oracle", () => {
       unitName: "hour",
     });
     const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId,
         name: "Mime Oracle Service",

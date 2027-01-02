@@ -835,7 +835,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
     );
     const start = nextMonday9am();
     const makeOcc = (offsetDays: number) =>
-      e.m.mutation(api.events.occurrences.createOccurrence, {
+      e.m.mutation(api.events.mutations.createOccurrence, {
         organizationId: orgId,
         eventTypeId,
         startsAt: start + offsetDays * DAY_MS,
@@ -855,7 +855,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
       "UNVER-OCC-1",
     );
     expect(unverified.paymentStatus).toBe("unverified");
-    await e.m.mutation(api.events.occurrences.cancelOccurrence, {
+    await e.m.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId: occ1.occurrenceId,
     });

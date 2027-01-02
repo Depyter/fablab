@@ -8,7 +8,7 @@ import { getResourceById } from "../../catalog/helpers";
 import {
   getEventTypeById,
   listOccurrenceDocsByTypeWindow,
-} from "../../events/service";
+} from "../../events/helpers";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,

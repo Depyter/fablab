@@ -117,7 +117,7 @@ const occ = async (
   resourceIds: Id<"catalogResources">[],
 ) =>
   (
-    await ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
       organizationId,
       eventTypeId,
       startsAt,
@@ -136,7 +136,7 @@ const setRes = (
   eventTypeId: Id<"eventTypes">,
   resourceIds: Id<"catalogResources">[],
 ) =>
-  ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+  ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
     eventTypeId,
     resourceIds,
   });
@@ -543,7 +543,7 @@ describe("final review capacity regressions", () => {
       [ln(start, end, { resourceId: sharedResource, quantity: 1 })],
     );
     const moved = await ctx.tMaker.mutation(
-      api.events.occurrences.updateOccurrence,
+      api.events.mutations.updateOccurrence,
       {
         organizationId: shop.organizationId,
         occurrenceId,
@@ -586,7 +586,7 @@ describe("final review capacity regressions", () => {
       ],
     });
     await expect(
-      ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
+      ctx.tMaker.mutation(api.events.mutations.updateOccurrence, {
         organizationId: shop.organizationId,
         occurrenceId: occurrenceTwo,
         startsAt: newStartTwo,

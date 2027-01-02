@@ -7,7 +7,7 @@ import {
   getResourceById,
   listPriceBookRows,
 } from "../convex/catalog/helpers";
-import { summarizeFeedbackForOrg } from "../convex/events/service/feedback";
+import { summarizeFeedbackForOrg } from "../convex/events/helpers";
 import {
   getMembershipForOrgUser,
   getOrganizationById,

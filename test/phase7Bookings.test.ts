@@ -121,7 +121,7 @@ async function createBookingEnv(name: string) {
     },
   );
   const { eventTypeId: fabEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
     {
       organizationId: orgId,
       name: "Fab Service",
@@ -134,7 +134,7 @@ async function createBookingEnv(name: string) {
     },
   );
   const { eventTypeId: flatEventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
     {
       organizationId: orgId,
       name: "Workshop Service",
@@ -306,7 +306,7 @@ async function createBookingEnv(name: string) {
         resourceIds?: Array<Id<"catalogResources">>;
       },
     ) =>
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+      ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
         organizationId: orgId,
         eventTypeId,
         startsAt,
@@ -455,7 +455,7 @@ async function createBookingEnv(name: string) {
       visibility?: "public" | "private" | "unlisted";
       availability?: "available" | "unavailable";
     }) =>
-      ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+      ctx.tMaker.mutation(api.events.mutations.updateEventType, {
         organizationId: orgId,
         eventTypeId: flatEventTypeId,
         ...patch,
@@ -672,7 +672,7 @@ describe("Phase 7.2 booking creation + service pricing", () => {
     );
 
     const { eventTypeId: noBookType } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "No Book",
@@ -694,7 +694,7 @@ describe("Phase 7.2 booking creation + service pricing", () => {
     const b = await createBookingEnv("Fabrication Booking Lab");
     const { ctx, shop, orgId, start } = b;
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId: shop.fabEventTypeId,
       availableDays: [1],
@@ -856,7 +856,7 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
     expect(audits.some((a) => a.action === "booking.statusChanged")).toBe(true);
 
     const { eventTypeId: noBookType } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "No Book Type",
@@ -1643,7 +1643,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     ).rejects.toThrow(/end time does not match/);
 
     const { eventTypeId: formTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "Form Event",
@@ -1983,7 +1983,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     const beforeTotal = (await b.doc(booking.bookingId))?.totalCents;
     const newStart = start + 4 * HOUR_MS;
     const newEnd = start + 6 * HOUR_MS;
-    await ctx.tMaker.mutation(api.events.occurrences.updateOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.updateOccurrence, {
       organizationId: orgId,
       occurrenceId,
       startsAt: newStart,
@@ -2016,7 +2016,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     );
     await b.go(ctx.tMaker, completedBooking.bookingId, "approved");
     await b.go(ctx.tMaker, completedBooking.bookingId, "completed");
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId: completedOcc,
     });
@@ -2044,7 +2044,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       start + 2 * DAY_MS,
       { occurrenceId: removedActorOcc },
     );
-    await shop.dana.t.mutation(api.events.occurrences.cancelOccurrence, {
+    await shop.dana.t.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId: removedActorOcc,
     });
@@ -2325,7 +2325,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       "Shared across two services",
     );
     const { eventTypeId: secondFabId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "Fab Service Two",
@@ -2338,7 +2338,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       },
     );
     for (const eventTypeId of [shop.fabEventTypeId, secondFabId]) {
-      await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
         eventTypeId,
         resourceIds: [sharedPrinterId],
       });

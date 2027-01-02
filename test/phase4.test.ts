@@ -711,7 +711,7 @@ describe("Phase 4 comms + notify", () => {
 
     const start = nextMonday9am() + 7 * DAY_MS;
     const { seriesId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createEventSeries,
+      api.events.mutations.createEventSeries,
       {
         organizationId: orgId,
         eventTypeId,
@@ -720,7 +720,7 @@ describe("Phase 4 comms + notify", () => {
       },
     );
     const occurrence = (
-      await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+      await ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
         organizationId: orgId,
         seriesId,
       })

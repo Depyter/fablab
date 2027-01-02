@@ -32,7 +32,7 @@ import {
   listEventTypeMaterialDocsByMaterial,
   listEventTypeResourceDocsByResource,
   listOccurrenceDocsByOrgWindow,
-} from "../events/service";
+} from "../events/helpers";
 import type { ClaimGatewayFileIdsArgs } from "../filesGateway/helpers";
 import {
   claimGatewayFileIds,

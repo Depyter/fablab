@@ -1,12 +1,16 @@
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import * as eventsService from "../convex/events/service";
+import * as eventsService from "../convex/events/helpers";
 import {
   applyEventTypeModerationState,
   clearEventTypeModerationTaskReference,
+  countScheduledFutureOccurrencesForOrg,
+  countSeatHolding,
   getEventTypeBySlug,
   getEventTypeBySlugRaw,
   getEventTypeModerationTextsById,
+  getMyRegistrations,
+  getOccurrenceById,
   hasEventTypesReferencingPriceBook,
   listEventTypeDocsByOrgStatusVisibility,
   listEventTypeDocsForOrgByStatus,
@@ -14,27 +18,19 @@ import {
   listEventTypeMaterialDocsByMaterial,
   listEventTypeResourceDocs,
   listEventTypeResourceDocsByResource,
+  listOccurrenceDocsByOrgWindow,
+  listOccurrenceDocsByTypeWindow,
+  listRegistrationDocsByOccurrence,
+  listRegistrationDocsByOrgStatus,
+  listWorkshopEventsForViewer,
   MAX_EVENT_TYPE_LINK_SCAN,
   MAX_EVENT_TYPE_PRICE_BOOK_REF_SCAN,
   MAX_EVENT_TYPE_SCAN,
-} from "../convex/events/service/eventTypes";
-import { MAX_FEEDBACK_SCAN } from "../convex/events/service/feedback";
-import {
-  countScheduledFutureOccurrencesForOrg,
-  getOccurrenceById,
-  listOccurrenceDocsByOrgWindow,
-  listOccurrenceDocsByTypeWindow,
-  MAX_OCCURRENCE_SCAN,
-} from "../convex/events/service/occurrences";
-import {
-  countSeatHolding,
-  getMyRegistrations,
-  listRegistrationDocsByOccurrence,
-  listRegistrationDocsByOrgStatus,
+  MAX_FEEDBACK_SCAN,
   MAX_LIST_SCAN,
+  MAX_OCCURRENCE_SCAN,
   MAX_REGISTRATION_SCAN,
-} from "../convex/events/service/registrations";
-import { listWorkshopEventsForViewer } from "../convex/events/service/workshopEvents";
+} from "../convex/events/helpers";
 import {
   DAY_MS,
   HOUR_MS,

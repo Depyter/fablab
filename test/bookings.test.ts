@@ -226,7 +226,7 @@ describe("Phase 3 bookings core", () => {
     });
     const firstStart = nextMonday9am();
     const { seriesId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createEventSeries,
+      api.events.mutations.createEventSeries,
       {
         organizationId: orgId,
         eventTypeId: tinyTypeId,
@@ -235,7 +235,7 @@ describe("Phase 3 bookings core", () => {
       },
     );
     const occ = (
-      await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+      await ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
         organizationId: orgId,
         seriesId,
       })
@@ -269,7 +269,7 @@ describe("Phase 3 bookings core", () => {
 
     await transition(ctx.tHarley, orgId, harleyBooking.bookingId, "cancelled");
     const regs = await ctx.tMaker.query(
-      api.events.registrations.listRegistrationsForOccurrence,
+      api.events.queries.listRegistrationsForOccurrence,
       {
         organizationId: orgId,
         occurrenceId: occ._id,

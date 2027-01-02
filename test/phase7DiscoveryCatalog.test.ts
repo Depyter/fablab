@@ -176,7 +176,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     );
 
     const { eventTypeId: workshopId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId,
         name: "Alpha Workshop",
@@ -195,12 +195,12 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
         sampleFileIds: [sample.fileId],
       },
     );
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId,
       eventTypeId: workshopId,
       resourceIds: [resourceId],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId,
       eventTypeId: workshopId,
       materialIds: [materialId],
@@ -358,7 +358,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     });
 
     const adminDetail = await ctx.tMaker.query(
-      api.events.eventTypes.getEventTypeBySlug,
+      api.events.queries.getEventTypeBySlug,
       { organizationId, slug: "alpha-workshop" },
     );
     expect(adminDetail).toMatchObject({
@@ -390,13 +390,13 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     expect(adminDetail.samples).toHaveLength(1);
     expect(adminDetail.samples[0]).not.toHaveProperty("storageId");
     await expect(
-      ctx.tHarley.query(api.events.eventTypes.getEventTypeBySlug, {
+      ctx.tHarley.query(api.events.queries.getEventTypeBySlug, {
         organizationId,
         slug: "alpha-workshop",
       }),
     ).rejects.toThrow(/insufficient-role/);
     await expect(
-      ctx.tMaker.query(api.events.eventTypes.getEventTypeBySlug, {
+      ctx.tMaker.query(api.events.queries.getEventTypeBySlug, {
         organizationId,
         slug: "missing",
       }),
@@ -476,7 +476,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
       startsAt: number,
       org = organizationId,
     ) =>
-      ctx.tMaker.mutation(api.events.occurrences.createOccurrence, {
+      ctx.tMaker.mutation(api.events.mutations.createOccurrence, {
         organizationId: org,
         eventTypeId,
         startsAt,
@@ -487,7 +487,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     const second = await createSingle(publicType, start + DAY_MS);
     await createSingle(publicType, Date.now() - 2 * DAY_MS);
     const cancelled = await createSingle(publicType, start + 2 * DAY_MS);
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId,
       occurrenceId: cancelled.occurrenceId,
     });
@@ -495,7 +495,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     await createSingle(privateType, start);
     await createSingle(otherType, start, otherOrg);
 
-    await ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
+    await ctx.tHarley.mutation(api.events.mutations.registerForOccurrence, {
       organizationId,
       occurrenceId: first.occurrenceId,
     });
@@ -1102,24 +1102,24 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       slug: "linked-type",
       priceBookId: flatBookId,
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId,
       eventTypeId: linkedType,
       resourceIds: [linkedResource],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId,
       eventTypeId: linkedType,
       materialIds: [linkedMaterial],
     });
     await expect(delRes(linkedResource)).rejects.toThrow(/event type/);
     await expect(delMat(linkedMaterial)).rejects.toThrow(/event type/);
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
       organizationId,
       eventTypeId: linkedType,
       resourceIds: [],
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+    await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
       organizationId,
       eventTypeId: linkedType,
       materialIds: [],
@@ -1174,7 +1174,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       slug: "occurrence-type",
     });
     const { occurrenceId } = await ctx.tMaker.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId,
         eventTypeId: occType,
@@ -1186,7 +1186,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     );
     await expect(delRes(occResource)).rejects.toThrow(/upcoming occurrences/);
     await expect(delMat(occMaterial)).rejects.toThrow(/upcoming occurrences/);
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId,
       occurrenceId,
     });

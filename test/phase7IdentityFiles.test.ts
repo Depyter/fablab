@@ -639,7 +639,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       organizationId: orgId,
     });
     const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "Image Workshop",
@@ -655,7 +655,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       a: TestActor,
       patch: { name?: string; imageFileIds?: Id<"fileRecords">[] },
     ) =>
-      a.mutation(api.events.eventTypes.updateEventType, {
+      a.mutation(api.events.mutations.updateEventType, {
         organizationId: orgId,
         eventTypeId,
         ...patch,

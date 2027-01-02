@@ -4,7 +4,7 @@ import {
   listPriceBookRows,
   listPriceBookRowsPage,
 } from "../convex/catalog/helpers";
-import { listEventTypeDocsByOrgStatusVisibility } from "../convex/events/service";
+import { listEventTypeDocsByOrgStatusVisibility } from "../convex/events/helpers";
 import { insertEventType, insertOrg, insertPriceBook } from "./fixtures";
 import { setupUsers } from "./helper";
 

@@ -224,7 +224,7 @@ export function CreateOccurrenceDialog({
   eventTypes: EventTypeOption[];
 }) {
   const createOccurrence = useConvexMutation(
-    api.events.occurrences.createOccurrence,
+    api.events.mutations.createOccurrence,
   );
   const { pending, run } = useAdminAction();
 

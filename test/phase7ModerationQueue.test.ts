@@ -164,7 +164,7 @@ const updEv = (
   id: EventId,
   p: { description?: string; capacity?: number },
 ) =>
-  ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+  ctx.tMaker.mutation(api.events.mutations.updateEventType, {
     organizationId: org,
     eventTypeId: id,
     ...p,
@@ -193,12 +193,12 @@ const updMat = (
   });
 
 const getEv = (a: TestActor, org: OrgId, id: EventId) =>
-  a.query(api.events.eventTypes.getEventType, {
+  a.query(api.events.queries.getEventType, {
     organizationId: org,
     eventTypeId: id,
   });
 const listEv = (a: TestActor, org: OrgId) =>
-  a.query(api.events.eventTypes.listEventTypes, { organizationId: org });
+  a.query(api.events.queries.listEventTypes, { organizationId: org });
 const getRes = (a: TestActor, org: OrgId, id: ResId) =>
   a.query(api.catalog.queries.getResource, {
     organizationId: org,
@@ -406,7 +406,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       expect(adminEv).toMatchObject({ moderationStatus: "pending" });
       omitProps(adminEv, ["imagesStorageIds", "sampleStorageIds"]);
       omitProps(
-        await ctx.tMaker.query(api.events.eventTypes.getEventTypeBySlug, {
+        await ctx.tMaker.query(api.events.queries.getEventTypeBySlug, {
           organizationId: org,
           slug: "moderated-workshop",
         }),
@@ -564,12 +564,12 @@ describe("Phase 7 queued server-side text moderation", () => {
         moderationTaskId: matTask._id,
       });
 
-      await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeResources, {
+      await ctx.tMaker.mutation(api.events.mutations.setEventTypeResources, {
         organizationId: org,
         eventTypeId: evId,
         resourceIds: [resId],
       });
-      await ctx.tMaker.mutation(api.events.eventTypes.setEventTypeMaterials, {
+      await ctx.tMaker.mutation(api.events.mutations.setEventTypeMaterials, {
         organizationId: org,
         eventTypeId: evId,
         materialIds: [matId],
@@ -921,7 +921,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       ];
       for (const [extra, pat] of badEventCases) {
         await expect(
-          ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+          ctx.tMaker.mutation(api.events.mutations.createEventType, {
             organizationId: org,
             timeZone: "Asia/Manila",
             durationMinutes: 60,
@@ -1351,7 +1351,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         priceBookId,
       });
       const { occurrenceId, eventSeriesId } = await ctx.tMaker.mutation(
-        api.events.occurrences.createOccurrence,
+        api.events.mutations.createOccurrence,
         {
           organizationId: org,
           eventTypeId: evId,
@@ -1362,11 +1362,11 @@ describe("Phase 7 queued server-side text moderation", () => {
       );
 
       const listUpcoming = (a: TestActor) =>
-        a.query(api.events.occurrences.listUpcomingOccurrences, {
+        a.query(api.events.queries.listUpcomingOccurrences, {
           organizationId: org,
         });
       const listWorkshops = (a: TestActor) =>
-        a.query(api.events.workshopEvents.listWorkshopEvents, {
+        a.query(api.events.queries.listWorkshopEvents, {
           organizationId: org,
           status: "all",
         });
@@ -1379,7 +1379,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         );
         expect(await listUpcoming(ctx.tHarley)).toEqual([]);
         await expect(
-          ctx.tHarley.query(api.events.occurrences.listOccurrencesBySeries, {
+          ctx.tHarley.query(api.events.queries.listOccurrencesBySeries, {
             organizationId: org,
             seriesId: eventSeriesId,
           }),
@@ -1429,7 +1429,7 @@ describe("Phase 7 queued server-side text moderation", () => {
             booking: { startTime: start, endTime: end },
           }),
         () =>
-          ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
+          ctx.tHarley.mutation(api.events.mutations.registerForOccurrence, {
             organizationId: org,
             occurrenceId,
           }),
@@ -1550,7 +1550,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         "booking registration",
       );
       await expect(
-        ctx.tHarley.mutation(api.events.registrations.transferRegistration, {
+        ctx.tHarley.mutation(api.events.mutations.transferRegistration, {
           organizationId: org,
           registrationId: registration._id,
           targetProfileId: ctx.makerId,
@@ -1567,7 +1567,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       expect(await listEv(ctx.tHarley, org)).toEqual([]);
       await expect(
-        ctx.tHarley.mutation(api.events.registrations.registerForOccurrence, {
+        ctx.tHarley.mutation(api.events.mutations.registerForOccurrence, {
           organizationId: org,
           occurrenceId,
         }),

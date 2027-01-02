@@ -9,7 +9,7 @@ import { getBookingById, listBookingLinesByBooking } from "../bookings/service";
 import {
   getOccurrenceById,
   listRegistrationDocsByOccurrence,
-} from "../events/service";
+} from "../events/helpers";
 import {
   getMembershipForOrgUser,
   getOrganizationById,

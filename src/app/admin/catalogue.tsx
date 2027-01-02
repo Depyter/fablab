@@ -5,11 +5,11 @@ import { pendingRoute, prefetchStatic } from "./-queries";
 export const Route = createFileRoute("/admin/catalogue")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      prefetchStatic(context, api.events.eventTypes.listEventTypes, {}),
+      prefetchStatic(context, api.events.queries.listEventTypes, {}),
       prefetchStatic(context, api.catalog.queries.listPriceBooks, {}),
       prefetchStatic(context, api.catalog.queries.listResources, {}),
       prefetchStatic(context, api.catalog.queries.listMaterials, {}),
-      prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
+      prefetchStatic(context, api.events.queries.listUpcomingOccurrences, {
         limit: 100,
       }),
       prefetchStatic(context, api.identity.queries.getOrganization, {}),

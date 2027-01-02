@@ -311,7 +311,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     }
 
     const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "Storage Event",
@@ -336,7 +336,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     );
 
     const bySlug = await ctx.tMaker.query(
-      api.events.eventTypes.getEventTypeBySlug,
+      api.events.queries.getEventTypeBySlug,
       { organizationId: orgId, slug: "storage-event" },
     );
     expect(bySlug).not.toHaveProperty("imagesStorageIds");
@@ -352,12 +352,12 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expectNoStorageLeak(bySlug, rawIds);
 
     for (const view of [
-      await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+      await ctx.tMaker.query(api.events.queries.getEventType, {
         organizationId: orgId,
         eventTypeId,
       }),
       (
-        await ctx.tMaker.query(api.events.eventTypes.listEventTypes, {
+        await ctx.tMaker.query(api.events.queries.listEventTypes, {
           organizationId: orgId,
         })
       ).find((e) => e._id === eventTypeId),
@@ -429,7 +429,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
       amountCents: 10_000,
     });
     const { eventTypeId } = await ctx.tMaker.mutation(
-      api.events.eventTypes.createEventType,
+      api.events.mutations.createEventType,
       {
         organizationId: orgId,
         name: "Storage Event",

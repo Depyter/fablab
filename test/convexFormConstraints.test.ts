@@ -52,7 +52,7 @@ async function firstOccurrenceId(
 ) {
   const firstStart = nextMonday9am();
   const { seriesId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createEventSeries,
+    api.events.mutations.createEventSeries,
     {
       organizationId,
       eventTypeId,
@@ -61,7 +61,7 @@ async function firstOccurrenceId(
     },
   );
   const occurrence = (
-    await ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+    await ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
       organizationId,
       seriesId,
     })
@@ -96,7 +96,7 @@ describe("convex form constraints end-to-end", () => {
 
       expect(
         (
-          await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+          await ctx.tMaker.query(api.events.queries.getEventType, {
             organizationId,
             eventTypeId,
           })
@@ -116,7 +116,7 @@ describe("convex form constraints end-to-end", () => {
         responses: Record<string, unknown>,
         actor = ctx.tHarley,
       ) =>
-        actor.mutation(api.events.registrations.registerForOccurrence, {
+        actor.mutation(api.events.mutations.registerForOccurrence, {
           organizationId,
           occurrenceId,
           formResponses: JSON.stringify(responses),
@@ -258,7 +258,7 @@ describe("convex form constraints end-to-end", () => {
         { key: "name", label: "Name", type: "text" },
       ]);
       await expect(
-        ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+        ctx.tMaker.mutation(api.events.mutations.updateEventType, {
           organizationId,
           eventTypeId,
           formFields: [
@@ -267,14 +267,14 @@ describe("convex form constraints end-to-end", () => {
         }),
       ).rejects.toThrow(/formFields min must be <= max/);
 
-      await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+      await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
         organizationId,
         eventTypeId,
         formFields: constrainedFields,
       });
       expect(
         (
-          await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+          await ctx.tMaker.query(api.events.queries.getEventType, {
             organizationId,
             eventTypeId,
           })

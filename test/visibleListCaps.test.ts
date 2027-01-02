@@ -5,7 +5,7 @@ import {
   listMaterialsForViewer,
   listResources,
 } from "../convex/catalog/helpers";
-import { listEventTypesForViewer } from "../convex/events/service/eventTypes";
+import { listEventTypesForViewer } from "../convex/events/helpers";
 import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

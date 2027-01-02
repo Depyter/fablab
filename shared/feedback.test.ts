@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_FEEDBACK_COMMENT_LENGTH,
   validateFeedback,
-} from "../convex/events/service/feedback";
+} from "../convex/events/helpers";
 
 describe("feedback kernel", () => {
   it("accepts every integer rating 1..5 with a string comment", () => {

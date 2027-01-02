@@ -80,7 +80,7 @@ export function ServicesSection() {
     book: PriceBookRow | undefined;
   } | null>(null);
   const servicesQuery = useQuery(
-    convexQuery(api.events.eventTypes.listEventTypes, {}),
+    convexQuery(api.events.queries.listEventTypes, {}),
   );
   const priceBooksQuery = useQuery(
     convexQuery(api.catalog.queries.listPriceBooks, {}),

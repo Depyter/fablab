@@ -9,7 +9,7 @@ import { ensureEntityConversation, postSystemMessage } from "../comms/helpers";
 import {
   getOccurrenceById,
   getRegistrationStatusForBooking,
-} from "../events/service";
+} from "../events/helpers";
 import { getOrganizationById, getProfileById } from "../identity/helpers";
 import type { ModerationStatus } from "../lib/moderationState";
 import { idempotencyKey as buildIdempotencyKey } from "../lib/notifications";

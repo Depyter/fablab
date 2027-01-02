@@ -30,7 +30,7 @@ import {
   getOccurrenceById,
   listOccurrenceDocsByTypeWindow,
   listRegistrationsForOccurrenceParticipant,
-} from "../../events/service";
+} from "../../events/helpers";
 import { claimGatewayFileIds } from "../../filesGateway/helpers";
 import {
   getMembership,

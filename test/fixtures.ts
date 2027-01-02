@@ -201,7 +201,7 @@ export const createEventType = async (
   const { organizationId, ...args } = base;
   if (!organizationId) throw new Error("organizationId is required");
   const { eventTypeId } = await ctx.tMaker.mutation(
-    api.events.eventTypes.createEventType,
+    api.events.mutations.createEventType,
     {
       ...args,
       organizationId,

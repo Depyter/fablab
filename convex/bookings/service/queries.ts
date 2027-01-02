@@ -9,7 +9,7 @@ import {
   getOccurrenceById,
   listEventTypeMaterialDocs,
   listEventTypeResourceDocs,
-} from "../../events/service";
+} from "../../events/helpers";
 import {
   getEligibleStorageUrl,
   resolveFileRef,

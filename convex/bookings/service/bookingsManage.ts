@@ -15,7 +15,7 @@ import {
   normalizeBoundedText,
   sameTextList,
 } from "../../content/helpers";
-import { getEventTypeById } from "../../events/service";
+import { getEventTypeById } from "../../events/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaims,

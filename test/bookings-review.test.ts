@@ -421,7 +421,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const start = nextMonday9am();
 
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -438,7 +438,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       startsAt: start,
     });
     await e.go(e.m, b1.bookingId, "approved");
-    await e.m.mutation(api.events.occurrences.completeOccurrence, {
+    await e.m.mutation(api.events.mutations.completeOccurrence, {
       occurrenceId,
     });
     const getRegs = () =>
@@ -555,7 +555,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     expect(marked.paymentId).not.toBe(unverified.paymentId);
 
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -574,7 +574,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       "gcash",
       "VOID-OCC-CANCELLED-1",
     );
-    await e.m.mutation(api.events.occurrences.cancelOccurrence, {
+    await e.m.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId,
     });
@@ -692,7 +692,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       );
     }
 
-    await e.m.mutation(api.events.eventTypes.updateEventType, {
+    await e.m.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId: shop.fabTypeId,
       availableDays: [1],
@@ -706,7 +706,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       }),
       /unavailable day/,
     );
-    await e.m.mutation(api.events.eventTypes.updateEventType, {
+    await e.m.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId: shop.fabTypeId,
       availableDays: [],
@@ -729,7 +729,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     );
 
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1280,7 +1280,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const e = env(ctx, orgId, shop.flatTypeId);
     const start = nextMonday9am();
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1315,7 +1315,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     ).toHaveLength(0);
 
     for (const offsetH of [2, 4]) {
-      await e.m.mutation(api.events.occurrences.updateOccurrence, {
+      await e.m.mutation(api.events.mutations.updateOccurrence, {
         organizationId: orgId,
         occurrenceId,
         startsAt: start + offsetH * HOUR_MS,
@@ -1520,7 +1520,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const e = env(ctx, orgId, shop.flatTypeId);
     const start = nextMonday9am();
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1599,7 +1599,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const e = env(ctx, orgId, shop.flatTypeId);
     const start = nextMonday9am();
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1648,7 +1648,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const start = nextMonday9am();
     const end = start + HOUR_MS;
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1719,7 +1719,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const start = nextMonday9am();
     const end = start + HOUR_MS;
     const { occurrenceId } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,
@@ -1731,7 +1731,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       occurrenceId,
       startsAt: start,
     });
-    await shop.eve.t.mutation(api.events.registrations.registerForOccurrence, {
+    await shop.eve.t.mutation(api.events.mutations.registerForOccurrence, {
       organizationId: orgId,
       occurrenceId,
     });
@@ -1776,7 +1776,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     }
 
     const { occurrenceId: cancelledState } = await e.m.mutation(
-      api.events.occurrences.createOccurrence,
+      api.events.mutations.createOccurrence,
       {
         organizationId: orgId,
         eventTypeId: shop.flatTypeId,

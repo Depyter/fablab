@@ -8,11 +8,11 @@ import {
 } from "../../../../shared/zonedTime";
 
 export type EventTypeOption = FunctionReturnType<
-  typeof api.events.eventTypes.listEventTypes
+  typeof api.events.queries.listEventTypes
 >[number];
 
 export type OccurrenceRow = FunctionReturnType<
-  typeof api.events.occurrences.listUpcomingOccurrences
+  typeof api.events.queries.listUpcomingOccurrences
 >[number];
 
 const occurrenceDateFormatters = new Map<string, Intl.DateTimeFormat>();

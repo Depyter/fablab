@@ -1,8 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { listFeedbackForOccurrence } from "../convex/events/service/feedback";
-import { checkInCodeFor } from "../convex/events/service/registrations";
+import {
+  checkInCodeFor,
+  listFeedbackForOccurrence,
+} from "../convex/events/helpers";
 import {
   auditActions,
   createEventType,
@@ -75,7 +77,7 @@ async function createEvent(
   });
   const firstStart = options.firstStart ?? nextMonday9am();
   const { seriesId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createEventSeries,
+    api.events.mutations.createEventSeries,
     {
       organizationId: orgId,
       eventTypeId,
@@ -100,7 +102,7 @@ const listSeries = (
   orgId: Id<"organizations">,
   seriesId: Id<"eventSeries">,
 ) =>
-  ctx.tMaker.query(api.events.occurrences.listOccurrencesBySeries, {
+  ctx.tMaker.query(api.events.queries.listOccurrencesBySeries, {
     organizationId: orgId,
     seriesId,
   });
@@ -110,7 +112,7 @@ const listOccRegs = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  ctx.tMaker.query(api.events.registrations.listRegistrationsForOccurrence, {
+  ctx.tMaker.query(api.events.queries.listRegistrationsForOccurrence, {
     organizationId: orgId,
     occurrenceId,
   });
@@ -120,7 +122,7 @@ const register = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  actor.mutation(api.events.registrations.registerForOccurrence, {
+  actor.mutation(api.events.mutations.registerForOccurrence, {
     organizationId: orgId,
     occurrenceId,
   });
@@ -130,7 +132,7 @@ const approveReg = (
   orgId: Id<"organizations">,
   registrationId: Id<"registrations">,
 ) =>
-  actor.mutation(api.events.registrations.approveRegistration, {
+  actor.mutation(api.events.mutations.approveRegistration, {
     organizationId: orgId,
     registrationId,
   });
@@ -140,7 +142,7 @@ const rejectReg = (
   orgId: Id<"organizations">,
   registrationId: Id<"registrations">,
 ) =>
-  actor.mutation(api.events.registrations.rejectRegistration, {
+  actor.mutation(api.events.mutations.rejectRegistration, {
     organizationId: orgId,
     registrationId,
   });
@@ -150,7 +152,7 @@ const cancelReg = (
   orgId: Id<"organizations">,
   registrationId: Id<"registrations">,
 ) =>
-  actor.mutation(api.events.registrations.cancelRegistration, {
+  actor.mutation(api.events.mutations.cancelRegistration, {
     organizationId: orgId,
     registrationId,
   });
@@ -161,7 +163,7 @@ const transferReg = (
   registrationId: Id<"registrations">,
   targetProfileId: Id<"userProfile">,
 ) =>
-  actor.mutation(api.events.registrations.transferRegistration, {
+  actor.mutation(api.events.mutations.transferRegistration, {
     organizationId: orgId,
     registrationId,
     targetProfileId,
@@ -172,7 +174,7 @@ const checkInByCode = (
   orgId: Id<"organizations">,
   code: string,
 ) =>
-  actor.mutation(api.events.registrations.checkInByCode, {
+  actor.mutation(api.events.mutations.checkInByCode, {
     organizationId: orgId,
     code,
   });
@@ -184,7 +186,7 @@ const submitFb = (
   rating: number,
   comment: string,
 ) =>
-  actor.mutation(api.events.feedback.submitFeedback, {
+  actor.mutation(api.events.mutations.submitFeedback, {
     organizationId: orgId,
     occurrenceId,
     rating,
@@ -196,7 +198,7 @@ const myFb = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  actor.query(api.events.feedback.getMyFeedback, {
+  actor.query(api.events.queries.getMyFeedback, {
     organizationId: orgId,
     occurrenceId,
   });
@@ -206,7 +208,7 @@ const listFb = (
   orgId: Id<"organizations">,
   occurrenceId: Id<"occurrences">,
 ) =>
-  actor.query(api.events.feedback.listFeedback, {
+  actor.query(api.events.queries.listFeedback, {
     organizationId: orgId,
     occurrenceId,
     paginationOpts: { numItems: 100, cursor: null },
@@ -382,7 +384,7 @@ describe("Phase 5 publishing & discovery", () => {
       ],
     ] as const) {
       await rejects(
-        ctx.tMaker.mutation(api.events.eventTypes.createEventType, {
+        ctx.tMaker.mutation(api.events.mutations.createEventType, {
           organizationId: orgId,
           name,
           slug,
@@ -406,7 +408,7 @@ describe("Phase 5 publishing & discovery", () => {
       registrationMode: "approval",
     });
     expect(
-      await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+      await ctx.tMaker.query(api.events.queries.getEventType, {
         organizationId: orgId,
         eventTypeId,
       }),
@@ -416,7 +418,7 @@ describe("Phase 5 publishing & discovery", () => {
       registrationMode: "approval",
     });
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId,
       category: "Digital",
@@ -424,7 +426,7 @@ describe("Phase 5 publishing & discovery", () => {
       registrationMode: "open",
     });
     expect(
-      await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+      await ctx.tMaker.query(api.events.queries.getEventType, {
         organizationId: orgId,
         eventTypeId,
       }),
@@ -434,14 +436,14 @@ describe("Phase 5 publishing & discovery", () => {
       registrationMode: "open",
     });
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId,
       category: "",
     });
     expect(
       (
-        await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+        await ctx.tMaker.query(api.events.queries.getEventType, {
           organizationId: orgId,
           eventTypeId,
         })
@@ -497,7 +499,7 @@ describe("Phase 5 publishing & discovery", () => {
       category: "craft",
       firstStart: start,
     });
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
       organizationId: orgId,
       eventTypeId: archived.eventTypeId,
     });
@@ -661,7 +663,7 @@ describe("Phase 5 publishing & discovery", () => {
       (await pubType(ctx, "discovery-lab", "alpha"))?.upcomingOccurrences[0]
         ?.remainingCapacity,
     ).toBe(4);
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId: alpha.occurrence._id,
     });
@@ -805,14 +807,14 @@ describe("Phase 5 registration ops", () => {
       /not found in this organization/,
     );
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId,
       registrationMode: "open",
     });
     expect(
       (
-        await ctx.tMaker.query(api.events.eventTypes.getEventType, {
+        await ctx.tMaker.query(api.events.queries.getEventType, {
           organizationId: orgId,
           eventTypeId,
         })
@@ -1136,7 +1138,7 @@ describe("Phase 5 registration ops", () => {
       orgId,
       second.occurrence._id,
     );
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: orgId,
       registrationId: checkedReg.registrationId,
     });
@@ -1295,21 +1297,18 @@ describe("Phase 5 registration ops", () => {
       },
     );
     const attendedReg = await register(ctx.tHarley, orgId, occurrence._id);
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: orgId,
       registrationId: attendedReg.registrationId,
     });
-    await ctx.tMaker.mutation(
-      api.events.registrations.markAttendedRegistration,
-      {
-        organizationId: orgId,
-        registrationId: attendedReg.registrationId,
-      },
-    );
+    await ctx.tMaker.mutation(api.events.mutations.markAttendedRegistration, {
+      organizationId: orgId,
+      registrationId: attendedReg.registrationId,
+    });
     const waitlistedReg = await register(dana.t, orgId, occurrence._id);
     expect(waitlistedReg.status).toBe("waitlisted");
 
-    await ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
       organizationId: orgId,
       eventTypeId,
     });
@@ -1341,7 +1340,7 @@ describe("Phase 5 registration ops", () => {
     const waitReg = await register(ctx.tMaker, orgId, occurrence._id);
     expect(waitReg.status).toBe("waitlisted");
 
-    await ctx.tMaker.mutation(api.events.eventTypes.updateEventType, {
+    await ctx.tMaker.mutation(api.events.mutations.updateEventType, {
       organizationId: orgId,
       eventTypeId,
       registrationMode: "approval",
@@ -1367,7 +1366,7 @@ describe("Phase 5 registration ops", () => {
         "pending-cancel",
         "cancelled",
         (ev: Awaited<ReturnType<typeof createEvent>>) =>
-          ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+          ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
             organizationId: orgId,
             occurrenceId: ev.occurrence._id,
           }),
@@ -1376,7 +1375,7 @@ describe("Phase 5 registration ops", () => {
         "pending-complete",
         "completed",
         (ev: Awaited<ReturnType<typeof createEvent>>) =>
-          ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
+          ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
             organizationId: orgId,
             occurrenceId: ev.occurrence._id,
           }),
@@ -1385,7 +1384,7 @@ describe("Phase 5 registration ops", () => {
         "pending-archive",
         "cancelled",
         (ev: Awaited<ReturnType<typeof createEvent>>) =>
-          ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+          ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
             organizationId: orgId,
             eventTypeId: ev.eventTypeId,
           }),
@@ -1424,7 +1423,7 @@ describe("Phase 5 registration ops", () => {
     });
 
     const exported = await ctx.tMaker.query(
-      api.events.registrations.exportOccurrenceCsv,
+      api.events.queries.exportOccurrenceCsv,
       { organizationId: orgId, occurrenceId: occurrence._id },
     );
     expect(exported.filename).toBe(`occurrence-${occurrence._id}.csv`);
@@ -1442,14 +1441,14 @@ describe("Phase 5 registration ops", () => {
     expect(row).toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
 
     await rejects(
-      ctx.tHarley.query(api.events.registrations.exportOccurrenceCsv, {
+      ctx.tHarley.query(api.events.queries.exportOccurrenceCsv, {
         organizationId: orgId,
         occurrenceId: occurrence._id,
       }),
       /insufficient-role/,
     );
     await rejects(
-      ctx.tAera.query(api.events.registrations.exportOccurrenceCsv, {
+      ctx.tAera.query(api.events.queries.exportOccurrenceCsv, {
         organizationId: orgId,
         occurrenceId: occurrence._id,
       }),
@@ -1457,7 +1456,7 @@ describe("Phase 5 registration ops", () => {
     );
     const otherOrg = await createOrg(ctx, "Other CSV Org");
     await rejects(
-      ctx.tMaker.query(api.events.registrations.exportOccurrenceCsv, {
+      ctx.tMaker.query(api.events.queries.exportOccurrenceCsv, {
         organizationId: otherOrg,
         occurrenceId: occurrence._id,
       }),
@@ -1479,11 +1478,11 @@ describe("Phase 5 authz wrappers", () => {
     const reg = await register(ctx.tHarley, orgId, occurrence._id);
 
     for (const call of [
-      () => ctx.t.query(api.events.registrations.getMyRegistrations, {}),
+      () => ctx.t.query(api.events.queries.getMyRegistrations, {}),
       () => register(ctx.t, orgId, occurrence._id),
       () => submitFb(ctx.t, orgId, occurrence._id, 5, "anon"),
       () =>
-        ctx.t.query(api.events.registrations.exportOccurrenceCsv, {
+        ctx.t.query(api.events.queries.exportOccurrenceCsv, {
           organizationId: orgId,
           occurrenceId: occurrence._id,
         }),
@@ -1503,10 +1502,10 @@ describe("Phase 5 authz wrappers", () => {
       reason: "test suspension",
     });
     for (const call of [
-      () => ctx.tHarley.query(api.events.registrations.getMyRegistrations, {}),
+      () => ctx.tHarley.query(api.events.queries.getMyRegistrations, {}),
       () => submitFb(ctx.tHarley, orgId, occurrence._id, 5, "suspended"),
       () =>
-        ctx.tHarley.query(api.events.registrations.exportOccurrenceCsv, {
+        ctx.tHarley.query(api.events.queries.exportOccurrenceCsv, {
           organizationId: orgId,
           occurrenceId: occurrence._id,
         }),
@@ -1552,18 +1551,15 @@ describe("Phase 5 feedback surveys", () => {
     );
 
     for (const registrationId of [reg.registrationId, danaReg.registrationId]) {
-      await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+      await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
         organizationId: orgId,
         registrationId,
       });
     }
-    await ctx.tMaker.mutation(
-      api.events.registrations.markAttendedRegistration,
-      {
-        organizationId: orgId,
-        registrationId: danaReg.registrationId,
-      },
-    );
+    await ctx.tMaker.mutation(api.events.mutations.markAttendedRegistration, {
+      organizationId: orgId,
+      registrationId: danaReg.registrationId,
+    });
 
     await rejects(
       submitFb(ctx.tHarley, orgId, occurrence._id, 5, "Not over yet"),
@@ -1582,7 +1578,7 @@ describe("Phase 5 feedback surveys", () => {
       );
     }
 
-    await ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
       organizationId: orgId,
       occurrenceId: occurrence._id,
     });
@@ -1674,24 +1670,21 @@ describe("Phase 5 feedback surveys", () => {
         });
       }
     });
-    const firstPage = await ctx.tMaker.query(api.events.feedback.listFeedback, {
+    const firstPage = await ctx.tMaker.query(api.events.queries.listFeedback, {
       organizationId: orgId,
       occurrenceId: pagedEvent.occurrence._id,
       paginationOpts: { numItems: 3, cursor: null },
     });
     expect(firstPage.isDone).toBe(false);
-    const secondPage = await ctx.tMaker.query(
-      api.events.feedback.listFeedback,
-      {
-        organizationId: orgId,
-        occurrenceId: pagedEvent.occurrence._id,
-        paginationOpts: {
-          numItems: 3,
-          cursor: firstPage.continueCursor,
-        },
-        includeSummary: true,
+    const secondPage = await ctx.tMaker.query(api.events.queries.listFeedback, {
+      organizationId: orgId,
+      occurrenceId: pagedEvent.occurrence._id,
+      paginationOpts: {
+        numItems: 3,
+        cursor: firstPage.continueCursor,
       },
-    );
+      includeSummary: true,
+    });
     expect(secondPage).toMatchObject({
       isDone: true,
       summary: { count: 5, averageRating: 3.4, truncated: false },
@@ -1782,18 +1775,15 @@ describe("Phase 5 feedback surveys", () => {
       orgId,
       cancelledEvent.occurrence._id,
     );
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: orgId,
       registrationId: cancelledReg.registrationId,
     });
-    await ctx.tMaker.mutation(
-      api.events.registrations.markAttendedRegistration,
-      {
-        organizationId: orgId,
-        registrationId: cancelledReg.registrationId,
-      },
-    );
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.markAttendedRegistration, {
+      organizationId: orgId,
+      registrationId: cancelledReg.registrationId,
+    });
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: orgId,
       occurrenceId: cancelledEvent.occurrence._id,
     });
@@ -1818,7 +1808,7 @@ describe("Phase 5 feedback surveys", () => {
       orgId,
       endedEvent.occurrence._id,
     );
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: orgId,
       registrationId: endedReg.registrationId,
     });

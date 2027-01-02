@@ -2,7 +2,7 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { listEventTypeResourceDocs } from "../../events/service";
+import { listEventTypeResourceDocs } from "../../events/helpers";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 export interface ResourceWindowCoverage {

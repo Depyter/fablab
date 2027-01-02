@@ -87,7 +87,7 @@ async function createEvent(
   });
   const firstStart = nextMonday9am();
   const { seriesId } = await ctx.tMaker.mutation(
-    api.events.occurrences.createEventSeries,
+    api.events.mutations.createEventSeries,
     {
       organizationId: org,
       eventTypeId,
@@ -96,7 +96,7 @@ async function createEvent(
     },
   );
   const occurrences = await ctx.tMaker.query(
-    api.events.occurrences.listOccurrencesBySeries,
+    api.events.queries.listOccurrencesBySeries,
     { organizationId: org, seriesId },
   );
   const occurrence = occurrences[0];
@@ -237,7 +237,7 @@ const pay = (
   });
 
 const regOcc = (a: TestActor, org: OrgId, occurrenceId: Id<"occurrences">) =>
-  a.mutation(api.events.registrations.registerForOccurrence, {
+  a.mutation(api.events.mutations.registerForOccurrence, {
     organizationId: org,
     occurrenceId,
   });
@@ -277,12 +277,12 @@ describe("Phase 6 announcements + notification preferences", () => {
     const occId = occurrence._id;
     await regOcc(ctx.tHarley, org, occId);
     const danaReg = await regOcc(dana.t, org, occId);
-    await ctx.tMaker.mutation(api.events.registrations.confirmRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.confirmRegistration, {
       organizationId: org,
       registrationId: danaReg.registrationId,
     });
     const sofiaReg = await regOcc(sofia.t, org, occId);
-    await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
       organizationId: org,
       registrationId: sofiaReg.registrationId,
     });
@@ -398,7 +398,7 @@ describe("Phase 6 announcements + notification preferences", () => {
 
     const cancelled = await createEvent(ctx, org, "cancelled-class");
     const cancOccId = cancelled.occurrence._id;
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: org,
       occurrenceId: cancOccId,
     });
@@ -668,7 +668,7 @@ describe("Phase 6 reporting exports", () => {
     const cancelled = await createEvent(ctx, org, "cancelled-event", {
       priceBookId,
     });
-    await ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
       organizationId: org,
       occurrenceId: cancelled.occurrence._id,
     });
@@ -700,7 +700,7 @@ describe("Phase 6 reporting exports", () => {
 
     await regOcc(dana.t, org, occurrence._id);
     const makerReg = await regOcc(ctx.tMaker, org, occurrence._id);
-    await ctx.tMaker.mutation(api.events.registrations.cancelRegistration, {
+    await ctx.tMaker.mutation(api.events.mutations.cancelRegistration, {
       organizationId: org,
       registrationId: makerReg.registrationId,
     });
@@ -708,12 +708,12 @@ describe("Phase 6 reporting exports", () => {
     const fb = await createEvent(ctx, org, "feedback-event", { priceBookId });
     for (const actor of [ctx.tHarley, dana.t]) {
       const reg = await regOcc(actor, org, fb.occurrence._id);
-      await ctx.tMaker.mutation(api.events.registrations.checkInRegistration, {
+      await ctx.tMaker.mutation(api.events.mutations.checkInRegistration, {
         organizationId: org,
         registrationId: reg.registrationId,
       });
     }
-    await ctx.tMaker.mutation(api.events.occurrences.completeOccurrence, {
+    await ctx.tMaker.mutation(api.events.mutations.completeOccurrence, {
       organizationId: org,
       occurrenceId: fb.occurrence._id,
     });
@@ -721,7 +721,7 @@ describe("Phase 6 reporting exports", () => {
       [ctx.tHarley, 5, "Great"],
       [dana.t, 4, "Good"],
     ] as const) {
-      await actor.mutation(api.events.feedback.submitFeedback, {
+      await actor.mutation(api.events.mutations.submitFeedback, {
         organizationId: org,
         occurrenceId: fb.occurrence._id,
         rating,
@@ -1531,14 +1531,14 @@ describe("Phase 6 review regression fixes", () => {
       "cancel-ann",
       "Cancel me",
       (ev) =>
-        ctx.tMaker.mutation(api.events.occurrences.cancelOccurrence, {
+        ctx.tMaker.mutation(api.events.mutations.cancelOccurrence, {
           organizationId: org,
           occurrenceId: ev.occurrence._id,
         }),
       true,
     );
     await verifyCancel("archive-ann", "Archive me", (ev) =>
-      ctx.tMaker.mutation(api.events.eventTypes.archiveEventType, {
+      ctx.tMaker.mutation(api.events.mutations.archiveEventType, {
         organizationId: org,
         eventTypeId: ev.eventTypeId,
       }),

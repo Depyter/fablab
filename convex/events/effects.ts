@@ -26,7 +26,7 @@ import {
   getOccurrenceById,
   isSeatHoldingStatus,
   listRegistrationDocsByOccurrence,
-} from "./service";
+} from "./helpers";
 
 const MAX_LINKED_BOOKINGS_SCAN = 2000;
 const MAX_OCCURRENCE_REGISTRATIONS_SCAN = 2000;
