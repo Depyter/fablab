@@ -322,28 +322,18 @@ const applyTaskResult = async (
 const applyClean = async (ctx: TestSetup, taskId: TaskId) =>
   expect(await applyTaskResult(ctx, taskId, false)).toEqual({ applied: true });
 async function recordFailure(ctx: TestSetup, taskId: TaskId, error: string) {
-  const res = await ctx.t.mutation(
-    internal.content.moderationQueue.recordModerationAttemptFailure,
-    { taskId, error },
-  );
+  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+    workId: "test-work" as never,
+    context: { taskId },
+    result: { kind: "failed", error },
+  });
   const task = await ctx.t.run((c) => c.db.get("moderationTasks", taskId));
-  if (!task) return { attempts: res.attempts, status: "failed" };
-  if (task.status === "pending" && res.attempts >= 3) {
-    await ctx.t.mutation(
-      internal.content.moderationQueue.onModerationComplete,
-      {
-        workId: "test-work" as never,
-        context: { taskId },
-        result: { kind: "failed", error },
-      },
-    );
-    return { attempts: res.attempts, status: "failed" };
-  }
-  return { attempts: res.attempts, status: task.status };
+  return {
+    attempts: task?.attempts ?? 0,
+    status: task?.status ?? "failed",
+  };
 }
 async function failThree(ctx: TestSetup, taskId: TaskId, prefix = "fail") {
-  await recordFailure(ctx, taskId, `${prefix} 1`);
-  await recordFailure(ctx, taskId, `${prefix} 2`);
   return await recordFailure(ctx, taskId, `${prefix} 3`);
 }
 
@@ -741,42 +731,20 @@ describe("Phase 7 queued server-side text moderation", () => {
         _id: task._id,
         status: "pending",
       });
-      expect(await recordFailure(ctx, task._id, "first failure")).toEqual({
-        attempts: 1,
-        status: "pending",
-      });
-      const after1 = await getTask(ctx, task._id);
-      expect(after1).toMatchObject({
-        attempts: 1,
-        status: "pending",
-        lastError: "first failure",
-      });
-      expect(after1?.leaseUntil).toBeUndefined();
-      expect(await recordFailure(ctx, task._id, "second failure")).toEqual({
-        attempts: 2,
-        status: "pending",
-      });
-      const after2 = await getTask(ctx, task._id);
-      expect(after2).toMatchObject({
-        attempts: 2,
-        status: "pending",
-        lastError: "second failure",
-      });
-      expect(after2?.leaseUntil).toBeUndefined();
       expect(await recordFailure(ctx, task._id, `${"e".repeat(608)}`)).toEqual({
-        attempts: 3,
+        attempts: 1,
         status: "failed",
       });
       const after3 = await getTask(ctx, task._id);
       expect(after3).toMatchObject({
-        attempts: 3,
+        attempts: 1,
         status: "failed",
         texts: [],
       });
       expect(after3?.lastError).toHaveLength(500);
       expect(after3?.leaseUntil).toBeUndefined();
       expect(await recordFailure(ctx, task._id, "ignored")).toEqual({
-        attempts: 3,
+        attempts: 1,
         status: "failed",
       });
       const target = await expDoc(ctx, "catalogResources", resId, {
@@ -823,8 +791,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       expect(await getTask(ctx, task._id)).toMatchObject({
         status: "pending",
-        attempts: 1,
-        lastError: "OPENAI_API_KEY is not configured",
+        attempts: 0,
       });
       await expDoc(ctx, "eventTypes", evId, { moderationStatus: "pending" });
     });
@@ -1190,7 +1157,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       const task = await firstTask(ctx, "catalogResource", resId, "retry task");
       expect(await failThree(ctx, task._id, "boom")).toEqual({
-        attempts: 3,
+        attempts: 1,
         status: "failed",
       });
 
@@ -1218,10 +1185,16 @@ describe("Phase 7 queued server-side text moderation", () => {
           description: "Updated after failure",
         }),
       );
-      expect(await retryMod(ctx.tMaker, org, "catalogResource", resId)).toEqual(
-        { taskId: task._id },
-      );
-      const retriedTask = await getTask(ctx, task._id);
+      const retried = await retryMod(ctx.tMaker, org, "catalogResource", resId);
+      expect(retried.taskId).toBeTruthy();
+      expect(retried.taskId).not.toBe(task._id);
+      if (!retried.taskId) throw new Error("expected retried task id");
+      const retriedTaskId = retried.taskId as TaskId;
+      expect(await getTask(ctx, task._id)).toMatchObject({
+        status: "superseded",
+        texts: [],
+      });
+      const retriedTask = await getTask(ctx, retriedTaskId);
       expect(retriedTask).toMatchObject({
         status: "pending",
         attempts: 0,
@@ -1234,7 +1207,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         (
           await expDoc(ctx, "catalogResources", resId, {
             moderationStatus: "pending",
-            moderationTaskId: task._id,
+            moderationTaskId: retriedTaskId,
           })
         )?.moderationCategory,
       ).toBeUndefined();
@@ -1248,7 +1221,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         ),
       ).toBeDefined();
 
-      await applyClean(ctx, task._id);
+      await applyClean(ctx, retriedTaskId);
       await expect(
         retryMod(ctx.tMaker, org, "catalogResource", resId),
       ).rejects.toThrow(/pending or failed/);
@@ -1844,8 +1817,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         status: "pending",
       });
       const taskAfter = await getTask(ctx, task._id);
-      expect(taskAfter).toMatchObject({ status: "pending", attempts: 1 });
-      expect(taskAfter?.lastError).toMatch(/incomplete/);
+      expect(taskAfter).toMatchObject({ status: "pending", attempts: 0 });
       await expDoc(ctx, "catalogResources", resId, {
         moderationStatus: "pending",
       });

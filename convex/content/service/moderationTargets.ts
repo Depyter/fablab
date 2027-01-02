@@ -1,4 +1,4 @@
-// Direct moderation target switch: text extraction, scoped state loading, and
+// Moderation target descriptors: text extraction, scoped state loading, and
 // owner-service reads/writes for the six moderatable target types.
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -49,6 +49,7 @@ export const MODERATION_TARGET_TYPES = [
   "fileRecord",
 ] as const;
 export type ModerationTargetType = (typeof MODERATION_TARGET_TYPES)[number];
+type TextTargetType = Exclude<ModerationTargetType, "fileRecord">;
 
 type ReadCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
 type WriteCtx = MutationCtx;
@@ -182,111 +183,219 @@ function fileOrganizationMatches(
   );
 }
 
+type TextTargetDoc = {
+  organizationId: Id<"organizations">;
+  moderationTaskId?: Id<"moderationTasks">;
+  moderationStatus?: ModerationStatus;
+};
+
+type TextApplyArgs = {
+  targetId: string;
+  organizationId: Id<"organizations">;
+  moderationStatus: ModerationStatus;
+  moderationCategory: string | undefined;
+  hasTaskId: boolean;
+  moderationTaskId?: Id<"moderationTasks">;
+};
+
+type TextTargetDescriptor = {
+  load: (
+    ctx: ReadCtx,
+    targetId: string,
+    organizationId: Id<"organizations">,
+  ) => Promise<TextTargetDoc | null>;
+  texts: (doc: TextTargetDoc) => string[];
+  apply: (ctx: WriteCtx, args: TextApplyArgs) => Promise<boolean>;
+  clearTask: (
+    ctx: WriteCtx,
+    targetId: string,
+    taskId: Id<"moderationTasks">,
+  ) => Promise<boolean>;
+};
+
+const TEXT_TARGETS: Record<TextTargetType, TextTargetDescriptor> = {
+  eventType: {
+    load: async (ctx, targetId, organizationId) => {
+      const id = ctx.db.normalizeId("eventTypes", targetId);
+      return id
+        ? await getEventTypeById(ctx, { organizationId, eventTypeId: id })
+        : null;
+    },
+    texts: (doc) => eventTypeModerationTexts(doc as Doc<"eventTypes">),
+    apply: async (ctx, a) => {
+      const id = ctx.db.normalizeId("eventTypes", a.targetId);
+      if (!id) return false;
+      return await applyEventTypeModerationState(ctx, {
+        eventTypeId: id,
+        organizationId: a.organizationId,
+        moderationStatus: a.moderationStatus,
+        moderationCategory: a.moderationCategory,
+        ...(a.hasTaskId ? { moderationTaskId: a.moderationTaskId } : {}),
+      });
+    },
+    clearTask: async (ctx, targetId, taskId) => {
+      const id = ctx.db.normalizeId("eventTypes", targetId);
+      return id
+        ? await clearEventTypeModerationTaskReference(ctx, {
+            eventTypeId: id,
+            moderationTaskId: taskId,
+          })
+        : false;
+    },
+  },
+  catalogResource: {
+    load: async (ctx, targetId, organizationId) => {
+      const id = ctx.db.normalizeId("catalogResources", targetId);
+      return id
+        ? await getResourceById(ctx, { organizationId, resourceId: id })
+        : null;
+    },
+    texts: (doc) =>
+      catalogResourceModerationTexts(doc as Doc<"catalogResources">),
+    apply: async (ctx, a) => {
+      const id = ctx.db.normalizeId("catalogResources", a.targetId);
+      if (!id) return false;
+      return await applyResourceModerationState(ctx, {
+        resourceId: id,
+        organizationId: a.organizationId,
+        moderationStatus: a.moderationStatus,
+        moderationCategory: a.moderationCategory,
+        ...(a.hasTaskId ? { moderationTaskId: a.moderationTaskId } : {}),
+      });
+    },
+    clearTask: async (ctx, targetId, taskId) => {
+      const id = ctx.db.normalizeId("catalogResources", targetId);
+      return id
+        ? await clearResourceModerationTaskReference(ctx, {
+            resourceId: id,
+            moderationTaskId: taskId,
+          })
+        : false;
+    },
+  },
+  catalogMaterial: {
+    load: async (ctx, targetId, organizationId) => {
+      const id = ctx.db.normalizeId("catalogMaterials", targetId);
+      return id
+        ? await getMaterialById(ctx, { organizationId, materialId: id })
+        : null;
+    },
+    texts: (doc) =>
+      catalogMaterialModerationTexts(doc as Doc<"catalogMaterials">),
+    apply: async (ctx, a) => {
+      const id = ctx.db.normalizeId("catalogMaterials", a.targetId);
+      if (!id) return false;
+      return await applyMaterialModerationState(ctx, {
+        materialId: id,
+        organizationId: a.organizationId,
+        moderationStatus: a.moderationStatus,
+        moderationCategory: a.moderationCategory,
+        ...(a.hasTaskId ? { moderationTaskId: a.moderationTaskId } : {}),
+      });
+    },
+    clearTask: async (ctx, targetId, taskId) => {
+      const id = ctx.db.normalizeId("catalogMaterials", targetId);
+      return id
+        ? await clearMaterialModerationTaskReference(ctx, {
+            materialId: id,
+            moderationTaskId: taskId,
+          })
+        : false;
+    },
+  },
+  booking: {
+    load: async (ctx, targetId, organizationId) => {
+      const id = ctx.db.normalizeId("bookings", targetId);
+      const doc = id
+        ? await getBookingById(ctx, { bookingId: id, organizationId })
+        : null;
+      return doc && doc.organizationId === organizationId ? doc : null;
+    },
+    texts: (doc) => bookingModerationTexts(doc as Doc<"bookings">),
+    apply: async (ctx, a) => {
+      const id = ctx.db.normalizeId("bookings", a.targetId);
+      if (!id) return false;
+      return await applyBookingModerationState(ctx, {
+        bookingId: id,
+        organizationId: a.organizationId,
+        moderationStatus: a.moderationStatus,
+        moderationCategory: a.moderationCategory,
+        ...(a.hasTaskId ? { moderationTaskId: a.moderationTaskId } : {}),
+      });
+    },
+    clearTask: async (ctx, targetId, taskId) => {
+      const id = ctx.db.normalizeId("bookings", targetId);
+      return id
+        ? await clearBookingModerationTaskReference(ctx, {
+            bookingId: id,
+            moderationTaskId: taskId,
+          })
+        : false;
+    },
+  },
+  commsMessage: {
+    load: async (ctx, targetId, organizationId) => {
+      const id = ctx.db.normalizeId("commsMessages", targetId);
+      const doc = id ? await getMessageInternal(ctx, { messageId: id }) : null;
+      return doc && doc.organizationId === organizationId ? doc : null;
+    },
+    texts: (doc) => commsMessageModerationTexts(doc as Doc<"commsMessages">),
+    apply: async (ctx, a) => {
+      const id = ctx.db.normalizeId("commsMessages", a.targetId);
+      if (!id) return false;
+      return await applyMessageModerationState(ctx, {
+        messageId: id,
+        organizationId: a.organizationId,
+        moderationStatus: a.moderationStatus,
+        moderationCategory: a.moderationCategory,
+        ...(a.hasTaskId ? { moderationTaskId: a.moderationTaskId } : {}),
+      });
+    },
+    clearTask: async (ctx, targetId, taskId) => {
+      const id = ctx.db.normalizeId("commsMessages", targetId);
+      return id
+        ? await clearMessageModerationTaskReference(ctx, {
+            messageId: id,
+            moderationTaskId: taskId,
+          })
+        : false;
+    },
+  },
+};
+
 export async function loadModerationTargetState(
   ctx: ReadCtx,
   targetType: ModerationTargetType,
   targetId: string,
   organizationId: Id<"organizations"> | undefined,
 ): Promise<ModerationTargetState> {
-  switch (targetType) {
-    case "eventType": {
-      if (organizationId === undefined) return { exists: false };
-      const id = ctx.db.normalizeId("eventTypes", targetId);
-      if (!id) return { exists: false };
-      const doc = await getEventTypeById(ctx, {
-        organizationId,
-        eventTypeId: id,
-      });
-      return doc
-        ? {
-            exists: true,
-            organizationId: doc.organizationId,
-            moderationTaskId: doc.moderationTaskId,
-            moderationStatus: doc.moderationStatus,
-          }
-        : { exists: false };
+  if (targetType === "fileRecord") {
+    const id = ctx.db.normalizeId("fileRecords", targetId);
+    const doc = id ? await getFileRecordById(ctx, id) : null;
+    if (!doc || !fileOrganizationMatches(organizationId, doc.organizationId)) {
+      return { exists: false };
     }
-    case "catalogResource": {
-      if (organizationId === undefined) return { exists: false };
-      const id = ctx.db.normalizeId("catalogResources", targetId);
-      if (!id) return { exists: false };
-      const doc = await getResourceById(ctx, {
-        organizationId,
-        resourceId: id,
-      });
-      return doc
-        ? {
-            exists: true,
-            organizationId: doc.organizationId,
-            moderationTaskId: doc.moderationTaskId,
-            moderationStatus: doc.moderationStatus,
-          }
-        : { exists: false };
-    }
-    case "catalogMaterial": {
-      if (organizationId === undefined) return { exists: false };
-      const id = ctx.db.normalizeId("catalogMaterials", targetId);
-      if (!id) return { exists: false };
-      const doc = await getMaterialById(ctx, {
-        organizationId,
-        materialId: id,
-      });
-      return doc
-        ? {
-            exists: true,
-            organizationId: doc.organizationId,
-            moderationTaskId: doc.moderationTaskId,
-            moderationStatus: doc.moderationStatus,
-          }
-        : { exists: false };
-    }
-    case "booking": {
-      if (organizationId === undefined) return { exists: false };
-      const id = ctx.db.normalizeId("bookings", targetId);
-      if (!id) return { exists: false };
-      const doc = await getBookingById(ctx, { bookingId: id, organizationId });
-      if (!doc || doc.organizationId !== organizationId) {
-        return { exists: false };
-      }
-      return {
-        exists: true,
-        organizationId: doc.organizationId,
-        moderationTaskId: doc.moderationTaskId,
-        moderationStatus: doc.moderationStatus,
-      };
-    }
-    case "commsMessage": {
-      if (organizationId === undefined) return { exists: false };
-      const id = ctx.db.normalizeId("commsMessages", targetId);
-      if (!id) return { exists: false };
-      const doc = await getMessageInternal(ctx, { messageId: id });
-      if (!doc) return { exists: false };
-      if (doc.organizationId !== organizationId) {
-        return { exists: false };
-      }
-      return {
-        exists: true,
-        organizationId: doc.organizationId,
-        moderationTaskId: doc.moderationTaskId,
-        moderationStatus: doc.moderationStatus,
-      };
-    }
-    case "fileRecord": {
-      const id = ctx.db.normalizeId("fileRecords", targetId);
-      if (!id) return { exists: false };
-      const doc = await getFileRecordById(ctx, id);
-      if (!doc) return { exists: false };
-      if (!fileOrganizationMatches(organizationId, doc.organizationId)) {
-        return { exists: false };
-      }
-      return {
-        exists: true,
-        organizationId: doc.organizationId,
-        moderationTaskId: doc.moderationTaskId,
-        moderationStatus: doc.moderationStatus,
-      };
-    }
+    return {
+      exists: true,
+      organizationId: doc.organizationId,
+      moderationTaskId: doc.moderationTaskId,
+      moderationStatus: doc.moderationStatus,
+    };
   }
+  if (organizationId === undefined) return { exists: false };
+  const doc = await TEXT_TARGETS[targetType].load(
+    ctx,
+    targetId,
+    organizationId,
+  );
+  return doc
+    ? {
+        exists: true,
+        organizationId: doc.organizationId,
+        moderationTaskId: doc.moderationTaskId,
+        moderationStatus: doc.moderationStatus,
+      }
+    : { exists: false };
 }
 
 export async function gatherTargetTexts(
@@ -310,57 +419,9 @@ export async function gatherTargetTexts(
     );
   }
   if (organizationId === undefined) return null;
-  switch (targetType as ModerationTargetType) {
-    case "eventType": {
-      const id = ctx.db.normalizeId("eventTypes", targetId);
-      if (!id) return null;
-      const doc = await getEventTypeById(ctx, {
-        organizationId,
-        eventTypeId: id,
-      });
-      return doc ? eventTypeModerationTexts(doc) : null;
-    }
-    case "catalogResource": {
-      const id = ctx.db.normalizeId("catalogResources", targetId);
-      if (!id) return null;
-      const doc = await getResourceById(ctx, {
-        organizationId,
-        resourceId: id,
-      });
-      return doc ? catalogResourceModerationTexts(doc) : null;
-    }
-    case "catalogMaterial": {
-      const id = ctx.db.normalizeId("catalogMaterials", targetId);
-      if (!id) return null;
-      const doc = await getMaterialById(ctx, {
-        organizationId,
-        materialId: id,
-      });
-      return doc ? catalogMaterialModerationTexts(doc) : null;
-    }
-    case "booking": {
-      const id = ctx.db.normalizeId("bookings", targetId);
-      if (!id) return null;
-      const doc = await getBookingById(ctx, { bookingId: id, organizationId });
-      return doc ? bookingModerationTexts(doc) : null;
-    }
-    case "commsMessage": {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
-      if (!id) return null;
-      const doc = await getMessageInternal(ctx, { messageId: id });
-      if (!doc || doc.organizationId !== organizationId) return null;
-      return commsMessageModerationTexts(doc);
-    }
-    case "fileRecord":
-      return null;
-  }
-}
-
-function assertTextTargetPatch(
-  patch: ModerationTargetStatePatch,
-): ModerationStatus {
-  assertModerationStatus(patch.moderationStatus);
-  return patch.moderationStatus;
+  const descriptor = TEXT_TARGETS[targetType];
+  const doc = await descriptor.load(ctx, targetId, organizationId);
+  return doc ? descriptor.texts(doc) : null;
 }
 
 export async function applyModerationTargetState(
@@ -375,8 +436,10 @@ export async function applyModerationTargetState(
     if (!id) return false;
     assertFileModerationStatus(patch.moderationStatus);
     const record = await getFileRecordById(ctx, id);
-    if (!record) return false;
-    if (!fileOrganizationMatches(organizationId, record.organizationId)) {
+    if (
+      !record ||
+      !fileOrganizationMatches(organizationId, record.organizationId)
+    ) {
       return false;
     }
     assertFileModerationTransition(
@@ -395,90 +458,19 @@ export async function applyModerationTargetState(
     return true;
   }
   if (organizationId === undefined) return false;
-  const status = assertTextTargetPatch(patch);
-  const state = await loadModerationTargetState(
-    ctx,
-    targetType,
+  assertModerationStatus(patch.moderationStatus);
+  const descriptor = TEXT_TARGETS[targetType];
+  const doc = await descriptor.load(ctx, targetId, organizationId);
+  if (!doc) return false;
+  assertModerationTransition(doc.moderationStatus, patch.moderationStatus);
+  return await descriptor.apply(ctx, {
     targetId,
     organizationId,
-  );
-  if (!state.exists) return false;
-  const fromStatus =
-    state.moderationStatus === "skipped"
-      ? (() => {
-          throw new ConvexError(
-            "Unsupported content moderation status: skipped",
-          );
-        })()
-      : state.moderationStatus;
-  assertModerationTransition(fromStatus, status);
-  const id = ctx.db.normalizeId(
-    targetType === "eventType"
-      ? "eventTypes"
-      : targetType === "catalogResource"
-        ? "catalogResources"
-        : targetType === "catalogMaterial"
-          ? "catalogMaterials"
-          : targetType === "booking"
-            ? "bookings"
-            : "commsMessages",
-    targetId,
-  );
-  if (!id) return false;
-  switch (targetType as ModerationTargetType) {
-    case "eventType":
-      return await applyEventTypeModerationState(ctx, {
-        eventTypeId: id as Id<"eventTypes">,
-        moderationStatus: status,
-        moderationCategory: patch.moderationCategory,
-        ...(Object.hasOwn(patch, "moderationTaskId")
-          ? { moderationTaskId: patch.moderationTaskId }
-          : {}),
-        organizationId,
-      });
-    case "catalogResource":
-      return await applyResourceModerationState(ctx, {
-        resourceId: id as Id<"catalogResources">,
-        moderationStatus: status,
-        moderationCategory: patch.moderationCategory,
-        ...(Object.hasOwn(patch, "moderationTaskId")
-          ? { moderationTaskId: patch.moderationTaskId }
-          : {}),
-        organizationId,
-      });
-    case "catalogMaterial":
-      return await applyMaterialModerationState(ctx, {
-        materialId: id as Id<"catalogMaterials">,
-        moderationStatus: status,
-        moderationCategory: patch.moderationCategory,
-        ...(Object.hasOwn(patch, "moderationTaskId")
-          ? { moderationTaskId: patch.moderationTaskId }
-          : {}),
-        organizationId,
-      });
-    case "booking":
-      return await applyBookingModerationState(ctx, {
-        bookingId: id as Id<"bookings">,
-        moderationStatus: status,
-        moderationCategory: patch.moderationCategory,
-        ...(Object.hasOwn(patch, "moderationTaskId")
-          ? { moderationTaskId: patch.moderationTaskId }
-          : {}),
-        organizationId,
-      });
-    case "commsMessage":
-      return await applyMessageModerationState(ctx, {
-        messageId: id as Id<"commsMessages">,
-        moderationStatus: status,
-        moderationCategory: patch.moderationCategory,
-        ...(Object.hasOwn(patch, "moderationTaskId")
-          ? { moderationTaskId: patch.moderationTaskId }
-          : {}),
-        organizationId,
-      });
-    case "fileRecord":
-      return false;
-  }
+    moderationStatus: patch.moderationStatus,
+    moderationCategory: patch.moderationCategory,
+    hasTaskId: Object.hasOwn(patch, "moderationTaskId"),
+    moderationTaskId: patch.moderationTaskId,
+  });
 }
 
 export async function clearModerationTargetTaskReference(
@@ -487,62 +479,16 @@ export async function clearModerationTargetTaskReference(
   targetId: string,
   taskId: Id<"moderationTasks">,
 ): Promise<boolean> {
-  switch (targetType) {
-    case "eventType": {
-      const id = ctx.db.normalizeId("eventTypes", targetId);
-      return id
-        ? await clearEventTypeModerationTaskReference(ctx, {
-            eventTypeId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
-    case "catalogResource": {
-      const id = ctx.db.normalizeId("catalogResources", targetId);
-      return id
-        ? await clearResourceModerationTaskReference(ctx, {
-            resourceId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
-    case "catalogMaterial": {
-      const id = ctx.db.normalizeId("catalogMaterials", targetId);
-      return id
-        ? await clearMaterialModerationTaskReference(ctx, {
-            materialId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
-    case "booking": {
-      const id = ctx.db.normalizeId("bookings", targetId);
-      return id
-        ? await clearBookingModerationTaskReference(ctx, {
-            bookingId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
-    case "commsMessage": {
-      const id = ctx.db.normalizeId("commsMessages", targetId);
-      return id
-        ? await clearMessageModerationTaskReference(ctx, {
-            messageId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
-    case "fileRecord": {
-      const id = ctx.db.normalizeId("fileRecords", targetId);
-      return id
-        ? await clearFileModerationTaskReference(ctx, {
-            fileId: id,
-            moderationTaskId: taskId,
-          })
-        : false;
-    }
+  if (targetType === "fileRecord") {
+    const id = ctx.db.normalizeId("fileRecords", targetId);
+    return id
+      ? await clearFileModerationTaskReference(ctx, {
+          fileId: id,
+          moderationTaskId: taskId,
+        })
+      : false;
   }
+  return await TEXT_TARGETS[targetType].clearTask(ctx, targetId, taskId);
 }
 
 export { TARGET_NOT_FOUND_MESSAGE };

@@ -1,6 +1,6 @@
 // Content moderation queue: owns `moderationTasks`, enqueue/supersede,
 // retention purge, Workpool-driven provider calls, and transactional outcome
-// application through the direct target switch.
+// application through the direct target descriptor table.
 import { isNonRetryableError, NonRetryableError } from "@convex-dev/workpool";
 import { ConvexError, type Infer, v } from "convex/values";
 import { isRecord } from "../../../shared/primitives";
@@ -71,6 +71,7 @@ export type ModerationRunResult =
       bypassed?: boolean;
       mimeType?: string;
     }
+  | { kind: "failed"; error: string; category?: string }
   | { kind: "skipped" }
   | { kind: "stale" };
 
@@ -145,67 +146,29 @@ async function writeModerationAudit(
   });
 }
 
-async function queryTargetTasks(
-  ctx: Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">,
-  targetType: ModerationTargetType,
-  targetId: string,
-  status: ModerationTaskStatus,
-  limit: number,
-): Promise<Array<Doc<"moderationTasks">>> {
-  return await ctx.db
-    .query("moderationTasks")
-    .withIndex("by_target_status", (q) =>
-      q
-        .eq("targetType", targetType)
-        .eq("targetId", targetId)
-        .eq("status", status),
-    )
-    .take(limit);
-}
-
 async function supersedePendingAndFailedTasks(
   ctx: MutationCtx,
   targetType: ModerationTargetType,
   targetId: string,
-  exceptTaskId?: Id<"moderationTasks">,
 ): Promise<void> {
-  const pending = await queryTargetTasks(
-    ctx,
-    targetType,
-    targetId,
-    "pending",
-    MAX_SUPERSEDE_FAILED,
-  );
-  const failed = await queryTargetTasks(
-    ctx,
-    targetType,
-    targetId,
-    "failed",
-    MAX_SUPERSEDE_FAILED,
-  );
-  for (const task of [...pending, ...failed]) {
-    if (task._id === exceptTaskId) continue;
-    await ctx.db.patch("moderationTasks", task._id, {
-      status: "superseded",
-      texts: [],
-      lastError: undefined,
-    });
+  for (const status of ["pending", "failed"] as const) {
+    const tasks = await ctx.db
+      .query("moderationTasks")
+      .withIndex("by_target_status", (q) =>
+        q
+          .eq("targetType", targetType)
+          .eq("targetId", targetId)
+          .eq("status", status),
+      )
+      .take(MAX_SUPERSEDE_FAILED);
+    for (const task of tasks) {
+      await ctx.db.patch("moderationTasks", task._id, {
+        status: "superseded",
+        texts: [],
+        lastError: undefined,
+      });
+    }
   }
-}
-
-async function enqueueModerationWork(
-  ctx: MutationCtx,
-  taskId: Id<"moderationTasks">,
-): Promise<void> {
-  await moderationWorkpool.enqueueAction(
-    ctx,
-    internal.content.moderationQueue.runModerationAction,
-    { taskId },
-    {
-      onComplete: internal.content.moderationQueue.onModerationComplete,
-      context: { taskId },
-    },
-  );
 }
 
 async function provisionPendingTask(
@@ -241,7 +204,15 @@ async function provisionPendingTask(
   if (!applied) {
     throw new ConvexError(TARGET_NOT_FOUND_MESSAGE);
   }
-  await enqueueModerationWork(ctx, taskId);
+  await moderationWorkpool.enqueueAction(
+    ctx,
+    internal.content.moderationQueue.runModerationAction,
+    { taskId },
+    {
+      onComplete: internal.content.moderationQueue.onModerationComplete,
+      context: { taskId },
+    },
+  );
   return taskId;
 }
 
@@ -384,41 +355,6 @@ export async function getModerationTaskForRun(
   return { task, malformed: null };
 }
 
-async function recordAttemptFailure(
-  ctx: MutationCtx,
-  args: {
-    taskId: Id<"moderationTasks">;
-    error: string;
-    failureCategory?: string;
-  },
-): Promise<{ attempts: number; recorded: boolean }> {
-  const task = await ctx.db.get("moderationTasks", args.taskId);
-  if (task?.status !== "pending") {
-    return { attempts: task?.attempts ?? 0, recorded: false };
-  }
-  const attempts = task.attempts + 1;
-  const lastError = sanitizeModerationErrorMessage(args.error);
-  await ctx.db.patch("moderationTasks", task._id, {
-    attempts,
-    lastError,
-    ...(args.failureCategory !== undefined
-      ? { categories: args.failureCategory }
-      : {}),
-  });
-  return { attempts, recorded: true };
-}
-
-export async function recordModerationAttemptFailure(
-  ctx: MutationCtx,
-  args: {
-    taskId: Id<"moderationTasks">;
-    error: string;
-    failureCategory?: string;
-  },
-): Promise<{ attempts: number; recorded: boolean }> {
-  return await recordAttemptFailure(ctx, args);
-}
-
 function textInputs(texts: string[]): ModerationInput[] {
   return texts
     .filter((text) => text.trim().length > 0)
@@ -435,25 +371,10 @@ export async function runModerationAction(
   );
   const task = loaded.task;
   if (task?.status !== "pending") return { kind: "stale" };
-  const attempt = async (
-    error: string,
-    permanent: boolean,
-    failureCategory?: string,
-  ): Promise<never> => {
-    const message = sanitizeModerationErrorMessage(error);
-    await ctx.runMutation(
-      internal.content.moderationQueue.recordModerationAttemptFailure,
-      {
-        taskId: args.taskId,
-        error: message,
-        ...(failureCategory !== undefined ? { failureCategory } : {}),
-      },
-    );
-    if (permanent) throw new NonRetryableError(message);
-    throw new Error(message);
-  };
   if (loaded.malformed !== null) {
-    return await attempt(loaded.malformed, true);
+    throw new NonRetryableError(
+      sanitizeModerationErrorMessage(loaded.malformed),
+    );
   }
   try {
     if (task.targetType === "fileRecord") {
@@ -471,7 +392,11 @@ export async function runModerationAction(
       }
       if (evaluation.kind === "skipped") return { kind: "skipped" };
       if (evaluation.kind === "superseded") return { kind: "stale" };
-      return await attempt(evaluation.error, true, evaluation.category);
+      return {
+        kind: "failed",
+        error: sanitizeModerationErrorMessage(evaluation.error),
+        category: evaluation.category,
+      };
     }
     if (textModerationBypassEnabled()) {
       return {
@@ -492,16 +417,14 @@ export async function runModerationAction(
       categories: result.categories.join(", "),
     };
   } catch (error) {
-    if (isNonRetryableError(error)) throw error;
-    const permanent =
-      error instanceof ModerationRequestError && !error.retryable;
-    const failureCategory =
-      task.targetType === "fileRecord" ? "moderation-unavailable" : undefined;
-    return await attempt(
+    const message = sanitizeModerationErrorMessage(
       error instanceof Error ? error.message : String(error),
-      permanent,
-      failureCategory,
     );
+    const permanent =
+      isNonRetryableError(error) ||
+      (error instanceof ModerationRequestError && !error.retryable);
+    if (permanent) throw new NonRetryableError(message);
+    throw new Error(message);
   }
 }
 
@@ -509,6 +432,19 @@ function parseVerdict(value: unknown): ModerationRunResult | null {
   if (!isRecord(value) || typeof value.kind !== "string") return null;
   if (value.kind === "skipped" || value.kind === "stale") {
     return { kind: value.kind };
+  }
+  if (value.kind === "failed") {
+    if (typeof value.error !== "string") return null;
+    if (value.category !== undefined && typeof value.category !== "string") {
+      return null;
+    }
+    return {
+      kind: "failed",
+      error: value.error,
+      ...(typeof value.category === "string"
+        ? { category: value.category }
+        : {}),
+    };
   }
   if (value.kind !== "verdict") return null;
   if (typeof value.flagged !== "boolean") return null;
@@ -550,17 +486,15 @@ export async function onModerationComplete(
     targetState.moderationStatus === "pending";
   const failTask = async (
     rawError: string,
-    options: { attempts?: number; failureCategory?: string } = {},
+    failureCategory?: string,
   ): Promise<void> => {
     const error = sanitizeModerationErrorMessage(rawError);
     await ctx.db.patch("moderationTasks", task._id, {
       status: "failed",
-      attempts: options.attempts ?? Math.max(1, task.attempts),
+      attempts: Math.max(1, task.attempts),
       texts: [],
       lastError: error,
-      ...(options.failureCategory !== undefined
-        ? { categories: options.failureCategory }
-        : {}),
+      ...(failureCategory !== undefined ? { categories: failureCategory } : {}),
     });
     if (canApply) {
       await applyModerationTargetState(
@@ -569,7 +503,7 @@ export async function onModerationComplete(
         task.targetId,
         {
           moderationStatus: "failed",
-          moderationCategory: options.failureCategory,
+          moderationCategory: failureCategory,
         },
         task.organizationId,
       );
@@ -582,25 +516,22 @@ export async function onModerationComplete(
     );
   };
   if (args.result.kind === "canceled") {
-    await failTask("Moderation job canceled", {
-      attempts: Math.max(1, task.attempts),
-    });
+    await failTask("Moderation job canceled");
     return;
   }
   if (args.result.kind === "failed") {
     const failureCategory =
-      task.targetType === "fileRecord"
-        ? (task.categories ?? "moderation-unavailable")
-        : undefined;
-    await failTask(args.result.error, {
-      attempts: Math.max(1, task.attempts),
-      ...(failureCategory !== undefined ? { failureCategory } : {}),
-    });
+      task.targetType === "fileRecord" ? "moderation-unavailable" : undefined;
+    await failTask(args.result.error, failureCategory);
     return;
   }
   const parsed = parseVerdict(args.result.returnValue);
   if (!parsed) {
     await failTask("Moderation task returned malformed result");
+    return;
+  }
+  if (parsed.kind === "failed") {
+    await failTask(parsed.error, parsed.category);
     return;
   }
   if (parsed.kind === "stale") {
@@ -645,7 +576,6 @@ export async function onModerationComplete(
     await ctx.db.patch("moderationTasks", task._id, {
       status: "superseded",
       texts: [],
-      leaseUntil: undefined,
       lastError: undefined,
     });
     return;
@@ -762,77 +692,15 @@ export async function retryTargetModeration(
     args.organizationId,
   );
   if (!texts) throw new ConvexError(TARGET_NOT_FOUND_MESSAGE);
-  const normalizedTexts = normalizeModerationTexts(texts);
-  let task: Doc<"moderationTasks"> | null = null;
-  if (state.moderationTaskId) {
-    const preferred = await ctx.db.get(
-      "moderationTasks",
-      state.moderationTaskId,
-    );
-    if (
-      preferred &&
-      preferred.organizationId === args.organizationId &&
-      preferred.targetType === args.targetType &&
-      preferred.targetId === args.targetId &&
-      preferred.status === "failed"
-    ) {
-      task = preferred;
-    }
-  }
-  if (!task) {
-    const failed = await queryTargetTasks(
-      ctx,
-      args.targetType,
-      args.targetId,
-      "failed",
-      MAX_SUPERSEDE_FAILED,
-    );
-    const candidates = failed
-      .filter((candidate) => candidate.organizationId === args.organizationId)
-      .sort((a, b) => b._creationTime - a._creationTime);
-    task = candidates[0] ?? null;
-  }
-  if (!task) {
-    const freshTaskId = await enqueueTargetModeration(ctx, {
-      organizationId: args.organizationId,
-      targetType: args.targetType,
-      targetId: args.targetId,
-      texts,
-    });
-    if (!freshTaskId) {
-      throw new ConvexError("Unable to enqueue moderation task");
-    }
-    await writeModerationAudit(ctx, args, "moderation.retried");
-    return { taskId: freshTaskId };
-  }
-  await supersedePendingAndFailedTasks(
-    ctx,
-    args.targetType,
-    args.targetId,
-    task._id,
-  );
-  await ctx.db.patch("moderationTasks", task._id, {
-    status: "pending",
-    attempts: 0,
-    lastError: undefined,
-    categories: undefined,
-    texts: normalizedTexts,
+  const freshTaskId = await enqueueTargetModeration(ctx, {
+    organizationId: args.organizationId,
+    targetType: args.targetType,
+    targetId: args.targetId,
+    texts,
   });
-  const applied = await applyModerationTargetState(
-    ctx,
-    args.targetType,
-    args.targetId,
-    {
-      moderationStatus: "pending",
-      moderationCategory: undefined,
-      moderationTaskId: task._id,
-    },
-    args.organizationId,
-  );
-  if (!applied) {
-    throw new ConvexError(TARGET_NOT_FOUND_MESSAGE);
+  if (!freshTaskId) {
+    throw new ConvexError("Unable to enqueue moderation task");
   }
-  await enqueueModerationWork(ctx, task._id);
   await writeModerationAudit(ctx, args, "moderation.retried");
-  return { taskId: task._id };
+  return { taskId: freshTaskId };
 }

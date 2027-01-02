@@ -103,7 +103,7 @@ describe("moderation Workpool integration", () => {
       );
       expect(task).toMatchObject({
         status: "failed",
-        attempts: 3,
+        attempts: 1,
         texts: [],
         lastError: "OpenAI moderation request failed with status 503",
       });

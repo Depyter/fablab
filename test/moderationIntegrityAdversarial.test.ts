@@ -262,7 +262,12 @@ describe("adversarial: retry ignores corrupt preferred-task pointers", () => {
         attempts: 3,
         texts: ["stale own text"],
       });
-      expect(await retry(resourceA)).toEqual({ taskId: ownTaskId });
+      const retriedA = await retry(resourceA);
+      expect(retriedA.taskId).not.toBeNull();
+      expect(retriedA.taskId).not.toBe(foreignTaskId);
+      expect(retriedA.taskId).not.toBe(ownTaskId);
+      const freshTaskA = retriedA.taskId;
+      if (freshTaskA === null) throw new Error("expected fresh task id");
       expect(await moderationTaskRow(ctx, foreignTaskId)).toMatchObject({
         organizationId: org,
         targetType: "catalogResource",
@@ -276,13 +281,17 @@ describe("adversarial: retry ignores corrupt preferred-task pointers", () => {
         moderationTaskId: foreignTaskId,
       });
       expect(await moderationTaskRow(ctx, ownTaskId)).toMatchObject({
+        status: "superseded",
+        texts: [],
+      });
+      expect(await moderationTaskRow(ctx, freshTaskA)).toMatchObject({
         status: "pending",
         attempts: 0,
         texts: ["Own Resource", "Own Resource description", "machine", "laser"],
       });
       expect(await resourceRow(ctx, resourceA)).toMatchObject({
         moderationStatus: "pending",
-        moderationTaskId: ownTaskId,
+        moderationTaskId: freshTaskA,
       });
       const resourceC = await res(
         ctx,

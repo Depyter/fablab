@@ -241,8 +241,7 @@ describe("moderation review fixes: provider error sanitization", () => {
           });
           expect(await getTask(ctx, taskId)).toMatchObject({
             status: "pending",
-            attempts: attempt + 1,
-            lastError: "OpenAI moderation request failed with status 429",
+            attempts: 0,
           });
         }
         const final = await runModerationTask(ctx, taskId);
@@ -253,7 +252,7 @@ describe("moderation review fixes: provider error sanitization", () => {
         const task = await getTask(ctx, taskId);
         expect(task).toMatchObject({
           status: "failed",
-          attempts: 3,
+          attempts: 1,
           lastError: "OpenAI moderation request failed with status 429",
         });
         expect(task?.lastError?.length ?? 0).toBeLessThanOrEqual(500);

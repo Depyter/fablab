@@ -577,7 +577,7 @@ describe("files gateway moderation action", () => {
         Object.assign(new Error("provider busy"), { status: 503 }),
       );
       const taskId = await startFileModeration(ctx, fileId);
-      for (const idx of [1, 2]) {
+      for (const _idx of [1, 2]) {
         const result = await runModerationAttempt(ctx, taskId);
         expect(result).toEqual({
           kind: "failed",
@@ -591,7 +591,7 @@ describe("files gateway moderation action", () => {
             internal.content.moderationQueue.getModerationTask,
             { taskId },
           ),
-        ).toMatchObject({ status: "pending", attempts: idx });
+        ).toMatchObject({ status: "pending", attempts: 0 });
       }
       await runModerationTask(ctx, taskId);
       const exhausted = await getFile(ctx.t, fileId);

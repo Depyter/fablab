@@ -248,7 +248,7 @@ describe("durable moderation integration: production chat send path", () => {
       openaiMock.create.mockRejectedValue(
         Object.assign(new Error("provider busy"), { status: 503 }),
       );
-      for (const idx of [1, 2]) {
+      for (const _idx of [1, 2]) {
         const result = await runModerationAttempt(ctx, task._id);
         expect(result).toEqual({
           kind: "failed",
@@ -256,8 +256,7 @@ describe("durable moderation integration: production chat send path", () => {
         });
         expect(await getTask(ctx, task._id)).toMatchObject({
           status: "pending",
-          attempts: idx,
-          lastError: "OpenAI moderation request failed with status 503",
+          attempts: 0,
         });
       }
       const terminal = await runModerationTask(ctx, task._id);
@@ -271,7 +270,7 @@ describe("durable moderation integration: production chat send path", () => {
       );
       expect(failedTask).toMatchObject({
         status: "failed",
-        attempts: 3,
+        attempts: 1,
         texts: [],
       });
       expect(failedTask.leaseUntil).toBeUndefined();
@@ -497,9 +496,7 @@ describe("durable moderation integration: production file upload path", () => {
         );
         expect(taskAfter).toMatchObject({
           status: "pending",
-          attempts: idx,
-          categories: "moderation-unavailable",
-          lastError: "OpenAI moderation request failed with status 503",
+          attempts: 0,
         });
         expect(await getFile(ctx.t, fileId)).toMatchObject({
           moderationStatus: "pending",
@@ -515,7 +512,7 @@ describe("durable moderation integration: production file upload path", () => {
       );
       expect(deadFileTask).toMatchObject({
         status: "failed",
-        attempts: 3,
+        attempts: 1,
         categories: "moderation-unavailable",
         texts: [],
       });

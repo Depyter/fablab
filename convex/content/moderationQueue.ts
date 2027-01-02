@@ -18,7 +18,6 @@ import {
   moderationTaskContextValidator,
   onModerationComplete as onModerationCompleteService,
   purgeModerationTasks as purgeModerationTasksService,
-  recordModerationAttemptFailure as recordModerationAttemptFailureService,
   retryTargetModeration as retryTargetModerationService,
   runModerationAction as runModerationActionService,
 } from "./service/moderationQueue";
@@ -50,15 +49,6 @@ export const getModerationTask = internalQuery({
 export const getModerationTaskForRun = internalQuery({
   args: { taskId: v.id("moderationTasks") },
   handler: async (ctx, args) => await getModerationTaskForRunService(ctx, args),
-});
-export const recordModerationAttemptFailure = internalMutation({
-  args: {
-    taskId: v.id("moderationTasks"),
-    error: v.string(),
-    failureCategory: v.optional(v.string()),
-  },
-  handler: async (ctx, args) =>
-    await recordModerationAttemptFailureService(ctx, args),
 });
 export const runModerationAction = internalAction({
   args: { taskId: v.id("moderationTasks") },

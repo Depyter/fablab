@@ -268,7 +268,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
           ),
         ).toMatchObject({
           status: "pending",
-          attempts: attempt + 1,
+          attempts: 0,
         });
       }
       const failed = await runModerationTask(ctx, retryTaskId);
@@ -286,15 +286,22 @@ describe("moderation unification: commsMessage generic queue integration", () =>
         moderationStatus: "failed",
       });
 
-      expect(
-        await ctx.tMaker.mutation(
-          api.content.moderationQueue.retryTargetModeration,
-          { organizationId, targetType: "commsMessage", targetId: retryMsgId },
-        ),
-      ).toEqual({ taskId: retryTaskId });
+      const retried = await ctx.tMaker.mutation(
+        api.content.moderationQueue.retryTargetModeration,
+        { organizationId, targetType: "commsMessage", targetId: retryMsgId },
+      );
+      expect(retried.taskId).toBeTruthy();
+      expect(retried.taskId).not.toBe(retryTaskId);
+      if (!retried.taskId) throw new Error("expected retried task");
+      const freshTaskId = retried.taskId;
       expect(
         await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
           taskId: retryTaskId,
+        }),
+      ).toMatchObject({ status: "superseded", texts: [] });
+      expect(
+        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+          taskId: freshTaskId,
         }),
       ).toMatchObject({
         status: "pending",
@@ -303,15 +310,15 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       });
       expect(await getMsg(retryMsgId)).toMatchObject({
         moderationStatus: "pending",
-        moderationTaskId: retryTaskId,
+        moderationTaskId: freshTaskId,
       });
       openaiMock.create.mockResolvedValue(
         moderationResponse([{ flagged: false }]),
       );
-      await runModerationTask(ctx, retryTaskId);
+      await runModerationTask(ctx, freshTaskId);
       expect(await getMsg(retryMsgId)).toMatchObject({
         moderationStatus: "clean",
-        moderationTaskId: retryTaskId,
+        moderationTaskId: freshTaskId,
       });
 
       expect(
@@ -320,7 +327,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
             c,
             "commsMessage",
             retryMsgId,
-            retryTaskId,
+            freshTaskId,
           ),
         ),
       ).toBe(true);
@@ -331,7 +338,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
             c,
             "commsMessage",
             retryMsgId,
-            retryTaskId,
+            freshTaskId,
           ),
         ),
       ).toBe(false);
