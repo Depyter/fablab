@@ -31,7 +31,7 @@ export function BookingPaymentsList({
   canConfirm: boolean;
   bookingStatus?: string;
 }) {
-  const confirmPayment = useMutation(api.bookings.payments.confirmPayment);
+  const confirmPayment = useMutation(api.bookings.mutations.confirmPayment);
   const { run } = useAdminAction();
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   function markPaymentBusy(paymentId: string, busy: boolean) {

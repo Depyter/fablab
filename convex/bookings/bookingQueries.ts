@@ -1,39 +1,38 @@
-// Bookings read-model domain service: owns booking detail DTO projection and
-import { unitToMinutes } from "../../../shared/money";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { QueryCtx } from "../../_generated/server";
-import { getMaterialById, getResourceById } from "../../catalog/helpers";
-import { getConversationLocatorForEntity } from "../../comms/helpers";
+import { unitToMinutes } from "../../shared/money";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
+import { getMaterialById, getResourceById } from "../catalog/helpers";
+import { getConversationLocatorForEntity } from "../comms/helpers";
 import {
   getEventTypeById,
   getOccurrenceById,
   listEventTypeMaterialDocs,
   listEventTypeResourceDocs,
-} from "../../events/helpers";
+} from "../events/helpers";
 import {
   getEligibleStorageUrl,
   resolveFileRef,
   resolveFileRefForStorageId,
-} from "../../filesGateway/helpers";
-import { getProfileById } from "../../identity/helpers";
-import {
-  compareByCreationAsc,
-  compareByCreationDesc,
-} from "../../lib/invariants";
+} from "../filesGateway/helpers";
+import { getProfileById } from "../identity/helpers";
+import { compareByCreationAsc, compareByCreationDesc } from "../lib/invariants";
 import { loadBooking, MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
-import { buildPaymentDto, type PaymentDto } from "./paymentDto";
+import type { LoadedBookingPriceBook } from "./helpers";
+import { buildServiceCategoryDto, loadBookingPriceBook } from "./helpers";
+import type { PaymentDto } from "./paymentDto";
+import { buildPaymentDto } from "./paymentDto";
 import { scanBookingPaymentLedger } from "./paymentMath";
-import {
-  buildServiceCategoryDto,
-  type LoadedBookingPriceBook,
-  loadBookingPriceBook,
-} from "./servicePricing";
 
 type DbCtx = Pick<QueryCtx, "db">;
+
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
+
 const MAX_ASSIGNED_BOOKING_IDS = 500;
+
 export type BookingRelationship = "owner" | "assignee" | "none";
+
 type FileResolveCtx = Parameters<typeof resolveFileRef>[0];
+
 export interface BookingFileDto {
   fileId: Id<"fileRecords">;
   url: string;
@@ -42,16 +41,19 @@ export interface BookingFileDto {
   status: Doc<"fileRecords">["status"];
   moderationStatus: Doc<"fileRecords">["moderationStatus"];
 }
+
 export interface BookingConversationLocator {
   conversationId: Id<"commsConversations">;
   threadId: Id<"commsThreads"> | null;
 }
+
 export interface GetBookingDetailsForViewerArgs {
   organizationId: Id<"organizations">;
   booking: Doc<"bookings">;
   viewerProfileId: Id<"userProfile">;
   viewerIsStaff: boolean;
 }
+
 export function bookingRelationshipFor(
   actorProfileId: Id<"userProfile">,
   booking: Pick<
@@ -63,12 +65,14 @@ export function bookingRelationshipFor(
   if (booking.assignedStaffProfileId === actorProfileId) return "assignee";
   return "none";
 }
+
 export async function getBookingForOrganization(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
 ): Promise<Doc<"bookings">> {
   return await loadBooking(ctx, args.bookingId, args.organizationId);
 }
+
 async function resolveEligibleFiles(
   ctx: FileResolveCtx,
   fileIds: ReadonlyArray<Id<"fileRecords">>,
@@ -99,12 +103,14 @@ async function resolveEligibleFiles(
   }
   return out;
 }
+
 async function resolveSafeProfilePicUrl(
   ctx: ReadCtx,
   storageId: Id<"_storage"> | undefined,
 ): Promise<string | null> {
   return await getEligibleStorageUrl(ctx, { storageId });
 }
+
 export async function getBookingConversationForBooking(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
@@ -115,6 +121,7 @@ export async function getBookingConversationForBooking(
     linkedId: String(args.bookingId),
   });
 }
+
 export async function listAssignedBookingIdsForOrganization(
   ctx: DbCtx,
   args: {
@@ -133,6 +140,7 @@ export async function listAssignedBookingIdsForOrganization(
     .take(MAX_ASSIGNED_BOOKING_IDS);
   return rows.map((row) => row._id);
 }
+
 interface BookingLineMaterialDetailDto {
   _id: Id<"bookingMaterials">;
   _creationTime: number;
@@ -147,6 +155,7 @@ interface BookingLineMaterialDetailDto {
   unit: string;
   imageUrl: string | null;
 }
+
 interface BookingResourceDetailsDto {
   _id: Id<"catalogResources">;
   name: string;
@@ -155,6 +164,7 @@ interface BookingResourceDetailsDto {
   status: string;
   description: string;
 }
+
 interface BookingLineDetailDto {
   _id: Id<"bookingLines">;
   _creationTime: number;
@@ -177,6 +187,7 @@ interface BookingLineDetailDto {
   resourceDetails: BookingResourceDetailsDto | null;
   materials: Array<BookingLineMaterialDetailDto>;
 }
+
 async function loadBookingEventTypeContext(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; booking: Doc<"bookings"> },
@@ -204,6 +215,7 @@ async function loadBookingEventTypeContext(
   }
   return { validEventType, loadedPriceBook };
 }
+
 async function loadBookingLinesAndMaterials(
   ctx: ReadCtx,
   args: {
@@ -351,6 +363,7 @@ async function loadBookingLinesAndMaterials(
   }
   return { sortedLineDocs, lines, linesTruncated, materialsTruncated };
 }
+
 async function projectPricingAndService(
   ctx: DbCtx,
   args: {
@@ -549,6 +562,7 @@ async function projectPricingAndService(
     eventTypeLinksTruncated,
   };
 }
+
 function projectResourceUsages(args: {
   organizationId: Id<"organizations">;
   booking: Doc<"bookings">;
@@ -628,6 +642,7 @@ function projectResourceUsages(args: {
       };
     });
 }
+
 async function loadBookingPaymentsAndReceipt(
   ctx: ReadCtx,
   args: { organizationId: Id<"organizations">; booking: Doc<"bookings"> },
@@ -675,6 +690,7 @@ async function loadBookingPaymentsAndReceipt(
     : null;
   return { payments, receipt, paymentsTruncated };
 }
+
 async function projectBookingClientAndMaker(
   ctx: ReadCtx,
   args: {
@@ -710,6 +726,7 @@ async function projectBookingClientAndMaker(
   }
   return { client, assignedMaker };
 }
+
 export async function getBookingDetailsForViewer(
   ctx: ReadCtx,
   args: GetBookingDetailsForViewerArgs,

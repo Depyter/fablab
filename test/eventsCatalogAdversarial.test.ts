@@ -537,7 +537,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
         },
       );
       const booking = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         {
           organizationId,
           kind: "service_job",

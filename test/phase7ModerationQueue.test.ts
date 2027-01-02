@@ -634,7 +634,7 @@ describe("Phase 7 queued server-side text moderation", () => {
     await withQueueOrg("Booking Moderation Lab", async (ctx, org) => {
       const formResponses = JSON.stringify({ notes: "extra details" });
       const { bookingId } = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         {
           organizationId: org,
           kind: "resource_booking",
@@ -672,7 +672,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         moderationTaskId: first._id,
       });
 
-      await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+      await ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
         organizationId: org,
         bookingId,
         notes: "Updated booking notes",
@@ -989,7 +989,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         ],
       ] as const) {
         await expect(
-          ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+          ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
             ...baseB,
             ...ov,
           }),
@@ -997,7 +997,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       }
 
       await expect(
-        ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
+        ctx.tHarley.mutation(api.bookings.mutations.createBookingFromService, {
           organizationId: org,
           eventTypeId: evId,
           name: "n".repeat(201),
@@ -1014,7 +1014,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       ).rejects.toThrow(/name must be at most 200/);
 
       const { bookingId } = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         { ...baseB, title: "Editable" },
       );
       for (const [ov, pat] of [
@@ -1027,7 +1027,7 @@ describe("Phase 7 queued server-side text moderation", () => {
         ],
       ] as const) {
         await expect(
-          ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+          ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
             organizationId: org,
             bookingId,
             ...ov,
@@ -1242,7 +1242,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       });
       const matId = await makeMat(ctx, org, { name: "Changed Material" });
       const { bookingId } = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         {
           organizationId: org,
           kind: "resource_booking",
@@ -1267,7 +1267,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       await updEv(ctx, org, evId, { capacity: 6 });
       await updRes(ctx, org, resId, { status: "maintenance" });
       await updMat(ctx, org, matId, { unitPriceCents: 500 });
-      await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+      await ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
         organizationId: org,
         bookingId,
         materialMode: "buy-from-lab",
@@ -1277,7 +1277,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       await updEv(ctx, org, evId, { description: "changed" });
       await updRes(ctx, org, resId, { description: "changed" });
       await updMat(ctx, org, matId, { name: "Changed Material 2" });
-      await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+      await ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
         organizationId: org,
         bookingId,
         notes: "changed",
@@ -1405,7 +1405,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       ).toContain(evId);
 
       const blockedEventBooking = (actor: TestActor, title: string) =>
-        actor.mutation(api.bookings.bookings.createBooking, {
+        actor.mutation(api.bookings.mutations.createBooking, {
           organizationId: org,
           kind: "event",
           eventTypeId: evId,
@@ -1417,17 +1417,20 @@ describe("Phase 7 queued server-side text moderation", () => {
       for (const op of [
         () => blockedEventBooking(ctx.tHarley, "Blocked booking"),
         () =>
-          ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
-            organizationId: org,
-            eventTypeId: evId,
-            name: "Blocked service",
-            description: "x",
-            notes: "x",
-            fulfillmentMode: "self-service",
-            material: "provide-own",
-            pricing: "Default",
-            booking: { startTime: start, endTime: end },
-          }),
+          ctx.tHarley.mutation(
+            api.bookings.mutations.createBookingFromService,
+            {
+              organizationId: org,
+              eventTypeId: evId,
+              name: "Blocked service",
+              description: "x",
+              notes: "x",
+              fulfillmentMode: "self-service",
+              material: "provide-own",
+              pricing: "Default",
+              booking: { startTime: start, endTime: end },
+            },
+          ),
         () =>
           ctx.tHarley.mutation(api.events.mutations.registerForOccurrence, {
             organizationId: org,
@@ -1454,7 +1457,7 @@ describe("Phase 7 queued server-side text moderation", () => {
       );
 
       const booking = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         {
           organizationId: org,
           kind: "event",
@@ -1473,26 +1476,26 @@ describe("Phase 7 queued server-side text moderation", () => {
         },
       );
       omitProps(
-        await ctx.tHarley.query(api.bookings.bookings.getBooking, {
+        await ctx.tHarley.query(api.bookings.queries.getBooking, {
           organizationId: org,
           bookingId: booking.bookingId,
         }),
       );
       expect(
-        await ctx.tMaker.query(api.bookings.bookings.getBooking, {
+        await ctx.tMaker.query(api.bookings.queries.getBooking, {
           organizationId: org,
           bookingId: booking.bookingId,
         }),
       ).toMatchObject({ moderationStatus: "pending" });
       const memberBookingList = await ctx.tHarley.query(
-        api.bookings.bookings.listBookings,
+        api.bookings.queries.listBookings,
         { organizationId: org },
       );
       expect(memberBookingList).toHaveLength(1);
       omitProps(memberBookingList[0], ["moderationStatus", "moderationTaskId"]);
       expect(
         (
-          await ctx.tMaker.query(api.bookings.bookings.listBookings, {
+          await ctx.tMaker.query(api.bookings.queries.listBookings, {
             organizationId: org,
           })
         ).find((b) => b._id === booking.bookingId),

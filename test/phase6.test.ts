@@ -122,7 +122,7 @@ const bookTicket = async (
   const start = occ?.startsAt ?? nextMonday9am() + 7 * DAY_MS;
   const end = occ?.endsAt ?? start + HOUR_MS;
   return (
-    await a.mutation(api.bookings.bookings.createBooking, {
+    await a.mutation(api.bookings.mutations.createBooking, {
       organizationId: org,
       kind: "event",
       eventTypeId,
@@ -214,7 +214,7 @@ const orgNotifs = (ctx: TestSetup, org: OrgId) =>
   );
 
 const approve = (ctx: TestSetup, org: OrgId, bookingId: Id<"bookings">) =>
-  ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+  ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId: org,
     bookingId,
     to: "approved",
@@ -228,7 +228,7 @@ const pay = (
   mode: "cash" | "bank" | "gcash" | "card" | "other",
   reference: string,
 ) =>
-  a.mutation(api.bookings.payments.recordPayment, {
+  a.mutation(api.bookings.mutations.recordPayment, {
     organizationId: org,
     bookingId,
     amountCents,
@@ -682,7 +682,7 @@ describe("Phase 6 reporting exports", () => {
     const b2 = await bookTicket(dana.t, org, eventTypeId, "Second job");
     await approve(ctx, org, b2);
     const b2Pay = await pay(ctx.tMaker, org, b2, 6000, "cash", "=1+1,ref");
-    await ctx.tMaker.mutation(api.bookings.payments.refundPayment, {
+    await ctx.tMaker.mutation(api.bookings.mutations.refundPayment, {
       organizationId: org,
       paymentId: b2Pay.paymentId,
       amountCents: 1000,
@@ -1410,7 +1410,7 @@ describe("Phase 6 review regression fixes", () => {
     expect(first.paymentStatus).toBe("unverified");
     expect(
       (
-        await ctx.tMaker.mutation(api.bookings.payments.confirmPayment, {
+        await ctx.tMaker.mutation(api.bookings.mutations.confirmPayment, {
           organizationId: org,
           paymentId: first.paymentId,
         })

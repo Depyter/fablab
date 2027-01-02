@@ -5,7 +5,7 @@ import {
   MAX_BOOKING_CHILD_ROWS,
   MAX_BOOKING_LIST_PAGE_SIZE,
   MAX_PARTICIPANT_BOOKING_SCAN,
-} from "../convex/bookings/service/bookingsManage";
+} from "../convex/bookings/bookingsManage";
 import {
   addMember,
   createOrg,
@@ -146,7 +146,7 @@ const createFab = (
   title: string,
   lines: FabLine[],
 ) =>
-  ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+  ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
     organizationId: s.organizationId,
     kind: "service_job",
     eventTypeId: s.fabEventTypeId,
@@ -156,7 +156,7 @@ const createFab = (
   });
 
 const getBook = (ctx: TestSetup, s: FabShop, bookingId: BId) =>
-  ctx.tHarley.query(api.bookings.bookings.getBooking, {
+  ctx.tHarley.query(api.bookings.queries.getBooking, {
     organizationId: s.organizationId,
     bookingId,
   });
@@ -168,7 +168,7 @@ const addLine = (
   endsAt: number,
   allowPast?: boolean,
 ) =>
-  ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
+  ctx.tMaker.mutation(api.bookings.mutations.addBookingLine, {
     organizationId: s.organizationId,
     bookingId,
     startsAt,
@@ -295,13 +295,13 @@ describe("booking creation cardinality, line timestamps, participant list scan",
     };
 
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
+      ctx.tHarley.mutation(api.bookings.mutations.createBookingFromService, {
         ...baseArgs,
         materialIds: seededMaterials,
       }),
     ).rejects.toThrow(/Booking line materials exceeds the maximum of 1000/);
     await expect(
-      ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
+      ctx.tHarley.mutation(api.bookings.mutations.createBookingFromService, {
         ...baseArgs,
         fileIds: seededFiles,
       }),
@@ -347,7 +347,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
     }
 
     await expect(
-      ctx.tMaker.mutation(api.bookings.lines.updateBookingLine, {
+      ctx.tMaker.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
         lineId: atMax.lineId,
@@ -394,7 +394,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       MAX_BOOKING_CHILD_ROWS + 1,
     );
     const updPricing = (lineId: LId, ids: MId[]) =>
-      ctx.tMaker.mutation(api.bookings.lines.updateBookingLinePricing, {
+      ctx.tMaker.mutation(api.bookings.mutations.updateBookingLinePricing, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
         lineId,
@@ -530,7 +530,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       actor: TestActor,
       status?: "paid" | "pending" | "claimed",
     ) =>
-      actor.query(api.bookings.bookings.listBookings, {
+      actor.query(api.bookings.queries.listBookings, {
         organizationId: shop.organizationId,
         ...(status ? { status } : {}),
       });
@@ -580,7 +580,7 @@ describe("booking creation cardinality, line timestamps, participant list scan",
       });
     }
     const listClaimed = () =>
-      ctx.tHarley.query(api.bookings.bookings.listBookings, {
+      ctx.tHarley.query(api.bookings.queries.listBookings, {
         organizationId: shop.organizationId,
         status: "claimed",
       });

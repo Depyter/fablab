@@ -1,26 +1,35 @@
 // Plain booking transition map: states, actors, and the one guard.
 export type BookingActorKind =
   "owner" | "admin" | "staff" | "participant" | "system";
+
 type Rule = { actors: ReadonlyArray<BookingActorKind>; guard?: string };
+
 export interface BookingWorkflow {
   readonly id: string;
   readonly rules: Readonly<Record<string, Readonly<Record<string, Rule>>>>;
 }
+
 const STAFF: ReadonlyArray<BookingActorKind> = ["owner", "admin", "staff"];
+
 const STAFF_OR_PARTICIPANT: ReadonlyArray<BookingActorKind> = [
   ...STAFF,
   "participant",
 ];
+
 const SYSTEM: ReadonlyArray<BookingActorKind> = ["system"];
+
 const staff = (to: string, guard?: string): [string, Rule] => [
   to,
   { actors: STAFF, ...(guard ? { guard } : {}) },
 ];
+
 const participant = (to: string): [string, Rule] => [
   to,
   { actors: STAFF_OR_PARTICIPANT },
 ];
+
 const system = (to: string): [string, Rule] => [to, { actors: SYSTEM }];
+
 const defineWorkflow = (
   id: string,
   rules: Record<string, ReadonlyArray<[string, Rule]>>,
@@ -33,6 +42,7 @@ const defineWorkflow = (
     ]),
   ),
 });
+
 export const SERVICE_JOB_WORKFLOW = defineWorkflow("service-job", {
   pending: [
     staff("approved", "makerAssigned"),
@@ -46,6 +56,7 @@ export const SERVICE_JOB_WORKFLOW = defineWorkflow("service-job", {
   rejected: [staff("pending")],
   cancelled: [staff("pending")],
 });
+
 export const EVENT_WORKFLOW = defineWorkflow("event-booking", {
   pending: [staff("approved"), staff("rejected"), participant("cancelled")],
   approved: [
@@ -59,6 +70,7 @@ export const EVENT_WORKFLOW = defineWorkflow("event-booking", {
   rejected: [staff("pending")],
   cancelled: [staff("pending")],
 });
+
 export const RESOURCE_BOOKING_WORKFLOW = defineWorkflow("resource-booking", {
   pending: [staff("approved"), staff("rejected"), participant("cancelled")],
   approved: [staff("completed"), participant("cancelled"), system("paid")],
@@ -67,16 +79,19 @@ export const RESOURCE_BOOKING_WORKFLOW = defineWorkflow("resource-booking", {
   rejected: [staff("pending")],
   cancelled: [staff("pending")],
 });
+
 export const BOOKING_WORKFLOWS: Record<string, BookingWorkflow> = {
   service_job: SERVICE_JOB_WORKFLOW,
   event: EVENT_WORKFLOW,
   resource_booking: RESOURCE_BOOKING_WORKFLOW,
 };
+
 export function getBookingWorkflow(kind: string): BookingWorkflow {
   const workflow = BOOKING_WORKFLOWS[kind];
   if (!workflow) throw new Error(`Unknown booking kind: ${kind}`);
   return workflow;
 }
+
 export function evaluateBookingTransition(
   workflow: BookingWorkflow,
   args: {

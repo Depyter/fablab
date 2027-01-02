@@ -285,7 +285,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
   await makeOcc(privateEventTypeId);
 
   const { bookingId: memberBookingId } = await ctx.tHarley.mutation(
-    api.bookings.bookings.createBooking,
+    api.bookings.mutations.createBooking,
     {
       organizationId,
       kind: "event",
@@ -544,10 +544,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("subject"),
   },
   {
-    ref: "api.bookings.availability.getBookedTimeSlots",
+    ref: "api.bookings.queries.getBookedTimeSlots",
     access: "public",
     call: (a, fx) =>
-      a.query(api.bookings.availability.getBookedTimeSlots, {
+      a.query(api.bookings.queries.getBookedTimeSlots, {
         orgSlug: fx.orgSlug,
         eventTypeId: fx.eventTypeId,
         date: fx.occurrenceStartsAt,
@@ -567,11 +567,11 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.bookings.bookings.createBooking",
+    ref: "api.bookings.mutations.createBooking",
     access: "member",
     expiredBanAllowed: true,
     call: (a, fx) =>
-      a.mutation(api.bookings.bookings.createBooking, {
+      a.mutation(api.bookings.mutations.createBooking, {
         ...orgArg(fx),
         kind: "resource_booking",
         title: "Auth matrix booking",
@@ -581,10 +581,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("bookingId"),
   },
   {
-    ref: "api.bookings.bookings.getBooking",
+    ref: "api.bookings.queries.getBooking",
     access: "member",
     call: (a, fx) =>
-      a.query(api.bookings.bookings.getBooking, {
+      a.query(api.bookings.queries.getBooking, {
         ...orgArg(fx),
         bookingId: fx.memberBookingId,
       }),
@@ -595,10 +595,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.bookings.bookings.updateBookingDetails",
+    ref: "api.bookings.mutations.updateBookingDetails",
     access: "member",
     call: (a, fx) =>
-      a.mutation(api.bookings.bookings.updateBookingDetails, {
+      a.mutation(api.bookings.mutations.updateBookingDetails, {
         ...orgArg(fx),
         bookingId: fx.memberBookingId,
         notes: `Auth matrix notes ${fx.nextUnique("notes")}`,
@@ -606,10 +606,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectNull,
   },
   {
-    ref: "api.bookings.lines.updateBookingLine",
+    ref: "api.bookings.mutations.updateBookingLine",
     access: "staff",
     call: (a, fx) =>
-      a.mutation(api.bookings.lines.updateBookingLine, {
+      a.mutation(api.bookings.mutations.updateBookingLine, {
         ...orgArg(fx),
         bookingId: fx.memberBookingId,
         lineId: fx.memberBookingLineId,
@@ -637,10 +637,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.bookings.payments.listPayments",
+    ref: "api.bookings.queries.listPayments",
     access: "member",
     call: (a, fx) =>
-      a.query(api.bookings.payments.listPayments, {
+      a.query(api.bookings.queries.listPayments, {
         ...orgArg(fx),
         bookingId: fx.memberBookingId,
       }),
@@ -1480,7 +1480,7 @@ describe("runtime authz wrapper matrix", () => {
         `listPublicOccurrences hides ${eventTypeId}`,
       ).toEqual([]);
       expect(
-        await anon.query(api.bookings.availability.getBookedTimeSlots, {
+        await anon.query(api.bookings.queries.getBookedTimeSlots, {
           orgSlug: fx.orgSlug,
           eventTypeId,
           date: fx.occurrenceStartsAt,
@@ -1490,7 +1490,7 @@ describe("runtime authz wrapper matrix", () => {
     }
 
     const unlistedSlots = await anon.query(
-      api.bookings.availability.getBookedTimeSlots,
+      api.bookings.queries.getBookedTimeSlots,
       {
         orgSlug: fx.orgSlug,
         eventTypeId: fx.unlistedEventTypeId,
@@ -1569,7 +1569,7 @@ describe("runtime authz wrapper matrix", () => {
         }),
       ).toEqual([]);
       expect(
-        await anon.query(api.bookings.availability.getBookedTimeSlots, {
+        await anon.query(api.bookings.queries.getBookedTimeSlots, {
           orgSlug,
           eventTypeId: fx.eventTypeId,
           date: fx.occurrenceStartsAt,

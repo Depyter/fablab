@@ -1,17 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { MAX_BOOKING_CHILD_ROWS } from "../convex/bookings/service/bookingsManage";
-import { transitionBooking } from "../convex/bookings/service/lifecycle";
-import { updateBookingLinePricing } from "../convex/bookings/service/lines";
-import {
-  MAX_PAYMENT_SCAN_LIMIT,
-  resolvePaymentScanLimit,
-  scanBookingPaymentLedger,
-  streamPaymentsByBooking,
-  sumCommittedPaymentsByBooking,
-  sumRecordedPaymentsByBooking,
-} from "../convex/bookings/service/paymentMath";
+import { updateBookingLinePricing } from "../convex/bookings/bookingLines";
 import {
   confirmPayment,
   listPaymentDocsByOrg,
@@ -20,8 +10,18 @@ import {
   recordPayment,
   refundPayment,
   voidPayment,
-} from "../convex/bookings/service/payments";
-import { getBookingDetailsForViewer } from "../convex/bookings/service/queries";
+} from "../convex/bookings/bookingPayments";
+import { getBookingDetailsForViewer } from "../convex/bookings/bookingQueries";
+import { MAX_BOOKING_CHILD_ROWS } from "../convex/bookings/bookingsManage";
+import { transitionBooking } from "../convex/bookings/lifecycle";
+import {
+  MAX_PAYMENT_SCAN_LIMIT,
+  resolvePaymentScanLimit,
+  scanBookingPaymentLedger,
+  streamPaymentsByBooking,
+  sumCommittedPaymentsByBooking,
+  sumRecordedPaymentsByBooking,
+} from "../convex/bookings/paymentMath";
 import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

@@ -52,7 +52,7 @@ export function BookingsQueue() {
   const [search, setSearch] = useState("");
   const bookingsQuery = useQuery(
     convexQuery(
-      api.bookings.bookings.listBookings,
+      api.bookings.queries.listBookings,
       filter === "all" ? {} : { status: filter },
     ),
   );

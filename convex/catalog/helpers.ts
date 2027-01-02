@@ -12,12 +12,12 @@ import { MAX_WINDOW_DURATION_MS } from "../../shared/primitives";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
-  getBookingById,
   getBookingLineById,
   listActiveBookingLinesForResourceWindow,
   listBookingLineDocsByResourceWindow,
   listBookingMaterialsByOrgMaterial,
-} from "../bookings/service";
+} from "../bookings/bookingLines";
+import { getBookingById } from "../bookings/bookingsManage";
 import {
   assertMaxLength,
   catalogMaterialModerationTexts,

@@ -1,26 +1,25 @@
-// Payments domain service: owns payments table access and business rules
-
 import { ConvexError } from "convex/values";
-import { assertCents, currencyExponent } from "../../../shared/money";
-import { internal } from "../../_generated/api";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { getOccurrenceById } from "../../events/helpers";
+import { assertCents, currencyExponent } from "../../shared/money";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { getOccurrenceById } from "../events/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
-} from "../../filesGateway/helpers";
-import { getOrganizationById } from "../../identity/helpers";
-import { assertBoundedRows } from "../../lib/boundedRows";
-import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
-import { writeBookingAudit } from "./bookingAudit";
+} from "../filesGateway/helpers";
+import { getOrganizationById } from "../identity/helpers";
+import { assertBoundedRows } from "../lib/boundedRows";
+import { compareByCreationAsc, resolveSortOrder } from "../lib/invariants";
 import {
   loadBooking,
   MAX_BOOKING_CHILD_ROWS,
   MAX_BOOKING_REFERENCE_ROWS,
 } from "./bookingsManage";
+import { writeBookingAudit } from "./helpers";
 import { transitionBooking } from "./lifecycle";
-import { buildPaymentDto, type PaymentDto } from "./paymentDto";
+import type { PaymentDto } from "./paymentDto";
+import { buildPaymentDto } from "./paymentDto";
 import {
   resolvePaymentScanLimit,
   scanBookingPaymentLedger,
@@ -36,15 +35,19 @@ export {
 } from "./paymentMath";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
 type ReadStorageCtx = Pick<QueryCtx, "db" | "storage">;
+
 function fail(message: string): never {
   throw new ConvexError(message);
 }
+
 function resolveBookingPaymentLimit(limit: number | undefined): number {
   return limit === undefined
     ? MAX_BOOKING_CHILD_ROWS
     : Math.min(resolvePaymentScanLimit(limit), MAX_BOOKING_CHILD_ROWS);
 }
+
 function assertPaymentAmountWithinRemaining(args: {
   amountCents: number;
   totalCents: number;
@@ -76,6 +79,7 @@ function assertPaymentAmountWithinRemaining(args: {
   }
   return remaining - args.amountCents;
 }
+
 export async function getPaymentById(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; paymentId: Id<"payments"> },
@@ -84,6 +88,7 @@ export async function getPaymentById(
   if (!payment || payment.organizationId !== args.organizationId) return null;
   return payment;
 }
+
 export interface ListPaymentDocsByOrgArgs {
   organizationId: Id<"organizations">;
   status?: Doc<"payments">["status"];
@@ -91,6 +96,7 @@ export interface ListPaymentDocsByOrgArgs {
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listPaymentDocsByOrg(
   ctx: DbCtx,
   args: ListPaymentDocsByOrgArgs,
@@ -119,6 +125,7 @@ export async function listPaymentDocsByOrg(
     .order(order)
     .take(limit);
 }
+
 export async function listPaymentDocsByOrgStatusKind(
   ctx: DbCtx,
   args: ListPaymentDocsByOrgArgs & {
@@ -128,6 +135,7 @@ export async function listPaymentDocsByOrgStatusKind(
 ): Promise<Array<Doc<"payments">>> {
   return await listPaymentDocsByOrg(ctx, args);
 }
+
 export async function listUnverifiedPaymentDocsForOrg(
   ctx: DbCtx,
   args: {
@@ -144,6 +152,7 @@ export async function listUnverifiedPaymentDocsForOrg(
     limit: args.limit,
   });
 }
+
 export async function listPaymentsByBooking(
   ctx: DbCtx,
   args: {
@@ -171,6 +180,7 @@ export async function listPaymentsByBooking(
   }
   return payments;
 }
+
 export async function listPaymentDocsByBooking(
   ctx: DbCtx,
   args: {
@@ -181,12 +191,14 @@ export async function listPaymentDocsByBooking(
 ): Promise<Array<Doc<"payments">>> {
   return await listPaymentsByBooking(ctx, args);
 }
+
 export async function getPaymentBookingForOrganization(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
 ): Promise<Doc<"bookings">> {
   return await loadBooking(ctx, args.bookingId, args.organizationId);
 }
+
 async function requirePaymentInOrganization(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; paymentId: Id<"payments"> },
@@ -195,6 +207,7 @@ async function requirePaymentInOrganization(
   if (!payment) fail("Payment not found in this organization");
   return payment;
 }
+
 async function requirePaymentAndBooking(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
@@ -207,6 +220,7 @@ async function requirePaymentAndBooking(
   const booking = await loadBooking(ctx, payment.bookingId, organizationId);
   return { payment, booking };
 }
+
 async function requirePaymentThenBooking(
   ctx: MutationCtx,
   args: { organizationId: Id<"organizations">; paymentId: Id<"payments"> },
@@ -221,6 +235,7 @@ async function requirePaymentThenBooking(
   );
   return { payment, booking };
 }
+
 async function listPaymentsByOrgModeReference(
   ctx: Pick<MutationCtx, "db">,
   organizationId: Id<"organizations">,
@@ -242,6 +257,7 @@ async function listPaymentsByOrgModeReference(
     overflowMessage,
   );
 }
+
 async function assertOccurrenceNotCancelled(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -255,6 +271,7 @@ async function assertOccurrenceNotCancelled(
     fail("Cannot process payments for a booking whose occurrence is cancelled");
   }
 }
+
 async function recomputeTotalPaid(
   ctx: { db: MutationCtx["db"] },
   booking: Doc<"bookings">,
@@ -266,6 +283,7 @@ async function recomputeTotalPaid(
   await ctx.db.patch("bookings", booking._id, { totalPaidCents: total });
   return total;
 }
+
 async function maybeTransitionPaid(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
@@ -296,6 +314,7 @@ async function maybeTransitionPaid(
   });
   return transitioned.to;
 }
+
 export interface RecordPaymentRecordInput {
   organizationId: Id<"organizations">;
   booking: Doc<"bookings">;
@@ -314,6 +333,7 @@ export interface RecordPaymentRecordInput {
   auditActorProfileId?: Id<"userProfile">;
   transitionActorProfileId: Id<"userProfile">;
 }
+
 async function claimProofFileStorageIds(
   ctx: MutationCtx,
   args: {
@@ -350,6 +370,7 @@ async function claimProofFileStorageIds(
   }
   return storageIds;
 }
+
 async function updatePaymentMetadataRecord(
   ctx: MutationCtx,
   args: {
@@ -430,6 +451,7 @@ async function updatePaymentMetadataRecord(
   if (!fresh) fail("Payment not found");
   return fresh;
 }
+
 type RecordPaymentRecordResult = {
   paymentId: Id<"payments">;
   totalPaidCents: number;
@@ -437,6 +459,7 @@ type RecordPaymentRecordResult = {
   paymentStatus: Doc<"payments">["status"];
   deduplicated: boolean;
 };
+
 async function findDuplicatePaymentRecord(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
@@ -478,6 +501,7 @@ async function findDuplicatePaymentRecord(
     deduplicated: true,
   };
 }
+
 async function assertPaymentRecordingAllowed(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
@@ -488,6 +512,7 @@ async function assertPaymentRecordingAllowed(
     fail(`Booking in status ${booking.status} cannot receive payments`);
   }
 }
+
 async function assertPaymentWithinRemainingBalance(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
@@ -512,6 +537,7 @@ async function assertPaymentWithinRemainingBalance(
   }
   return ledger;
 }
+
 async function insertRecordedPaymentRow(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
@@ -530,6 +556,7 @@ async function insertRecordedPaymentRow(
     recordedBy: input.recordedBy,
   });
 }
+
 async function attachProofFilesToPayment(
   ctx: MutationCtx,
   paymentId: Id<"payments">,
@@ -547,6 +574,7 @@ async function attachProofFilesToPayment(
   });
   await ctx.db.patch("payments", paymentId, { proofFileIds: storageIds });
 }
+
 async function applyRecordedPaymentLedgerEffects(
   ctx: MutationCtx,
   args: {
@@ -583,6 +611,7 @@ async function applyRecordedPaymentLedgerEffects(
   });
   return totalPaidCents;
 }
+
 export async function recordPaymentRecord(
   ctx: MutationCtx,
   input: RecordPaymentRecordInput,
@@ -628,6 +657,7 @@ export async function recordPaymentRecord(
     deduplicated: false,
   };
 }
+
 export async function recordPayment(
   ctx: MutationCtx,
   args: {
@@ -680,6 +710,7 @@ export async function recordPayment(
     ...(result.deduplicated ? { deduplicated: true as const } : {}),
   };
 }
+
 export async function confirmPayment(
   ctx: MutationCtx,
   args: {
@@ -734,6 +765,7 @@ export async function confirmPayment(
   );
   return { paymentId: payment._id, totalPaidCents, bookingStatus };
 }
+
 async function auditMarkedPaid(
   ctx: MutationCtx,
   organizationId: Id<"organizations">,
@@ -751,6 +783,7 @@ async function auditMarkedPaid(
     details,
   );
 }
+
 export async function markBookingPaid(
   ctx: MutationCtx,
   args: {
@@ -901,6 +934,7 @@ export async function markBookingPaid(
     "Booking total is covered by unverified payments; confirm or void them first",
   );
 }
+
 export async function amendPaymentMetadata(
   ctx: MutationCtx,
   args: {
@@ -952,6 +986,7 @@ export async function amendPaymentMetadata(
   }
   return buildPaymentDto(ctx, updated);
 }
+
 export async function voidPayment(
   ctx: MutationCtx,
   args: {
@@ -995,6 +1030,7 @@ export async function voidPayment(
   );
   return { paymentId: payment._id, status: "void", totalPaidCents };
 }
+
 function formatMinorUnits(
   amountCents: number,
   currency: string | undefined,
@@ -1004,6 +1040,7 @@ function formatMinorUnits(
   const exponent = currencyExponent(code);
   return `${(amountCents / 10 ** exponent).toFixed(exponent)} ${code}`;
 }
+
 function parseRefundReferences(args: {
   reference?: string;
   clientRequestId?: string;
@@ -1033,6 +1070,7 @@ function parseRefundReferences(args: {
       : undefined;
   return { explicitReference, clientDerivedReference, compositeReference };
 }
+
 function refundReplayMatcher(args: {
   booking: Doc<"bookings">;
   payment: Doc<"payments">;
@@ -1043,6 +1081,7 @@ function refundReplayMatcher(args: {
     row.relatedPaymentId === args.payment._id &&
     (args.amountCents === undefined || row.amountCents === args.amountCents);
 }
+
 async function findExistingRefundByKeys(
   ctx: MutationCtx,
   args: {
@@ -1075,6 +1114,7 @@ async function findExistingRefundByKeys(
   }
   return existingRefund;
 }
+
 function resolvePartialRefundReplay(
   existingRefund: Doc<"payments"> | undefined,
   args: {
@@ -1099,6 +1139,7 @@ function resolvePartialRefundReplay(
   if (args.hasPartialCandidate) fail(`Duplicate refund reference: ${key}`);
   return existingRefund;
 }
+
 async function resolveRefundAmount(
   ctx: MutationCtx,
   args: {
@@ -1130,6 +1171,7 @@ async function resolveRefundAmount(
   }
   return amountCents;
 }
+
 async function revertPaidBookingAfterRefund(
   ctx: MutationCtx,
   booking: Doc<"bookings">,
@@ -1146,6 +1188,7 @@ async function revertPaidBookingAfterRefund(
     actorProfileId,
   });
 }
+
 export async function refundPayment(
   ctx: MutationCtx,
   args: {
@@ -1274,6 +1317,7 @@ export async function refundPayment(
   });
   return { refundId, totalPaidCents, deduplicated: false };
 }
+
 export async function listPaymentsForBooking(
   ctx: ReadStorageCtx,
   args: {

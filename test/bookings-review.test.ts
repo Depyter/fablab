@@ -1,17 +1,19 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
+import { listBookingMaterialsByLine } from "../convex/bookings/bookingLines";
 import {
-  DEFAULT_PAYMENT_SCAN_LIMIT,
+  kernelBookWithRowUnits,
+  normalizePricingVariant,
+} from "../convex/bookings/helpers";
+import { resolveProofFiles } from "../convex/bookings/paymentDto";
+import { DEFAULT_PAYMENT_SCAN_LIMIT } from "../convex/bookings/paymentMath";
+import {
   EVENT_WORKFLOW,
   getBookingWorkflow,
-  kernelBookWithRowUnits,
-  listBookingMaterialsByLine,
-  normalizePricingVariant,
   RESOURCE_BOOKING_WORKFLOW,
-  resolveProofFiles,
   SERVICE_JOB_WORKFLOW,
-} from "../convex/bookings/service";
+} from "../convex/bookings/workflow";
 import {
   addMember,
   auditActions,
@@ -189,7 +191,7 @@ function env(
       } = {},
     ) => {
       const startsAt = opts.startsAt ?? nextMonday9am();
-      return actor.mutation(api.bookings.bookings.createBooking, {
+      return actor.mutation(api.bookings.mutations.createBooking, {
         organizationId: orgId,
         kind: opts.kind ?? "event",
         eventTypeId: opts.eventTypeId ?? defaultTypeId,
@@ -213,7 +215,7 @@ function env(
       reference: string,
       proofFileIds?: Id<"fileRecords">[],
     ) =>
-      actor.mutation(api.bookings.payments.recordPayment, {
+      actor.mutation(api.bookings.mutations.recordPayment, {
         organizationId: orgId,
         bookingId,
         amountCents,
@@ -222,23 +224,23 @@ function env(
         ...(proofFileIds ? { proofFileIds } : {}),
       }),
     confirm: (paymentId: Id<"payments">) =>
-      m.mutation(api.bookings.payments.confirmPayment, {
+      m.mutation(api.bookings.mutations.confirmPayment, {
         organizationId: orgId,
         paymentId,
       }),
     voidPay: (paymentId: Id<"payments">) =>
-      m.mutation(api.bookings.payments.voidPayment, {
+      m.mutation(api.bookings.mutations.voidPayment, {
         organizationId: orgId,
         paymentId,
       }),
     refund: (paymentId: Id<"payments">, amountCents: number) =>
-      m.mutation(api.bookings.payments.refundPayment, {
+      m.mutation(api.bookings.mutations.refundPayment, {
         organizationId: orgId,
         paymentId,
         amountCents,
       }),
     go: (actor: TestActor, bookingId: Id<"bookings">, to: Status) =>
-      actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+      actor.mutation(api.bookings.mutations.transitionBookingStatus, {
         organizationId: orgId,
         bookingId,
         to,
@@ -252,7 +254,7 @@ function env(
         title?: string;
       },
     ) =>
-      actor.mutation(api.bookings.bookings.updateBookingDetails, {
+      actor.mutation(api.bookings.mutations.updateBookingDetails, {
         organizationId: orgId,
         bookingId,
         ...patch,
@@ -369,7 +371,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     });
 
     expect(
-      await e.m.mutation(api.bookings.lines.updateBookingLine, {
+      await e.m.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId: orgId,
         bookingId: created.bookingId,
         lineId: line?._id as Id<"bookingLines">,
@@ -541,7 +543,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     expect((await e.voidPay(unverified.paymentId)).status).toBe("void");
 
     await e.go(e.m, bookingId, "approved");
-    const marked = await e.m.mutation(api.bookings.payments.markBookingPaid, {
+    const marked = await e.m.mutation(api.bookings.mutations.markBookingPaid, {
       organizationId: orgId,
       bookingId,
       receiptString: "VOID-THEN-PAID-1",
@@ -798,7 +800,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       participantProfileId = shop.harleyId,
       clientRequestId?: string,
     ) =>
-      actor.mutation(api.bookings.bookings.createBooking, {
+      actor.mutation(api.bookings.mutations.createBooking, {
         organizationId: orgId,
         kind: "service_job",
         eventTypeId: shop.fabTypeId,
@@ -873,7 +875,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       clientRequestId: "svc-idem-1",
     };
     const svcB = await e.h.mutation(
-      api.bookings.bookings.createBookingFromService,
+      api.bookings.mutations.createBookingFromService,
       svcArgs,
     );
     expect((await e.getB(svcB.bookingId))?.createdByProfileId).toBe(
@@ -881,7 +883,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     );
     expect(
       await e.h.mutation(
-        api.bookings.bookings.createBookingFromService,
+        api.bookings.mutations.createBookingFromService,
         svcArgs,
       ),
     ).toMatchObject({
@@ -960,7 +962,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     expect(timeLine.kind).toBe("time");
 
     const resize = (endH: number) =>
-      e.m.mutation(api.bookings.lines.updateBookingLine, {
+      e.m.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId: orgId,
         bookingId: timeB.bookingId,
         lineId: timeLine._id,
@@ -1073,7 +1075,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       "PROOF-RELEASE-1",
       [proof1.fileId],
     );
-    await e.m.mutation(api.bookings.payments.amendPaymentMetadata, {
+    await e.m.mutation(api.bookings.mutations.amendPaymentMetadata, {
       organizationId: orgId,
       paymentId: recorded.paymentId,
       proofFileIds: [proof2.fileId],
@@ -1250,10 +1252,10 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     ] as const) {
       await insertB(status, offset);
     }
-    const slots = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId: flatTypeId, date: start },
-    );
+    const slots = await ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
+      eventTypeId: flatTypeId,
+      date: start,
+    });
     expect(slots.map((s) => s.usageId)).toEqual([visibleId]);
 
     for (const badDate of [
@@ -1263,7 +1265,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       Number.MAX_SAFE_INTEGER,
     ]) {
       await rejects(
-        ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+        ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
           eventTypeId: flatTypeId,
           date: badDate,
         }),
@@ -1349,7 +1351,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       kind: "service_job",
       itemId: "fab",
     });
-    await e.m.mutation(api.bookings.bookings.assignStaff, {
+    await e.m.mutation(api.bookings.mutations.assignStaff, {
       organizationId: orgId,
       bookingId,
       staffProfileId: shop.dana.id,
@@ -1824,7 +1826,7 @@ describe("WS-I2 bookings regression coverage (T03-02/T03-03)", () => {
     });
 
     await rejects(
-      e.m.mutation(api.bookings.lines.addBookingLine, {
+      e.m.mutation(api.bookings.mutations.addBookingLine, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
         startsAt: 1.5,
@@ -1836,7 +1838,7 @@ describe("WS-I2 bookings regression coverage (T03-02/T03-03)", () => {
     const line = (await e.lines(created.bookingId))[0];
     if (!line) throw new Error("booking line missing");
     await rejects(
-      e.m.mutation(api.bookings.lines.updateBookingLine, {
+      e.m.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId: shop.organizationId,
         bookingId: created.bookingId,
         lineId: line._id,

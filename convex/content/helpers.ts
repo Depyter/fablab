@@ -16,7 +16,7 @@ import {
   applyBookingModerationState,
   clearBookingModerationTaskReference,
   getBookingById,
-} from "../bookings/service";
+} from "../bookings/bookingsManage";
 import {
   applyMaterialModerationState,
   applyResourceModerationState,

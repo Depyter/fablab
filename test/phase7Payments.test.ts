@@ -100,7 +100,7 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       } = {},
     ) => {
       const startsAt = opts.startsAt ?? nextMonday9am();
-      return actor.mutation(api.bookings.bookings.createBooking, {
+      return actor.mutation(api.bookings.mutations.createBooking, {
         organizationId: orgId,
         kind: opts.kind ?? "event",
         eventTypeId,
@@ -120,7 +120,7 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       reference: string,
       extra: { proofNote?: string; proofFileIds?: Id<"fileRecords">[] } = {},
     ) =>
-      actor.mutation(api.bookings.payments.recordPayment, {
+      actor.mutation(api.bookings.mutations.recordPayment, {
         organizationId: orgId,
         bookingId,
         amountCents,
@@ -136,7 +136,7 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       proof: string,
       proofFileIds?: Id<"fileRecords">[],
     ) =>
-      actor.mutation(api.bookings.payments.markBookingPaid, {
+      actor.mutation(api.bookings.mutations.markBookingPaid, {
         organizationId: orgId,
         bookingId,
         receiptString,
@@ -154,13 +154,13 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
         proofFileIds?: Id<"fileRecords">[];
       },
     ) =>
-      actor.mutation(api.bookings.payments.amendPaymentMetadata, {
+      actor.mutation(api.bookings.mutations.amendPaymentMetadata, {
         organizationId: orgId,
         paymentId,
         ...patch,
       }),
     confirm: (paymentId: Id<"payments">) =>
-      m.mutation(api.bookings.payments.confirmPayment, {
+      m.mutation(api.bookings.mutations.confirmPayment, {
         organizationId: orgId,
         paymentId,
       }),
@@ -170,25 +170,25 @@ function payEnv(ctx: Ctx, orgId: Id<"organizations">) {
       amountCents: number,
       reference: string,
     ) =>
-      actor.mutation(api.bookings.payments.refundPayment, {
+      actor.mutation(api.bookings.mutations.refundPayment, {
         organizationId: orgId,
         paymentId,
         amountCents,
         reference,
       }),
     listPay: (actor: TestActor, bookingId: Id<"bookings">) =>
-      actor.query(api.bookings.payments.listPayments, {
+      actor.query(api.bookings.queries.listPayments, {
         organizationId: orgId,
         bookingId,
       }),
     go: (actor: TestActor, bookingId: Id<"bookings">, to: Status) =>
-      actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+      actor.mutation(api.bookings.mutations.transitionBookingStatus, {
         organizationId: orgId,
         bookingId,
         to,
       }),
     approve: (bookingId: Id<"bookings">) =>
-      m.mutation(api.bookings.bookings.updateBookingStatus, {
+      m.mutation(api.bookings.mutations.updateBookingStatus, {
         organizationId: orgId,
         bookingId,
         status: "approved",
@@ -695,7 +695,7 @@ describe("Phase 7.2 booking archival gap", () => {
       lines: [{ itemId: "free-fab", startsAt: start, endsAt: start + HOUR_MS }],
     });
     expect(free.totalCents).toBe(0);
-    await e.m.mutation(api.bookings.bookings.updateBookingStatus, {
+    await e.m.mutation(api.bookings.mutations.updateBookingStatus, {
       organizationId: orgId,
       bookingId: free.bookingId,
       makerId: ctx.makerId,
@@ -913,7 +913,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
     const created = await e.book(e.h, eventTypeId, "Refund job", {
       kind: "service_job",
     });
-    await e.m.mutation(api.bookings.bookings.assignStaff, {
+    await e.m.mutation(api.bookings.mutations.assignStaff, {
       organizationId: orgId,
       bookingId: created.bookingId,
       staffProfileId: ctx.makerId,
@@ -929,7 +929,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
     );
     expect(paid.bookingStatus).toBe("paid");
     await e.refund(e.m, paid.paymentId, 1000, "refund-repair-1");
-    const afterRefund = await e.m.query(api.bookings.bookings.getBooking, {
+    const afterRefund = await e.m.query(api.bookings.queries.getBooking, {
       organizationId: orgId,
       bookingId: created.bookingId,
     });

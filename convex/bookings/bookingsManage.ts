@@ -1,56 +1,62 @@
-// Bookings management domain service: booking detail/list read models, staff
-
 import { ConvexError } from "convex/values";
-import { validateForm } from "../../../shared/forms";
-import { evaluatePolicy, hasPlatformPrivilege } from "../../../shared/policy";
-import { isRecord } from "../../../shared/primitives";
-import { internal } from "../../_generated/api";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { FILE_CATEGORIES } from "../../constants";
+import { validateForm } from "../../shared/forms";
+import { evaluatePolicy, hasPlatformPrivilege } from "../../shared/policy";
+import { isRecord } from "../../shared/primitives";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { FILE_CATEGORIES } from "../constants";
 import {
   bookingModerationTexts,
   enqueueTargetModeration,
   MODERATION_LIMITS,
   normalizeBoundedText,
   sameTextList,
-} from "../../content/helpers";
-import { getEventTypeById } from "../../events/helpers";
+} from "../content/helpers";
+import { getEventTypeById } from "../events/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaims,
-} from "../../filesGateway/helpers";
+} from "../filesGateway/helpers";
 import {
   getMembership,
   getProfileById,
   isProfileSuspendedProfile,
-} from "../../identity/helpers";
+} from "../identity/helpers";
 import {
   compareByCreationAsc,
   compareByCreationDesc,
   resolveScanLimit,
   resolveSortOrder,
   sliceLookaheadPage,
-} from "../../lib/invariants";
-import type { ModerationStatus } from "../../lib/moderationState";
-import { writeBookingAudit } from "./bookingAudit";
-import {
-  type BookingActorKind,
-  type BookingStatus,
-  type TransitionBookingResult,
-  transitionBooking,
+} from "../lib/invariants";
+import type { ModerationStatus } from "../lib/moderationState";
+import { writeBookingAudit } from "./helpers";
+import type {
+  BookingActorKind,
+  BookingStatus,
+  TransitionBookingResult,
 } from "./lifecycle";
+import { transitionBooking } from "./lifecycle";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
 const MAX_BOOKING_SCAN = 5000;
+
 const MAX_OCCURRENCE_BOOKING_SCAN = 2000;
+
 export const MAX_BOOKING_CHILD_ROWS = 1000;
+
 export const MAX_BOOKING_REFERENCE_ROWS = 2000;
+
 export const MAX_BOOKING_LIST_PAGE_SIZE = 200;
+
 export const MAX_PARTICIPANT_BOOKING_SCAN = 10000;
+
 function fail(message: string): never {
   throw new ConvexError(message);
 }
+
 function isActiveStaffTierMembership(
   membership: Doc<"memberships"> | null,
   privileges: ReadonlyArray<string> | undefined,
@@ -66,6 +72,7 @@ function isActiveStaffTierMembership(
     "session.manage",
   ).allowed;
 }
+
 const BOOKING_STATUS_ORDER = [
   "pending",
   "approved",
@@ -75,10 +82,13 @@ const BOOKING_STATUS_ORDER = [
   "paid",
   "claimed",
 ] as const;
+
 const BOOKING_STATUS_SET: ReadonlySet<string> = new Set(BOOKING_STATUS_ORDER);
+
 function isBookingStatus(value: unknown): value is BookingStatus {
   return typeof value === "string" && BOOKING_STATUS_SET.has(value);
 }
+
 export async function getBookingById(
   ctx: DbCtx,
   bookingOrArgs:
@@ -102,6 +112,7 @@ export async function getBookingById(
   }
   return booking;
 }
+
 export async function loadBooking(
   ctx: DbCtx,
   bookingOrArgs:
@@ -125,16 +136,19 @@ export async function loadBooking(
   if (!booking) fail("Booking not found in this organization");
   return booking;
 }
+
 export interface ListBookingDocsByOrgArgs {
   organizationId: Id<"organizations">;
   status?: Doc<"bookings">["status"];
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export interface ListBookingDocsByOrgResult {
   rows: Array<Doc<"bookings">>;
   truncated: boolean;
 }
+
 export async function listBookingDocsByOrg(
   ctx: DbCtx,
   args: ListBookingDocsByOrgArgs,
@@ -157,12 +171,14 @@ export async function listBookingDocsByOrg(
   const raw = await indexed.order(order).take(limit + 1);
   return sliceLookaheadPage(raw, limit);
 }
+
 export interface ListBookingDocsByOccurrenceArgs {
   occurrenceId: Id<"occurrences">;
   organizationId?: Id<"organizations">;
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listBookingDocsByOccurrence(
   ctx: DbCtx,
   args: ListBookingDocsByOccurrenceArgs,
@@ -182,7 +198,9 @@ export async function listBookingDocsByOccurrence(
     truncated,
   };
 }
+
 export const listBookingsByOccurrence = listBookingDocsByOccurrence;
+
 export interface ApplyBookingModerationStateArgs {
   bookingId: Id<"bookings">;
   moderationStatus: ModerationStatus;
@@ -190,6 +208,7 @@ export interface ApplyBookingModerationStateArgs {
   moderationTaskId?: Id<"moderationTasks"> | undefined;
   organizationId?: Id<"organizations">;
 }
+
 export async function applyBookingModerationState(
   ctx: Pick<MutationCtx, "db">,
   args: ApplyBookingModerationStateArgs,
@@ -216,6 +235,7 @@ export async function applyBookingModerationState(
   await ctx.db.patch("bookings", booking._id, patch);
   return true;
 }
+
 export async function clearBookingModerationTaskReference(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -237,6 +257,7 @@ export async function clearBookingModerationTaskReference(
   await ctx.db.patch("bookings", booking._id, { moderationTaskId: undefined });
   return true;
 }
+
 export interface BookingLineMaterialDto {
   _id: Id<"bookingMaterials">;
   _creationTime: number;
@@ -248,6 +269,7 @@ export interface BookingLineMaterialDto {
   lineCostCents: number;
   costPerUnitCents?: number;
 }
+
 export interface BookingLineDto {
   _id: Id<"bookingLines">;
   _creationTime: number;
@@ -270,6 +292,7 @@ export interface BookingLineDto {
   durationMinutes: number;
   materials: Array<BookingLineMaterialDto>;
 }
+
 export interface BookingSummaryDto {
   _id: Id<"bookings">;
   _creationTime: number;
@@ -293,12 +316,14 @@ export interface BookingSummaryDto {
   moderationStatus?: Doc<"bookings">["moderationStatus"];
   moderationCategory?: string;
 }
+
 export interface BookingDetailDto extends BookingSummaryDto {
   description: string;
   notes: string;
   lines: Array<BookingLineDto>;
   truncated: boolean;
 }
+
 function buildBookingSummaryDto(
   booking: Doc<"bookings">,
   viewerIsStaff: boolean,
@@ -344,6 +369,7 @@ function buildBookingSummaryDto(
   }
   return dto;
 }
+
 function buildBookingLineMaterialDto(
   row: Doc<"bookingMaterials">,
   viewerIsStaff: boolean,
@@ -362,6 +388,7 @@ function buildBookingLineMaterialDto(
       : {}),
   };
 }
+
 function buildBookingLineDto(
   line: Doc<"bookingLines">,
   materials: Array<Doc<"bookingMaterials">>,
@@ -394,10 +421,12 @@ function buildBookingLineDto(
     ),
   };
 }
+
 export interface GetBookingArgs {
   booking: Doc<"bookings">;
   viewerIsStaff: boolean;
 }
+
 export async function getBooking(
   ctx: Pick<QueryCtx, "db">,
   args: GetBookingArgs,
@@ -450,12 +479,14 @@ export async function getBooking(
     truncated,
   };
 }
+
 export interface ListBookingsArgs {
   organizationId: Id<"organizations">;
   viewerProfileId: Id<"userProfile">;
   status?: string;
   viewerIsStaffTier: boolean;
 }
+
 export async function listBookings(
   ctx: Pick<QueryCtx, "db">,
   args: ListBookingsArgs,
@@ -530,12 +561,14 @@ export async function listBookings(
     .sort(compareByCreationDesc)
     .map((booking) => buildBookingSummaryDto(booking, false));
 }
+
 export interface AssignStaffArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   bookingId: Id<"bookings">;
   staffProfileId: Id<"userProfile">;
 }
+
 async function assertAssignableStaff(
   ctx: Pick<MutationCtx, "db">,
   organizationId: Id<"organizations">,
@@ -553,6 +586,7 @@ async function assertAssignableStaff(
     fail("Assignee must be an active staff-tier member");
   }
 }
+
 async function assignBookingStaff(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -575,6 +609,7 @@ async function assignBookingStaff(
     args.staffProfileId ?? "unassigned",
   );
 }
+
 export async function assignStaff(
   ctx: Pick<MutationCtx, "db">,
   args: AssignStaffArgs,
@@ -593,6 +628,7 @@ export async function assignStaff(
     staffProfileId: args.staffProfileId,
   });
 }
+
 export interface UpdateBookingStatusArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -602,12 +638,14 @@ export interface UpdateBookingStatusArgs {
   status?: string;
   makerId?: Id<"userProfile"> | null;
 }
+
 export interface UpdateBookingStatusResult {
   from: BookingStatus;
   to: BookingStatus;
   changed: boolean;
   registrationStatus: string | null;
 }
+
 export async function updateBookingStatus(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: UpdateBookingStatusArgs,
@@ -679,6 +717,7 @@ export async function updateBookingStatus(
     registrationStatus: transitioned.registrationStatus,
   };
 }
+
 export interface UpdateBookingDetailsArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -693,6 +732,7 @@ export interface UpdateBookingDetailsArgs {
   fulfillmentMode?: "self-service" | "full-service";
   attachmentFileIds?: Array<Id<"fileRecords">>;
 }
+
 export async function updateBookingDetails(
   ctx: MutationCtx,
   args: UpdateBookingDetailsArgs,
@@ -851,6 +891,7 @@ export async function updateBookingDetails(
     token: String(auditId),
   });
 }
+
 export interface TransitionBookingStatusArgs {
   booking: Doc<"bookings">;
   to: BookingStatus;
@@ -858,6 +899,7 @@ export interface TransitionBookingStatusArgs {
   actorProfileId: Id<"userProfile">;
   actorIsOrgAdmin: boolean;
 }
+
 export async function transitionBookingStatus(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: TransitionBookingStatusArgs,

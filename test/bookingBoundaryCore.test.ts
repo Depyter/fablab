@@ -1,15 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
-  applyBookingModerationState,
-  clearBookingModerationTaskReference,
-  getBookingById,
-  listBookingDocsByOccurrence,
-  listBookingDocsByOrg,
-  listBookingsByOccurrence,
-  loadBooking,
-} from "../convex/bookings/service/bookingsManage";
-import {
   listActiveBookingLinesForResourceWindow,
   listBookingLineDocsByBooking,
   listBookingLineDocsByOrgWindow,
@@ -18,7 +9,16 @@ import {
   listBookingMaterialDocsByOrgMaterial,
   listBookingMaterialsByOrgMaterial,
   moveBookingLinesForOccurrenceReschedule,
-} from "../convex/bookings/service/lines";
+} from "../convex/bookings/bookingLines";
+import {
+  applyBookingModerationState,
+  clearBookingModerationTaskReference,
+  getBookingById,
+  listBookingDocsByOccurrence,
+  listBookingDocsByOrg,
+  listBookingsByOccurrence,
+  loadBooking,
+} from "../convex/bookings/bookingsManage";
 import { DAY_MS, HOUR_MS, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

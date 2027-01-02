@@ -21,17 +21,17 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 const DISPLAY_LIMIT = 10;
 type BookingRow = FunctionReturnType<
-  typeof api.bookings.bookings.listBookings
+  typeof api.bookings.queries.listBookings
 >[number];
 export function AttentionList() {
   const approvedQuery = useQuery(
-    convexQuery(api.bookings.bookings.listBookings, { status: "approved" }),
+    convexQuery(api.bookings.queries.listBookings, { status: "approved" }),
   );
   const pendingQuery = useQuery(
-    convexQuery(api.bookings.bookings.listBookings, { status: "pending" }),
+    convexQuery(api.bookings.queries.listBookings, { status: "pending" }),
   );
   const completedQuery = useQuery(
-    convexQuery(api.bookings.bookings.listBookings, { status: "completed" }),
+    convexQuery(api.bookings.queries.listBookings, { status: "completed" }),
   );
   const queries = [approvedQuery, pendingQuery, completedQuery];
   const isPending = queries.some((query) => query.isPending);

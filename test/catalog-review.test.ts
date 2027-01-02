@@ -354,7 +354,7 @@ describe("Catalog review: price books", () => {
       start,
     );
     const booking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBookingFromService,
+      api.bookings.mutations.createBookingFromService,
       {
         organizationId,
         eventTypeId,
@@ -569,7 +569,7 @@ describe("Catalog review: resources and materials", () => {
       { resourceIds: [resourceId] },
     );
     const booking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId,
         kind: "service_job",
@@ -847,19 +847,22 @@ describe("Catalog review: resources and materials", () => {
       organizationId,
       "Zero Material",
     );
-    await ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
-      organizationId,
-      eventTypeId: flatTypeId,
-      name: "Zero Qty Booking",
-      description: "x",
-      notes: "",
-      fulfillmentMode: "self-service",
-      material: "buy-from-lab",
-      materialIds: [zeroMaterial],
-      pricing: "Default",
-      occurrenceId,
-      booking: { startTime: start, endTime: start + HOUR_MS },
-    });
+    await ctx.tHarley.mutation(
+      api.bookings.mutations.createBookingFromService,
+      {
+        organizationId,
+        eventTypeId: flatTypeId,
+        name: "Zero Qty Booking",
+        description: "x",
+        notes: "",
+        fulfillmentMode: "self-service",
+        material: "buy-from-lab",
+        materialIds: [zeroMaterial],
+        pricing: "Default",
+        occurrenceId,
+        booking: { startTime: start, endTime: start + HOUR_MS },
+      },
+    );
     const zeroRows = await ctx.t.run((c) =>
       c.db
         .query("bookingMaterials")
@@ -895,7 +898,7 @@ describe("Catalog review: resources and materials", () => {
       "Positive Material",
       { initialStockMilli: 5000 },
     );
-    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+    await ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
       organizationId,
       kind: "service_job",
       eventTypeId: timeTypeId,

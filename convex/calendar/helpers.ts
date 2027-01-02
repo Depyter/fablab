@@ -4,11 +4,13 @@ import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../shared/primitives";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import {
-  getBookingById,
-  listBookingDocsByOccurrence,
   listBookingLineDocsByBooking,
   listBookingLineDocsByOrgWindow,
-} from "../bookings/service";
+} from "../bookings/bookingLines";
+import {
+  getBookingById,
+  listBookingDocsByOccurrence,
+} from "../bookings/bookingsManage";
 import {
   listPriceBookRowsPage,
   listResourceDocsWindow,

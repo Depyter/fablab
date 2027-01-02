@@ -910,18 +910,18 @@ describe("stateful booking stock and seats (fast-check)", () => {
         let slotIndex = 0;
 
         const transition = (bookingId: Id<"bookings">, to: BookingStatus) =>
-          owner.mutation(api.bookings.bookings.transitionBookingStatus, {
+          owner.mutation(api.bookings.mutations.transitionBookingStatus, {
             organizationId,
             bookingId,
             to,
           });
         const confirmPay = (paymentId: Id<"payments">) =>
-          owner.mutation(api.bookings.payments.confirmPayment, {
+          owner.mutation(api.bookings.mutations.confirmPayment, {
             organizationId,
             paymentId,
           });
         const voidPay = (paymentId: Id<"payments">) =>
-          owner.mutation(api.bookings.payments.voidPayment, {
+          owner.mutation(api.bookings.mutations.voidPayment, {
             organizationId,
             paymentId,
           });
@@ -930,7 +930,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           amountCents: number,
           reference?: string,
         ) =>
-          owner.mutation(api.bookings.payments.refundPayment, {
+          owner.mutation(api.bookings.mutations.refundPayment, {
             organizationId,
             paymentId,
             amountCents,
@@ -943,7 +943,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
         ) => {
           const start = baseStart + slotIndex++ * 2 * HOUR_MS;
           const created = await participant.actor.mutation(
-            api.bookings.bookings.createBooking,
+            api.bookings.mutations.createBooking,
             {
               organizationId,
               kind: "service_job",
@@ -965,7 +965,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
             expectedTotal,
           );
           if (assignMaker) {
-            await owner.mutation(api.bookings.bookings.assignStaff, {
+            await owner.mutation(api.bookings.mutations.assignStaff, {
               organizationId,
               bookingId: created.bookingId,
               staffProfileId: org.owner.profileId,
@@ -998,7 +998,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
             expect(created.totalCents).toBeGreaterThan(0);
           } else if (op.kind === "assign") {
             const booking = pickBooking(op.bookingRef);
-            await owner.mutation(api.bookings.bookings.assignStaff, {
+            await owner.mutation(api.bookings.mutations.assignStaff, {
               organizationId,
               bookingId: booking._id,
               staffProfileId: org.owner.profileId,
@@ -1091,7 +1091,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
                       ? remaining + 1
                       : booking.totalCents;
             const actor = op.actor === "staff" ? owner : participant.actor;
-            const call = actor.mutation(api.bookings.payments.recordPayment, {
+            const call = actor.mutation(api.bookings.mutations.recordPayment, {
               organizationId,
               bookingId: booking._id,
               amountCents,
@@ -1301,7 +1301,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
                 );
               }
               const res = await owner.mutation(
-                api.bookings.payments.recordPayment,
+                api.bookings.mutations.recordPayment,
                 {
                   organizationId,
                   bookingId: cycleBookingId,
@@ -1497,7 +1497,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           bookingId: Id<"bookings">,
           to: BookingStatus,
         ) =>
-          owner.mutation(api.bookings.bookings.transitionBookingStatus, {
+          owner.mutation(api.bookings.mutations.transitionBookingStatus, {
             organizationId,
             bookingId,
             to,
@@ -1632,21 +1632,24 @@ describe("stateful booking stock and seats (fast-check)", () => {
           } else if (op.kind === "createEventBooking") {
             const p = pick(participants, op.participantIndex, "participant");
             const existing = activeRegFor(s, p.profileId);
-            const call = p.actor.mutation(api.bookings.bookings.createBooking, {
-              organizationId,
-              kind: "event",
-              eventTypeId,
-              occurrenceId,
-              title: `Stateful Seat Booking ${runId}-${nextTitle++}`,
-              description: "stateful seat booking",
-              lines: [
-                {
-                  itemId: "ticket",
-                  startsAt: occ.startsAt,
-                  endsAt: occ.endsAt,
-                },
-              ],
-            });
+            const call = p.actor.mutation(
+              api.bookings.mutations.createBooking,
+              {
+                organizationId,
+                kind: "event",
+                eventTypeId,
+                occurrenceId,
+                title: `Stateful Seat Booking ${runId}-${nextTitle++}`,
+                description: "stateful seat booking",
+                lines: [
+                  {
+                    itemId: "ticket",
+                    startsAt: occ.startsAt,
+                    endsAt: occ.endsAt,
+                  },
+                ],
+              },
+            );
             if (!open) {
               await reject(call, /not open for registration|already started/);
             } else if (existing) {

@@ -5,7 +5,7 @@ import {
   markBookingPaid,
   refundPayment,
   voidPayment,
-} from "../convex/bookings/service/payments";
+} from "../convex/bookings/bookingPayments";
 import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers, type TestSetup } from "./helper";
 

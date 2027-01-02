@@ -5,7 +5,8 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { env } from "../_generated/server";
-import { getBookingById, listBookingLinesByBooking } from "../bookings/service";
+import { listBookingLinesByBooking } from "../bookings/bookingLines";
+import { getBookingById } from "../bookings/bookingsManage";
 import {
   getOccurrenceById,
   listRegistrationDocsByOccurrence,

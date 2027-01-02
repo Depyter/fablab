@@ -89,7 +89,7 @@ const cancelBooking = (
   organizationId: Id<"organizations">,
   bookingId: Id<"bookings">,
 ) =>
-  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+  actor.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId,
     bookingId,
     to: "cancelled",
@@ -261,7 +261,7 @@ describe("Phase 7.2 calendar read model", () => {
         resourceId?: Id<"catalogResources">;
       } = {},
     ) =>
-      actor.mutation(api.bookings.bookings.createBooking, {
+      actor.mutation(api.bookings.mutations.createBooking, {
         organizationId,
         kind: "event",
         eventTypeId: alphaTypeId,
@@ -288,7 +288,7 @@ describe("Phase 7.2 calendar read model", () => {
       occurrenceId,
     });
     for (const bookingId of [bookA.bookingId, bookB.bookingId]) {
-      await ctx.tMaker.mutation(api.bookings.bookings.updateBookingStatus, {
+      await ctx.tMaker.mutation(api.bookings.mutations.updateBookingStatus, {
         organizationId,
         bookingId,
         makerId: sofia.id,
@@ -635,7 +635,7 @@ describe("Phase 7.2 calendar read model", () => {
         resource?: boolean;
       } = {},
     ) =>
-      actor.mutation(api.bookings.bookings.createBooking, {
+      actor.mutation(api.bookings.mutations.createBooking, {
         organizationId,
         kind: "event" as const,
         eventTypeId,

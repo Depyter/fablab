@@ -243,7 +243,7 @@ const setStatus = (
   bookingId: Id<"bookings">,
   to: "pending" | "approved" | "cancelled",
 ) =>
-  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+  actor.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId: orgId,
     bookingId,
     to,
@@ -728,7 +728,7 @@ describe("Phase 4 comms + notify", () => {
     if (!occurrence) throw new Error("occurrence missing");
 
     const { bookingId } = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "event",
@@ -809,7 +809,7 @@ describe("Phase 4 comms + notify", () => {
     ).toHaveLength(1);
     expect(await rems(ctx, orgId)).toHaveLength(2);
 
-    await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+    await ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
       organizationId: orgId,
       bookingId,
       staffProfileId: ctx.makerId,
@@ -817,7 +817,7 @@ describe("Phase 4 comms + notify", () => {
     await setStatus(ctx.tMaker, orgId, bookingId, "approved");
     await outbox(ctx);
     const payment = await ctx.tMaker.mutation(
-      api.bookings.payments.recordPayment,
+      api.bookings.mutations.recordPayment,
       {
         organizationId: orgId,
         bookingId,
@@ -827,7 +827,7 @@ describe("Phase 4 comms + notify", () => {
       },
     );
     await outbox(ctx);
-    await ctx.tMaker.mutation(api.bookings.payments.refundPayment, {
+    await ctx.tMaker.mutation(api.bookings.mutations.refundPayment, {
       organizationId: orgId,
       paymentId: payment.paymentId,
       amountCents: 2000,
@@ -1279,7 +1279,7 @@ describe("Phase 4 comms + notify", () => {
     });
     const start = nextMonday9am() + 9 * DAY_MS;
     const { bookingId } = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "service_job",
@@ -1358,7 +1358,7 @@ describe("Phase 4 comms + notify", () => {
       ),
     ).toBe(true);
 
-    await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+    await ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
       organizationId: orgId,
       bookingId,
       staffProfileId: ctx.makerId,

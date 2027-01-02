@@ -445,7 +445,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     );
 
     const bookingA = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "event",
@@ -455,7 +455,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
       },
     );
-    await ctx.tHarley.mutation(api.bookings.payments.recordPayment, {
+    await ctx.tHarley.mutation(api.bookings.mutations.recordPayment, {
       organizationId: orgId,
       bookingId: bookingA.bookingId,
       amountCents: 2000,
@@ -466,7 +466,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     });
 
     const listPays = (actor: typeof ctx.tHarley, bookingId: Id<"bookings">) =>
-      actor.query(api.bookings.payments.listPayments, {
+      actor.query(api.bookings.queries.listPayments, {
         organizationId: orgId,
         bookingId,
       });
@@ -508,7 +508,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expectNoStorageLeak(paymentsAfterFlag, [proofList.storageId]);
 
     const bookingB = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "event",
@@ -518,7 +518,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
       },
     );
-    await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+    await ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
       organizationId: orgId,
       bookingId: bookingB.bookingId,
       attachmentFileIds: [attachClean.fileId, attachFlagged.fileId],
@@ -556,13 +556,13 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expect(details.eventType).not.toHaveProperty("sampleStorageIds");
     expectNoStorageLeak(details, rawIds);
 
-    await ctx.tMaker.mutation(api.bookings.bookings.updateBookingStatus, {
+    await ctx.tMaker.mutation(api.bookings.mutations.updateBookingStatus, {
       organizationId: orgId,
       bookingId: bookingB.bookingId,
       status: "approved",
     });
     const marked = await ctx.tMaker.mutation(
-      api.bookings.payments.markBookingPaid,
+      api.bookings.mutations.markBookingPaid,
       {
         organizationId: orgId,
         bookingId: bookingB.bookingId,

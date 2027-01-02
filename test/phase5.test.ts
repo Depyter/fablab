@@ -887,7 +887,7 @@ describe("Phase 5 registration ops", () => {
     );
 
     const harleyBooking = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "event",
@@ -900,7 +900,7 @@ describe("Phase 5 registration ops", () => {
     );
     expect(harleyBooking.registrationStatus).toBe("pendingApproval");
     const approved = await ctx.tMaker.mutation(
-      api.bookings.bookings.transitionBookingStatus,
+      api.bookings.mutations.transitionBookingStatus,
       {
         organizationId: orgId,
         bookingId: harleyBooking.bookingId,
@@ -915,7 +915,7 @@ describe("Phase 5 registration ops", () => {
     ).toBe("registered");
 
     const danaBooking = await dana.t.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "event",
@@ -928,7 +928,7 @@ describe("Phase 5 registration ops", () => {
     );
     expect(danaBooking.registrationStatus).toBe("pendingApproval");
     await rejects(
-      ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+      ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
         organizationId: orgId,
         bookingId: danaBooking.bookingId,
         to: "approved",
@@ -937,7 +937,7 @@ describe("Phase 5 registration ops", () => {
     );
     expect(
       (
-        await ctx.tMaker.query(api.bookings.bookings.getBooking, {
+        await ctx.tMaker.query(api.bookings.queries.getBooking, {
           organizationId: orgId,
           bookingId: danaBooking.bookingId,
         })

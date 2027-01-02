@@ -33,7 +33,7 @@ export function TodayInbox() {
     convexQuery(api.identity.queries.getMyProfile, {}),
   );
   const currentProfileId = profileQuery.data?._id;
-  const confirmPayment = useMutation(api.bookings.payments.confirmPayment);
+  const confirmPayment = useMutation(api.bookings.mutations.confirmPayment);
   const approveRegistration = useMutation(
     api.events.mutations.approveRegistration,
   );

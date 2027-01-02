@@ -1,29 +1,33 @@
-// Shared resource-capacity and overlap guards for booking creation, line
 import { ConvexError } from "convex/values";
-import {
-  canFitQuantity,
-  type QuantifiedWindow,
-} from "../../../shared/availability";
-import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { getResourceById } from "../../catalog/helpers";
-import { listOccurrenceDocsByOrgWindow } from "../../events/helpers";
+import type { QuantifiedWindow } from "../../shared/availability";
+import { canFitQuantity } from "../../shared/availability";
+import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../shared/primitives";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { getResourceById } from "../catalog/helpers";
+import { listOccurrenceDocsByOrgWindow } from "../events/helpers";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
 export const MAX_CAPACITY_WINDOWS = 1000;
+
 export const MAX_OVERLAP_LINES = 1000;
+
 export const CAPACITY_LOOKBACK_MS = 32 * MS_PER_DAY;
+
 interface BookingMeta {
   status: string;
   occurrenceId?: Id<"occurrences">;
 }
+
 export type BookingMetaCache = Map<Id<"bookings">, BookingMeta | null>;
+
 export interface OccurrenceRef {
   _id: Id<"occurrences">;
   startsAt: number;
   endsAt: number;
 }
+
 export async function loadAvailableResource(
   ctx: DbCtx,
   args: {
@@ -40,11 +44,13 @@ export async function loadAvailableResource(
   }
   return resource;
 }
+
 export interface ResourceOccupancy {
   lines: Array<QuantifiedWindow>;
   occurrences: Array<QuantifiedWindow>;
   creditedBookings: Set<Id<"bookings">>;
 }
+
 export async function loadResourceOccupancy(
   ctx: DbCtx,
   args: {
@@ -159,6 +165,7 @@ export async function loadResourceOccupancy(
   }
   return { lines, occurrences, creditedBookings };
 }
+
 export function assertResourceCapacityFits(
   resource: Doc<"catalogResources">,
   existing: ReadonlyArray<QuantifiedWindow>,
@@ -179,6 +186,7 @@ export function assertResourceCapacityFits(
     );
   }
 }
+
 export async function assertNoOverlappingServiceJobLines(
   ctx: DbCtx,
   args: {

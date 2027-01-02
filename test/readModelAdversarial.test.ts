@@ -497,7 +497,7 @@ describe("read-model adversarial contracts", () => {
 
     for (const resourceId of [resourceB, deletedResourceId]) {
       await expect(
-        ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+        ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
           orgSlug: "availability-tenant-a",
           eventTypeId: eventTypeA,
           date: base,

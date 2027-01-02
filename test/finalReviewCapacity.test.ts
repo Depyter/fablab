@@ -147,7 +147,7 @@ const transition = (
   bookingId: Id<"bookings">,
   to: "cancelled" | "pending" | "approved",
 ) =>
-  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+  actor.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId,
     bookingId,
     to,
@@ -184,7 +184,7 @@ type BookingPayload = {
 };
 
 const book = (actor: TestActor, payload: BookingPayload) =>
-  actor.mutation(api.bookings.bookings.createBooking, {
+  actor.mutation(api.bookings.mutations.createBooking, {
     description: "x",
     ...payload,
   });
@@ -214,7 +214,7 @@ const svc = (
   start: number,
   end: number,
 ) =>
-  actor.mutation(api.bookings.bookings.createBookingFromService, {
+  actor.mutation(api.bookings.mutations.createBookingFromService, {
     organizationId,
     eventTypeId,
     name,
@@ -409,7 +409,7 @@ describe("final review capacity regressions", () => {
       details.resourceUsages.find((usage) => usage.resource === secondaryId),
     ).toBeUndefined();
     const legacyDetail = await ctx.tHarley.query(
-      api.bookings.bookings.getBooking,
+      api.bookings.queries.getBooking,
       { organizationId, bookingId: created.bookingId },
     );
     expect(legacyDetail.lines).toHaveLength(1);
@@ -444,10 +444,11 @@ describe("final review capacity regressions", () => {
       occ(ctx, organizationId, secondEventTypeId, start, end, [secondaryId]),
     ).rejects.toThrow(/over capacity/);
 
-    const slots = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId, resourceId: secondaryId, date: start },
-    );
+    const slots = await ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
+      eventTypeId,
+      resourceId: secondaryId,
+      date: start,
+    });
     expect(
       slots.some(
         (slot) =>
@@ -679,7 +680,7 @@ describe("final review capacity regressions", () => {
       [ln(start, end, { resourceId, quantity: 1 })],
     );
     const addLine = () =>
-      ctx.tMaker.mutation(api.bookings.lines.addBookingLine, {
+      ctx.tMaker.mutation(api.bookings.mutations.addBookingLine, {
         organizationId: shop.organizationId,
         bookingId: booking.bookingId,
         startsAt: start,
@@ -731,14 +732,14 @@ describe("final review capacity regressions", () => {
         resourceId?: Id<"catalogResources">;
       },
     ) =>
-      ctx.tMaker.mutation(api.bookings.lines.updateBookingLine, {
+      ctx.tMaker.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId,
         bookingId: created.bookingId,
         lineId,
         ...fields,
       });
     const deleteLine = (lineId: Id<"bookingLines">) =>
-      ctx.tMaker.mutation(api.bookings.lines.deleteBookingLine, {
+      ctx.tMaker.mutation(api.bookings.mutations.deleteBookingLine, {
         organizationId,
         bookingId: created.bookingId,
         lineId,
@@ -746,7 +747,7 @@ describe("final review capacity regressions", () => {
     // Internal occupancy rows cannot be repriced, moved, or deleted directly.
     for (const call of [
       () =>
-        ctx.tMaker.mutation(api.bookings.lines.updateBookingLinePricing, {
+        ctx.tMaker.mutation(api.bookings.mutations.updateBookingLinePricing, {
           organizationId,
           bookingId: created.bookingId,
           lineId: occupancyLine._id,

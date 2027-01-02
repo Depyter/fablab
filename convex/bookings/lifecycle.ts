@@ -1,35 +1,22 @@
-// Bookings lifecycle domain service: transition engine for every booking
 import { ConvexError } from "convex/values";
-import type { QuantifiedWindow } from "../../../shared/availability";
-import {
-  BOOKING_WORKFLOWS,
-  type BookingActorKind,
-  type BookingWorkflow,
-  evaluateBookingTransition,
-} from "./workflow";
-
-export type { BookingActorKind } from "./workflow";
-
-import { internal } from "../../_generated/api";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx } from "../../_generated/server";
+import type { QuantifiedWindow } from "../../shared/availability";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
 import {
   applyStockDelta,
   getMaterialById,
   listStockMovementDocsByMaterial,
-} from "../../catalog/helpers";
+} from "../catalog/helpers";
 import {
   getOccurrenceById,
   listRegistrationsForOccurrenceParticipant,
   syncOccurrenceSeat,
-} from "../../events/helpers";
-import {
-  type Actor,
-  actorEffectiveOrgRole,
-  orgActorKindForRole,
-} from "../../lib/authz";
-import { writeBookingAudit } from "./bookingAudit";
-import { listBookingLineDocsByBooking } from "./lines";
+} from "../events/helpers";
+import type { Actor } from "../lib/authz";
+import { actorEffectiveOrgRole, orgActorKindForRole } from "../lib/authz";
+import { listBookingLineDocsByBooking } from "./bookingLines";
+import { writeBookingAudit } from "./helpers";
 import { sumRecordedPaymentsByBooking } from "./paymentMath";
 import {
   assertNoOverlappingServiceJobLines,
@@ -37,14 +24,23 @@ import {
   loadAvailableResource,
   loadResourceOccupancy,
 } from "./resourceCapacity";
+import type { BookingActorKind, BookingWorkflow } from "./workflow";
+import { BOOKING_WORKFLOWS, evaluateBookingTransition } from "./workflow";
+
+export type { BookingActorKind } from "./workflow";
 
 const ARCHIVE_TERMINAL_STATUSES = new Set(["cancelled", "rejected", "claimed"]);
+
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
+
 export type BookingKind = Doc<"bookings">["kind"];
+
 export type BookingStatus = Doc<"bookings">["status"];
+
 function fail(message: string): never {
   throw new ConvexError(message);
 }
+
 export function actorKindFor(
   actor: Pick<Actor, "profile" | "orgRole"> &
     Partial<Pick<Actor, "effectiveOrgRole" | "membership">>,
@@ -54,6 +50,7 @@ export function actorKindFor(
   if (booking.participantProfileId === actor.profile._id) return "participant";
   return orgActorKindForRole(actorEffectiveOrgRole(actor));
 }
+
 async function totalPaidCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -63,9 +60,13 @@ async function totalPaidCents(
     organizationId: booking.organizationId,
   });
 }
+
 const MAX_STOCK_REFERENCE_MOVEMENTS = 2000;
+
 const MAX_LIFE_CYCLE_LINES = 1000;
+
 const MAX_LIFE_CYCLE_LINE_MATERIALS = 1000;
+
 export async function stockReference(
   ctx: Pick<MutationCtx, "db">,
   materialId: Id<"catalogMaterials">,
@@ -88,6 +89,7 @@ export async function stockReference(
   const count = prior.filter((m) => m.referenceId?.startsWith(base)).length;
   return `${base}:${count}`;
 }
+
 async function loadLifecycleLines(
   ctx: Pick<MutationCtx, "db">,
   bookingId: Id<"bookings">,
@@ -101,6 +103,7 @@ async function loadLifecycleLines(
   }
   return lines;
 }
+
 async function loadLineMaterials(
   ctx: Pick<MutationCtx, "db">,
   lineId: Id<"bookingLines">,
@@ -114,6 +117,7 @@ async function loadLineMaterials(
   }
   return mats;
 }
+
 async function adjustBookingStock(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -149,6 +153,7 @@ async function adjustBookingStock(
     }
   }
 }
+
 interface ReactivationCapacityState {
   ctx: Pick<MutationCtx, "db">;
   booking: Doc<"bookings">;
@@ -157,6 +162,7 @@ interface ReactivationCapacityState {
   occurrenceCreditUsed: Set<Id<"catalogResources">>;
   reactivatedByResource: Map<Id<"catalogResources">, QuantifiedWindow[]>;
 }
+
 async function validateReactivatedLineCapacity(
   state: ReactivationCapacityState,
   line: Doc<"bookingLines">,
@@ -216,6 +222,7 @@ async function validateReactivatedLineCapacity(
   });
   state.reactivatedByResource.set(resource._id, windows);
 }
+
 function isServiceJobTimeLine(
   booking: Doc<"bookings">,
   line: Doc<"bookingLines">,
@@ -228,6 +235,7 @@ function isServiceJobTimeLine(
         (line.unitName !== "unit" || line.rateCents > 0)))
   );
 }
+
 async function assertReactivationCapacity(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -272,6 +280,7 @@ async function assertReactivationCapacity(
     }
   }
 }
+
 export interface TransitionBookingArgs {
   booking: Doc<"bookings">;
   to: BookingStatus;
@@ -280,12 +289,14 @@ export interface TransitionBookingArgs {
   actorIsOrgAdmin?: boolean;
   knownTotalPaidCents?: number;
 }
+
 export interface TransitionBookingResult {
   from: BookingStatus;
   to: BookingStatus;
   changed: boolean;
   registrationStatus: string | null;
 }
+
 function assertTransitionAllowed(
   booking: Doc<"bookings">,
   args: TransitionBookingArgs,
@@ -324,6 +335,7 @@ function assertTransitionAllowed(
     );
   }
 }
+
 async function assertPaidTransitionCoverage(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -334,6 +346,7 @@ async function assertPaidTransitionCoverage(
   const paid = args.knownTotalPaidCents ?? (await totalPaidCents(ctx, booking));
   if (paid < booking.totalCents) fail("Booking is not fully paid");
 }
+
 async function applyTransitionStock(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -350,6 +363,7 @@ async function applyTransitionStock(
   }
   return stockAllocated;
 }
+
 async function syncTransitionOccurrenceSeat(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -366,18 +380,21 @@ async function syncTransitionOccurrenceSeat(
   }
   return null;
 }
+
 const HELD_SEAT_STATUSES: ReadonlySet<string> = new Set([
   "registered",
   "confirmed",
   "checkedIn",
   "attended",
 ]);
+
 const SEAT_CHECKED_TRANSITIONS: ReadonlySet<BookingStatus> = new Set([
   "approved",
   "paid",
   "completed",
   "claimed",
 ]);
+
 async function resolveTransitionOccurrenceSeat(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -411,6 +428,7 @@ async function resolveTransitionOccurrenceSeat(
   }
   return seat.status;
 }
+
 async function commitBookingTransition(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
@@ -458,6 +476,7 @@ async function commitBookingTransition(
     },
   );
 }
+
 async function maybeAutoAdvancePrepaid(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   booking: Doc<"bookings">,
@@ -494,6 +513,7 @@ async function maybeAutoAdvancePrepaid(
     registrationStatus: paidResult.registrationStatus,
   };
 }
+
 export async function transitionBooking(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   args: TransitionBookingArgs,

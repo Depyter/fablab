@@ -6,7 +6,7 @@ import { components } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { env } from "../_generated/server";
-import { getBookingById } from "../bookings/service";
+import { getBookingById } from "../bookings/bookingsManage";
 import { enqueueTargetModeration, isModerationStaff } from "../content/helpers";
 import {
   claimGatewayFileIds,

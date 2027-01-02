@@ -6,13 +6,13 @@ export const Route = createFileRoute("/admin/money")({
   loader: async ({ context }) => {
     await Promise.allSettled([
       prefetchStatic(context, api.reporting.queries.getOrgAnalyticsSummary, {}),
-      prefetchStatic(context, api.bookings.bookings.listBookings, {
+      prefetchStatic(context, api.bookings.queries.listBookings, {
         status: "approved",
       }),
-      prefetchStatic(context, api.bookings.bookings.listBookings, {
+      prefetchStatic(context, api.bookings.queries.listBookings, {
         status: "pending",
       }),
-      prefetchStatic(context, api.bookings.bookings.listBookings, {
+      prefetchStatic(context, api.bookings.queries.listBookings, {
         status: "completed",
       }),
     ]);

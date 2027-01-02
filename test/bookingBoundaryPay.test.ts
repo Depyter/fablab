@@ -9,7 +9,7 @@ import {
   listUnverifiedPaymentDocsForOrg,
   sumCommittedPayments,
   sumRecordedPayments,
-} from "../convex/bookings/service/payments";
+} from "../convex/bookings/bookingPayments";
 import { insertBooking, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

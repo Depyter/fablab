@@ -113,7 +113,7 @@ function bookTicket(
     quantity?: number;
   } = {},
 ) {
-  return actor.mutation(api.bookings.bookings.createBooking, {
+  return actor.mutation(api.bookings.mutations.createBooking, {
     organizationId,
     kind: "event",
     eventTypeId,
@@ -487,7 +487,7 @@ describe("events review regressions", () => {
     expect(after[0]?.status).toBe("registered");
 
     const approved = await ctx.tMaker.mutation(
-      api.bookings.bookings.transitionBookingStatus,
+      api.bookings.mutations.transitionBookingStatus,
       { organizationId, bookingId: booking.bookingId, to: "approved" },
     );
     expect(approved.registrationStatus).toBe("registered");
@@ -519,7 +519,7 @@ describe("events review regressions", () => {
       start,
     );
     const created = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBookingFromService,
+      api.bookings.mutations.createBookingFromService,
       {
         organizationId,
         eventTypeId,
@@ -556,7 +556,7 @@ describe("events review regressions", () => {
       "pendingApproval",
     );
     const approved = await ctx.tMaker.mutation(
-      api.bookings.bookings.transitionBookingStatus,
+      api.bookings.mutations.transitionBookingStatus,
       { organizationId, bookingId: created.bookingId, to: "approved" },
     );
     expect(approved.registrationStatus).toBe("registered");

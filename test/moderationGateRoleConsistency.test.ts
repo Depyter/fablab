@@ -125,7 +125,7 @@ describe("strict moderation gate parity", () => {
       occurrenceId?: Id<"occurrences">;
       title: string;
     }) =>
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
         organizationId: org,
         kind: "event",
         description: "x",
@@ -183,7 +183,7 @@ describe("strict moderation gate parity", () => {
     });
     const start = nextMonday9am();
     const callService = (actor: TestActor, label: string) =>
-      actor.mutation(api.bookings.bookings.createBookingFromService, {
+      actor.mutation(api.bookings.mutations.createBookingFromService, {
         organizationId: org,
         eventTypeId: et,
         name: `Service ${label}`,
@@ -364,7 +364,7 @@ describe("legacy registration bookingId adoption", () => {
     ] as const) {
       const { occurrenceId } = await createOcc(ctx, org, et, start + offset);
       const { bookingId } = await ctx.tHarley.mutation(
-        api.bookings.bookings.createBooking,
+        api.bookings.mutations.createBooking,
         {
           organizationId: org,
           kind: "event",
@@ -387,7 +387,7 @@ describe("legacy registration bookingId adoption", () => {
         }),
       );
       const transition = await ctx.tMaker.mutation(
-        api.bookings.bookings.transitionBookingStatus,
+        api.bookings.mutations.transitionBookingStatus,
         { organizationId: org, bookingId, to: "approved" },
       );
       expect(transition.registrationStatus).toBe("registered");
@@ -409,7 +409,7 @@ describe("moderation gate role consistency", () => {
       slug: "role-event",
     });
     const { bookingId } = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: org,
         kind: "service_job",
@@ -423,21 +423,21 @@ describe("moderation gate role consistency", () => {
 
     const ob = { organizationId: org, bookingId };
     expect(
-      (await ctx.tAera.query(api.bookings.bookings.getBooking, ob))
+      (await ctx.tAera.query(api.bookings.queries.getBooking, ob))
         .moderationStatus,
     ).toBe("pending");
     expect(
-      await ctx.tHarley.query(api.bookings.bookings.getBooking, ob),
+      await ctx.tHarley.query(api.bookings.queries.getBooking, ob),
     ).not.toHaveProperty("moderationStatus");
     expect(
       (
-        await ctx.tAera.query(api.bookings.bookings.listBookings, {
+        await ctx.tAera.query(api.bookings.queries.listBookings, {
           organizationId: org,
         })
       ).map((r) => r._id),
     ).toContain(bookingId);
 
-    await ctx.tAera.mutation(api.bookings.bookings.updateBookingDetails, {
+    await ctx.tAera.mutation(api.bookings.mutations.updateBookingDetails, {
       ...ob,
       title: "Platform admin edited",
     });
@@ -445,13 +445,13 @@ describe("moderation gate role consistency", () => {
       (await ctx.t.run((c) => c.db.get("bookings", bookingId)))?.title,
     ).toBe("Platform admin edited");
 
-    await ctx.tAera.mutation(api.bookings.bookings.assignStaff, {
+    await ctx.tAera.mutation(api.bookings.mutations.assignStaff, {
       ...ob,
       staffProfileId: ctx.makerId,
     });
     expect(
       (
-        await ctx.tAera.mutation(api.bookings.bookings.updateBookingStatus, {
+        await ctx.tAera.mutation(api.bookings.mutations.updateBookingStatus, {
           ...ob,
           status: "approved",
         })
@@ -462,7 +462,7 @@ describe("moderation gate role consistency", () => {
       c.db.patch("eventTypes", et, { visibility: "private" }),
     );
     await expect(
-      ctx.tAera.mutation(api.bookings.bookings.createBooking, {
+      ctx.tAera.mutation(api.bookings.mutations.createBooking, {
         organizationId: org,
         kind: "service_job",
         eventTypeId: et,

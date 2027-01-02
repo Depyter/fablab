@@ -1,75 +1,70 @@
-// Bookings creation domain service: generic booking creation (frozen line
 import { ConvexError } from "convex/values";
-import {
-  isWeekdayAllowed,
-  type QuantifiedWindow,
-} from "../../../shared/availability";
-import { mulDivRoundHalfUp, safeMulMoney } from "../../../shared/money";
-import { quotePriceBook } from "../../../shared/pricingEngine";
-import { wallPartsAt } from "../../../shared/zonedTime";
-import { internal } from "../../_generated/api";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx } from "../../_generated/server";
+import type { QuantifiedWindow } from "../../shared/availability";
+import { isWeekdayAllowed } from "../../shared/availability";
+import { mulDivRoundHalfUp, safeMulMoney } from "../../shared/money";
+import { quotePriceBook } from "../../shared/pricingEngine";
+import { wallPartsAt } from "../../shared/zonedTime";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
 import {
   getMaterialById,
   getPriceBookById,
   getResourceById,
   listPriceBookRows,
   toKernelBook,
-} from "../../catalog/helpers";
-import { FILE_CATEGORIES } from "../../constants";
+} from "../catalog/helpers";
+import { FILE_CATEGORIES } from "../constants";
 import {
   bookingModerationTexts,
   enqueueTargetModeration,
   MODERATION_LIMITS,
   normalizeBoundedText,
-} from "../../content/helpers";
+} from "../content/helpers";
 import {
   createRegistrationRecord,
   getEventTypeById,
   getOccurrenceById,
   listOccurrenceDocsByTypeWindow,
   listRegistrationsForOccurrenceParticipant,
-} from "../../events/helpers";
-import { claimGatewayFileIds } from "../../filesGateway/helpers";
+} from "../events/helpers";
+import { claimGatewayFileIds } from "../filesGateway/helpers";
 import {
   getMembership,
   getProfileById,
   isProfileSuspendedProfile,
-} from "../../identity/helpers";
-import { MAX_DATE_MS } from "../../lib/invariants";
-import { isModerationVisible } from "../../lib/moderationState";
-import { writeBookingAudit } from "./bookingAudit";
+} from "../identity/helpers";
+import { MAX_DATE_MS } from "../lib/invariants";
+import { isModerationVisible } from "../lib/moderationState";
 import { MAX_BOOKING_CHILD_ROWS } from "./bookingsManage";
-import { assertLineWindow } from "./lineWindowGuards";
+import type { LoadedBookingPriceBook } from "./helpers";
 import {
+  assertAttachedResourcesCovered,
+  assertLineWindow,
+  coverageFromLines,
+  loadAttachedEventResourceIds,
+  loadBookingPriceBook,
+  pricingVariantForStorage,
   requireSafeCents,
   safeAddCents,
   safeMoneyCall,
   safeMulCents,
-} from "./moneyGuards";
+  timeTermsForSelection,
+  writeBookingAudit,
+} from "./helpers";
+import type { BookingMetaCache } from "./resourceCapacity";
 import {
   assertNoOverlappingServiceJobLines,
   assertResourceCapacityFits,
-  type BookingMetaCache,
   loadAvailableResource,
   loadResourceOccupancy,
 } from "./resourceCapacity";
-import {
-  assertAttachedResourcesCovered,
-  coverageFromLines,
-  loadAttachedEventResourceIds,
-} from "./resourceCoverage";
-import {
-  type LoadedBookingPriceBook,
-  loadBookingPriceBook,
-  pricingVariantForStorage,
-  timeTermsForSelection,
-} from "./servicePricing";
+
 export interface BookingMaterialLineInput {
   materialId: Id<"catalogMaterials">;
   quantityMilli: number;
 }
+
 export interface CreateBookingLineInput {
   itemId: string;
   variant?: string;
@@ -79,6 +74,7 @@ export interface CreateBookingLineInput {
   resourceId?: Id<"catalogResources">;
   materials?: Array<BookingMaterialLineInput>;
 }
+
 export interface CreateBookingArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -94,12 +90,14 @@ export interface CreateBookingArgs {
   clientRequestId?: string;
   lines: Array<CreateBookingLineInput>;
 }
+
 export interface CreateBookingResult {
   bookingId: Id<"bookings">;
   totalCents: number;
   registrationStatus: string | null;
   deduplicated?: boolean;
 }
+
 export interface CreateBookingFromServiceArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -119,16 +117,20 @@ export interface CreateBookingFromServiceArgs {
   occurrenceId?: Id<"occurrences">;
   clientRequestId?: string;
 }
+
 export interface CreateBookingFromServiceResult {
   bookingId: Id<"bookings">;
   totalCents: number;
   registrationStatus: string | null;
   deduplicated?: boolean;
 }
+
 const BOOKING_STATUS = "pending";
+
 function fail(message: string): never {
   throw new ConvexError(message);
 }
+
 function assertBookingCreationCardinality(
   lineCount: number,
   distinctMaterialIdsPerLine: ReadonlyArray<number>,
@@ -158,6 +160,7 @@ function assertBookingCreationCardinality(
     fail(`Booking files exceeds the maximum of ${MAX_BOOKING_CHILD_ROWS} rows`);
   }
 }
+
 function assertAvailableDayForEventType(
   eventType: Doc<"eventTypes">,
   startsAt: number,
@@ -171,6 +174,7 @@ function assertAvailableDayForEventType(
     fail("Selected date falls on an unavailable day for this service.");
   }
 }
+
 async function resolveClientRequestBooking(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -200,6 +204,7 @@ async function resolveClientRequestBooking(
   }
   return null;
 }
+
 async function resolveDedupedClientRequest(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -230,6 +235,7 @@ async function resolveDedupedClientRequest(
     deduplicated: true,
   };
 }
+
 function quoteBookingLine(
   kernelBook: ReturnType<typeof toKernelBook>,
   itemId: string,
@@ -253,6 +259,7 @@ function quoteBookingLine(
   if (!line) fail("Pricing failed for booking line");
   return line;
 }
+
 function safeQuote(
   kernelBook: ReturnType<typeof toKernelBook>,
   itemId: string,
@@ -266,6 +273,7 @@ function safeQuote(
     fail(`Pricing failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
+
 async function validateResourceCapacityForWindow(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -302,12 +310,14 @@ async function validateResourceCapacityForWindow(
     unitsToValidate,
   );
 }
+
 interface PreparedLineMaterial {
   material: Doc<"catalogMaterials">;
   quantityMilli: number;
   unitPriceCents: number;
   lineCostCents: number;
 }
+
 interface PreparedLine {
   organizationId: Id<"organizations">;
   itemId: string;
@@ -326,6 +336,7 @@ interface PreparedLine {
   durationMinutes: number;
   materials: Array<PreparedLineMaterial>;
 }
+
 function assertBookableEventType(
   eventType: Doc<"eventTypes">,
   isStaffTier: boolean,
@@ -342,6 +353,7 @@ function assertBookableEventType(
     fail(privateMessage ?? "Forbidden: this event type is private");
   }
 }
+
 async function loadBookableEventType(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -360,6 +372,7 @@ async function loadBookableEventType(
   assertBookableEventType(eventType, isStaffTier, privateMessage);
   return eventType;
 }
+
 async function resolveCreateBookingParticipant(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -382,6 +395,7 @@ async function resolveCreateBookingParticipant(
   }
   return participant;
 }
+
 async function resolveCreateBookingEventContext(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -426,6 +440,7 @@ async function resolveCreateBookingEventContext(
   }
   return { eventType, occurrence };
 }
+
 async function loadCreateBookingKernelBook(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -451,6 +466,7 @@ async function loadCreateBookingKernelBook(
   }
   return null;
 }
+
 async function loadCreateBookingAttachedResources(
   ctx: { db: MutationCtx["db"] },
   eventType: Doc<"eventTypes"> | null,
@@ -461,6 +477,7 @@ async function loadCreateBookingAttachedResources(
   if (kind === "event" && occurrenceId !== undefined) return [];
   return await loadAttachedEventResourceIds(ctx, eventType._id);
 }
+
 interface CreateBookingLineState {
   ctx: MutationCtx;
   organizationId: Id<"organizations">;
@@ -473,6 +490,7 @@ interface CreateBookingLineState {
   occurrenceCreditUsed: Set<Id<"catalogResources">>;
   bookingMetaCache: BookingMetaCache;
 }
+
 async function prepareCreateBookingLineMaterials(
   ctx: MutationCtx,
   organizationId: Id<"organizations">,
@@ -515,6 +533,7 @@ async function prepareCreateBookingLineMaterials(
   }
   return materials;
 }
+
 function resolveCreateBookingLineRate(
   kernelItem: ReturnType<typeof toKernelBook>["items"][number],
   variantName: string | undefined,
@@ -528,6 +547,7 @@ function resolveCreateBookingLineRate(
     unitName: variant?.unitName ?? kernelItem.unitName,
   };
 }
+
 async function prepareCreateBookingLine(
   state: CreateBookingLineState,
   line: CreateBookingLineInput,
@@ -700,6 +720,7 @@ async function prepareCreateBookingLine(
     materials,
   };
 }
+
 interface FinalizeBookingCreatedArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -715,6 +736,7 @@ interface FinalizeBookingCreatedArgs {
     formResponses: string | undefined;
   };
 }
+
 async function finalizeBookingCreated(
   ctx: MutationCtx,
   args: FinalizeBookingCreatedArgs,
@@ -744,6 +766,7 @@ async function finalizeBookingCreated(
     registrationStatus: args.registrationStatus,
   };
 }
+
 async function insertPreparedBooking(
   ctx: MutationCtx,
   args: {
@@ -813,6 +836,7 @@ async function insertPreparedBooking(
   }
   return bookingId;
 }
+
 export async function createBooking(
   ctx: MutationCtx,
   args: CreateBookingArgs,
@@ -950,6 +974,7 @@ export async function createBooking(
     moderationTexts: { title, description, notes, formResponses },
   });
 }
+
 async function loadServiceMaterialDocs(
   ctx: { db: MutationCtx["db"] },
   organizationId: Id<"organizations">,
@@ -963,6 +988,7 @@ async function loadServiceMaterialDocs(
   }
   return materialDocs;
 }
+
 function allowedMimesForEventType(
   eventType: Doc<"eventTypes">,
 ): Array<string> | null {
@@ -972,6 +998,7 @@ function allowedMimesForEventType(
       )
     : null;
 }
+
 async function insertServiceLineMaterials(
   ctx: MutationCtx,
   organizationId: Id<"organizations">,
@@ -990,6 +1017,7 @@ async function insertServiceLineMaterials(
     });
   }
 }
+
 async function claimAndAttachServiceFiles(
   ctx: MutationCtx,
   args: {
@@ -1022,6 +1050,7 @@ async function claimAndAttachServiceFiles(
     attachmentFileIds: claimed.map((entry) => entry.fileId),
   });
 }
+
 interface ServiceBookingCreationContext {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -1044,6 +1073,7 @@ interface ServiceBookingCreationContext {
   fileIds: Array<Id<"fileRecords">>;
   allowedMimes: Array<string> | null;
 }
+
 async function resolveFlatServiceOccurrence(
   ctx: { db: MutationCtx["db"] },
   context: ServiceBookingCreationContext,
@@ -1091,6 +1121,7 @@ async function resolveFlatServiceOccurrence(
   }
   return occurrence;
 }
+
 async function completeServiceBooking(
   ctx: MutationCtx,
   context: ServiceBookingCreationContext,
@@ -1142,6 +1173,7 @@ async function completeServiceBooking(
     },
   });
 }
+
 async function createServiceBooking(
   ctx: MutationCtx,
   context: ServiceBookingCreationContext,
@@ -1296,6 +1328,7 @@ async function createServiceBooking(
     occurrence,
   );
 }
+
 export async function createBookingFromService(
   ctx: MutationCtx,
   args: CreateBookingFromServiceArgs,

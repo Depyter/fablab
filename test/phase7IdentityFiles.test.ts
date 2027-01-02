@@ -167,7 +167,7 @@ describe("Phase 7.2 identity gap coverage", () => {
     });
     await expect(getOrg(lonely.t)).rejects.toThrow(/Organization required/);
     await expect(
-      lonely.t.query(api.bookings.bookings.listBookings, {}),
+      lonely.t.query(api.bookings.queries.listBookings, {}),
     ).rejects.toThrow(/Organization required/);
   });
 

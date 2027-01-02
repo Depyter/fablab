@@ -183,7 +183,7 @@ async function createBookingEnv(name: string) {
     extra: SvcExtra = {},
   ) => {
     const { date, ...rest } = extra;
-    return actor.mutation(api.bookings.bookings.createBookingFromService, {
+    return actor.mutation(api.bookings.mutations.createBookingFromService, {
       organizationId: orgId,
       eventTypeId,
       name: nameStr,
@@ -211,7 +211,7 @@ async function createBookingEnv(name: string) {
       clientRequestId?: string;
     },
   ) =>
-    actor.mutation(api.bookings.bookings.createBooking, {
+    actor.mutation(api.bookings.mutations.createBooking, {
       organizationId: orgId,
       ...args,
       description: args.description ?? "x",
@@ -321,7 +321,7 @@ async function createBookingEnv(name: string) {
         makerId?: Id<"userProfile"> | null;
       },
     ) =>
-      actor.mutation(api.bookings.bookings.updateBookingStatus, {
+      actor.mutation(api.bookings.mutations.updateBookingStatus, {
         organizationId: orgId,
         bookingId,
         ...extra,
@@ -331,7 +331,7 @@ async function createBookingEnv(name: string) {
       bookingId: Id<"bookings">,
       to: Doc<"bookings">["status"],
     ) =>
-      actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+      actor.mutation(api.bookings.mutations.transitionBookingStatus, {
         organizationId: orgId,
         bookingId,
         to,
@@ -360,7 +360,7 @@ async function createBookingEnv(name: string) {
         allowPastBooking?: boolean;
       },
     ) =>
-      actor.mutation(api.bookings.lines.addBookingLine, {
+      actor.mutation(api.bookings.mutations.addBookingLine, {
         organizationId: orgId,
         bookingId,
         startsAt,
@@ -375,7 +375,7 @@ async function createBookingEnv(name: string) {
       endsAt: number,
       resourceId?: Id<"catalogResources"> | null,
     ) =>
-      actor.mutation(api.bookings.lines.updateBookingLine, {
+      actor.mutation(api.bookings.mutations.updateBookingLine, {
         organizationId: orgId,
         bookingId,
         lineId,
@@ -388,7 +388,7 @@ async function createBookingEnv(name: string) {
       bookingId: Id<"bookings">,
       lineId: Id<"bookingLines">,
     ) =>
-      actor.mutation(api.bookings.lines.deleteBookingLine, {
+      actor.mutation(api.bookings.mutations.deleteBookingLine, {
         organizationId: orgId,
         bookingId,
         lineId,
@@ -405,7 +405,7 @@ async function createBookingEnv(name: string) {
         quantityMilli: number;
       }>,
     ) =>
-      actor.mutation(api.bookings.lines.updateBookingLinePricing, {
+      actor.mutation(api.bookings.mutations.updateBookingLinePricing, {
         organizationId: orgId,
         bookingId,
         lineId,
@@ -461,13 +461,13 @@ async function createBookingEnv(name: string) {
         ...patch,
       }),
     assign: (bookingId: Id<"bookings">, staffProfileId = dana.id) =>
-      ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+      ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
         organizationId: orgId,
         bookingId,
         staffProfileId,
       }),
     pay: (bookingId: Id<"bookings">, amountCents: number, reference: string) =>
-      ctx.tMaker.mutation(api.bookings.payments.recordPayment, {
+      ctx.tMaker.mutation(api.bookings.mutations.recordPayment, {
         organizationId: orgId,
         bookingId,
         amountCents,
@@ -927,7 +927,7 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
     const f2 = await insertCleanFile(ctx.t, harleyId, "flagged.png", {
       organizationId: orgId,
     });
-    await ctx.tHarley.mutation(api.bookings.bookings.updateBookingDetails, {
+    await ctx.tHarley.mutation(api.bookings.mutations.updateBookingDetails, {
       organizationId: orgId,
       bookingId: created.bookingId,
       title: "Bike Bracket Updated",
@@ -1605,7 +1605,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       }),
     );
     const list = (actor: TestActor, status?: Doc<"bookings">["status"]) =>
-      actor.query(api.bookings.bookings.listBookings, {
+      actor.query(api.bookings.queries.listBookings, {
         organizationId: orgId,
         ...(status ? { status } : {}),
       });
@@ -2086,7 +2086,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     await b.go(ctx.tMaker, rejected.bookingId, "rejected");
 
     const getSlots = () =>
-      ctx.t.query(api.bookings.availability.getBookedTimeSlots, {
+      ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
         eventTypeId: shop.flatEventTypeId,
         date: start,
       });
@@ -2182,10 +2182,10 @@ describe("Phase 7.2 bookings review regression fixes", () => {
         durationMinutes: 60,
       });
     });
-    const slots = await ctx.t.query(
-      api.bookings.availability.getBookedTimeSlots,
-      { eventTypeId: shop.flatEventTypeId, date: start },
-    );
+    const slots = await ctx.t.query(api.bookings.queries.getBookedTimeSlots, {
+      eventTypeId: shop.flatEventTypeId,
+      date: start,
+    });
     expect(slots.some((s) => s.usageId === targetLineId)).toBe(true);
     await flushScheduledFunctions(ctx.t);
   });

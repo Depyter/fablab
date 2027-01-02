@@ -227,12 +227,12 @@ describe("strict allowlist DTO boundary", () => {
     const ctx = await setupUsers();
     const fixture = await setupDtoFixture(ctx);
     const getBook = (a: TestActor) =>
-      a.query(api.bookings.bookings.getBooking, {
+      a.query(api.bookings.queries.getBooking, {
         organizationId: fixture.organizationId,
         bookingId: fixture.bookingId,
       });
     const listBooks = (a: TestActor, status?: "pending") =>
-      a.query(api.bookings.bookings.listBookings, {
+      a.query(api.bookings.queries.listBookings, {
         organizationId: fixture.organizationId,
         ...(status ? { status } : {}),
       });

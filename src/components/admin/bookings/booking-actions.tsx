@@ -123,7 +123,7 @@ export function BookingActions({
     retry: false,
   });
   const updateBookingStatus = useMutation(
-    api.bookings.bookings.updateBookingStatus,
+    api.bookings.mutations.updateBookingStatus,
   );
   const { run } = useAdminAction();
   const [busy, setBusy] = useState<string | null>(null);

@@ -38,8 +38,8 @@ function PaymentDialog({
   bookingId,
   trigger,
 }: PaymentDialogProps & { kind: "record" | "mark-paid" }) {
-  const recordPayment = useMutation(api.bookings.payments.recordPayment);
-  const markBookingPaid = useMutation(api.bookings.payments.markBookingPaid);
+  const recordPayment = useMutation(api.bookings.mutations.recordPayment);
+  const markBookingPaid = useMutation(api.bookings.mutations.markBookingPaid);
   const { pending, run } = useAdminAction();
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState(INITIAL_FORM);

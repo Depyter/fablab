@@ -124,7 +124,7 @@ async function bookEvent(
   title: string,
 ) {
   const created = await ctx.tHarley.mutation(
-    api.bookings.bookings.createBooking,
+    api.bookings.mutations.createBooking,
     {
       organizationId: s.organizationId,
       kind: "event",
@@ -145,7 +145,7 @@ const transition = (
   bookingId: BId,
   to: "approved" | "pending" | "cancelled" | "completed",
 ) =>
-  ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+  ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId: s.organizationId,
     bookingId,
     to,
@@ -197,7 +197,7 @@ const insertLegacyBookingAndReg = async (
   title: string,
 ) => {
   const { bookingId } = await ctx.tHarley.mutation(
-    api.bookings.bookings.createBooking,
+    api.bookings.mutations.createBooking,
     {
       organizationId: shop.organizationId,
       kind: "event",
@@ -410,7 +410,7 @@ describe("booking integrity adversarial regressions", () => {
       mode: "gcash" | "cash",
       reference: string,
     ) =>
-      actor.mutation(api.bookings.payments.recordPayment, {
+      actor.mutation(api.bookings.mutations.recordPayment, {
         organizationId: shop.organizationId,
         bookingId: bId,
         amountCents,
@@ -426,7 +426,7 @@ describe("booking integrity adversarial regressions", () => {
         clientRequestId?: string;
       } = {},
     ) =>
-      actor.mutation(api.bookings.payments.refundPayment, {
+      actor.mutation(api.bookings.mutations.refundPayment, {
         organizationId: shop.organizationId,
         paymentId,
         ...extra,

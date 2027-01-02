@@ -65,7 +65,7 @@ const transition = (
   bookingId: Id<"bookings">,
   to: BookingStatus,
 ) =>
-  actor.mutation(api.bookings.bookings.transitionBookingStatus, {
+  actor.mutation(api.bookings.mutations.transitionBookingStatus, {
     organizationId: orgId,
     bookingId,
     to,
@@ -76,7 +76,7 @@ const assignAndApprove = async (
   orgId: Id<"organizations">,
   bookingId: Id<"bookings">,
 ) => {
-  await ctx.tMaker.mutation(api.bookings.bookings.assignStaff, {
+  await ctx.tMaker.mutation(api.bookings.mutations.assignStaff, {
     organizationId: orgId,
     bookingId,
     staffProfileId: ctx.makerId,
@@ -101,7 +101,7 @@ describe("Phase 3 bookings core", () => {
     const { materialId, eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
     const created = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "service_job",
@@ -120,7 +120,7 @@ describe("Phase 3 bookings core", () => {
     );
     expect(created.totalCents).toBe(45_400);
 
-    const booking = await ctx.tHarley.query(api.bookings.bookings.getBooking, {
+    const booking = await ctx.tHarley.query(api.bookings.queries.getBooking, {
       organizationId: orgId,
       bookingId: created.bookingId,
     });
@@ -139,7 +139,7 @@ describe("Phase 3 bookings core", () => {
       (booking.lines[0]?.materials[0] as Record<string, unknown> | undefined)
         ?.costPerUnitCents,
     ).toBeUndefined();
-    const staffView = await ctx.tMaker.query(api.bookings.bookings.getBooking, {
+    const staffView = await ctx.tMaker.query(api.bookings.queries.getBooking, {
       organizationId: orgId,
       bookingId: created.bookingId,
     });
@@ -160,7 +160,7 @@ describe("Phase 3 bookings core", () => {
     });
 
     const partial = await ctx.tMaker.mutation(
-      api.bookings.payments.recordPayment,
+      api.bookings.mutations.recordPayment,
       {
         organizationId: orgId,
         bookingId: created.bookingId,
@@ -176,7 +176,7 @@ describe("Phase 3 bookings core", () => {
 
     await transition(ctx.tMaker, orgId, created.bookingId, "completed");
     const full = await ctx.tHarley.mutation(
-      api.bookings.payments.recordPayment,
+      api.bookings.mutations.recordPayment,
       {
         organizationId: orgId,
         bookingId: created.bookingId,
@@ -192,7 +192,7 @@ describe("Phase 3 bookings core", () => {
     });
 
     const confirmed = await ctx.tMaker.mutation(
-      api.bookings.payments.confirmPayment,
+      api.bookings.mutations.confirmPayment,
       {
         organizationId: orgId,
         paymentId: full.paymentId,
@@ -205,7 +205,7 @@ describe("Phase 3 bookings core", () => {
 
     await transition(ctx.tHarley, orgId, created.bookingId, "claimed");
     expect(
-      await ctx.tMaker.query(api.bookings.payments.listPayments, {
+      await ctx.tMaker.query(api.bookings.queries.listPayments, {
         organizationId: orgId,
         bookingId: created.bookingId,
       }),
@@ -243,7 +243,7 @@ describe("Phase 3 bookings core", () => {
     if (!occ) throw new Error("occurrence missing");
 
     const bookSeat = (actor: TestActor, title: string) =>
-      actor.mutation(api.bookings.bookings.createBooking, {
+      actor.mutation(api.bookings.mutations.createBooking, {
         organizationId: orgId,
         kind: "event",
         occurrenceId: occ._id,
@@ -286,7 +286,7 @@ describe("Phase 3 bookings core", () => {
     const { materialId, eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
     const created = await ctx.tHarley.mutation(
-      api.bookings.bookings.createBooking,
+      api.bookings.mutations.createBooking,
       {
         organizationId: orgId,
         kind: "service_job",
@@ -318,7 +318,7 @@ describe("Phase 3 bookings core", () => {
     const orgId = await setupOrg(ctx, "Booking Lab");
     const { eventTypeId } = await seedShop(ctx, orgId);
     const start = nextMonday9am();
-    await ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+    await ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
       organizationId: orgId,
       kind: "service_job",
       eventTypeId,
@@ -359,7 +359,7 @@ describe("Phase 3 bookings core", () => {
     );
     const start = nextMonday9am();
     const book = (title: string, startsAt: number, endsAt: number) =>
-      ctx.tHarley.mutation(api.bookings.bookings.createBooking, {
+      ctx.tHarley.mutation(api.bookings.mutations.createBooking, {
         organizationId: orgId,
         kind: "service_job",
         eventTypeId,
@@ -382,7 +382,7 @@ describe("Phase 3 bookings core", () => {
     ).rejects.toThrow(/over capacity/);
 
     const payment = await ctx.tMaker.mutation(
-      api.bookings.payments.recordPayment,
+      api.bookings.mutations.recordPayment,
       {
         organizationId: orgId,
         bookingId: first.bookingId,
@@ -393,7 +393,7 @@ describe("Phase 3 bookings core", () => {
     );
     expect(
       (
-        await ctx.tMaker.mutation(api.bookings.payments.refundPayment, {
+        await ctx.tMaker.mutation(api.bookings.mutations.refundPayment, {
           organizationId: orgId,
           paymentId: payment.paymentId,
           amountCents: 2000,

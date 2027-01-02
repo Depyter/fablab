@@ -5,7 +5,7 @@ import { pendingRoute, prefetchStatic } from "./-queries";
 export const Route = createFileRoute("/admin/bookings")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      prefetchStatic(context, api.bookings.bookings.listBookings, {}),
+      prefetchStatic(context, api.bookings.queries.listBookings, {}),
       prefetchStatic(context, api.identity.queries.listMembers, {}),
     ]);
   },

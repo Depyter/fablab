@@ -44,7 +44,7 @@ async function createBookingForChat(
   });
   const start = nextMonday9am();
   const booking = await ctx.tHarley.mutation(
-    api.bookings.bookings.createBooking,
+    api.bookings.mutations.createBooking,
     {
       organizationId,
       kind: "event",
@@ -748,7 +748,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       throw new Error("booking conversation missing");
     }
 
-    await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
+    await ctx.tHarley.mutation(api.bookings.mutations.transitionBookingStatus, {
       organizationId,
       bookingId,
       to: "cancelled",
@@ -877,7 +877,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       ),
     ).toHaveLength(1);
 
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+    await ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
       organizationId,
       bookingId,
       to: "pending",

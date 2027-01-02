@@ -17,13 +17,15 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
-  getBookingById,
   listActiveBookingLinesForResourceWindow,
-  listBookingDocsByOccurrence,
   listBookingLineDocsByBooking,
   moveBookingLinesForOccurrenceReschedule,
-  sumRecordedPaymentsByBooking,
-} from "../bookings/service";
+} from "../bookings/bookingLines";
+import {
+  getBookingById,
+  listBookingDocsByOccurrence,
+} from "../bookings/bookingsManage";
+import { sumRecordedPaymentsByBooking } from "../bookings/paymentMath";
 import {
   getMaterialById,
   getPriceBookById,

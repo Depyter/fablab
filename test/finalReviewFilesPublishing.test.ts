@@ -787,7 +787,7 @@ describe("final review: booking attachment precheck oracle", () => {
     const start = Math.floor(Date.now() / HOUR_MS) * HOUR_MS + 7 * DAY_MS;
     const attempt = (fileId: Id<"fileRecords">) =>
       errMsg(() =>
-        ctx.tHarley.mutation(api.bookings.bookings.createBookingFromService, {
+        ctx.tHarley.mutation(api.bookings.mutations.createBookingFromService, {
           organizationId,
           eventTypeId,
           name: "Mime oracle booking",

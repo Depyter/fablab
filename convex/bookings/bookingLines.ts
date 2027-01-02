@@ -1,36 +1,42 @@
-// Bookings line domain service: owns bookingLines/bookingMaterials table
 import { ConvexError } from "convex/values";
-import { mulDivRoundHalfUp } from "../../../shared/money";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { applyStockDelta, getMaterialById } from "../../catalog/helpers";
+import { mulDivRoundHalfUp } from "../../shared/money";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { applyStockDelta, getMaterialById } from "../catalog/helpers";
 import {
   getEventTypeById,
   getOccurrenceById,
   listEventTypeResourceDocs,
-} from "../../events/helpers";
-import { assertBoundedRows } from "../../lib/boundedRows";
+} from "../events/helpers";
+import { assertBoundedRows } from "../lib/boundedRows";
 import {
   assertEpochMs,
   resolveScanLimit,
   resolveSortOrder,
   sliceLookaheadPage,
-} from "../../lib/invariants";
-import { writeBookingAudit } from "./bookingAudit";
+} from "../lib/invariants";
 import {
   getBookingById,
   listBookingDocsByOccurrence,
   loadBooking,
   MAX_BOOKING_CHILD_ROWS,
 } from "./bookingsManage";
-import { stockReference } from "./lifecycle";
-import { assertLineWindow } from "./lineWindowGuards";
 import {
+  assertAttachedResourcesCovered,
+  assertLineWindow,
+  coverageFromLines,
+  flatAmountForSelection,
+  loadAttachedEventResourceIds,
+  loadBookingPriceBook,
   requireSafeCents,
   safeAddCents,
   safeMoneyCall,
   safeMulCents,
-} from "./moneyGuards";
+  timeCostCentsFor,
+  timeTermsForSelection,
+  writeBookingAudit,
+} from "./helpers";
+import { stockReference } from "./lifecycle";
 import { sumCommittedPaymentsByBooking } from "./paymentMath";
 import {
   assertResourceCapacityFits,
@@ -38,25 +44,17 @@ import {
   loadResourceOccupancy,
   MAX_CAPACITY_WINDOWS,
 } from "./resourceCapacity";
-import {
-  assertAttachedResourcesCovered,
-  coverageFromLines,
-  loadAttachedEventResourceIds,
-} from "./resourceCoverage";
-import {
-  flatAmountForSelection,
-  loadBookingPriceBook,
-  timeCostCentsFor,
-  timeTermsForSelection,
-} from "./servicePricing";
 
 const MAX_BOOKING_LINE_SCAN = 2000;
+
 const MAX_BOOKING_MATERIAL_SCAN = 2000;
+
 const BOOKING_LINE_WINDOW_OPTIONS = {
   timestampMessage:
     "startsAt and endsAt must be epoch-ms safe integers within Date range",
   durationOutOfRange: "Booking line duration must not exceed 31 days",
 } as const;
+
 const TERMINAL_BOOKING_STATUSES = new Set<Doc<"bookings">["status"]>([
   "completed",
   "paid",
@@ -64,11 +62,15 @@ const TERMINAL_BOOKING_STATUSES = new Set<Doc<"bookings">["status"]>([
   "cancelled",
   "rejected",
 ]);
+
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
 type WriteCtx = Pick<MutationCtx, "db">;
+
 export type BookingLineResult = Doc<"bookingLines"> & {
   lineId: Id<"bookingLines">;
 };
+
 export interface AddBookingLineArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -78,6 +80,7 @@ export interface AddBookingLineArgs {
   resourceId?: Id<"catalogResources"> | null;
   allowPastBooking?: boolean;
 }
+
 export interface UpdateBookingLineArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -88,6 +91,7 @@ export interface UpdateBookingLineArgs {
   resourceId?: Id<"catalogResources"> | null;
   allowPastBooking?: boolean;
 }
+
 export interface UpdateBookingLinePricingArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
@@ -101,23 +105,28 @@ export interface UpdateBookingLinePricingArgs {
     quantityMilli: number;
   }>;
 }
+
 export type UpdateBookingLinePricingResult = BookingLineResult & {
   materials: Array<Doc<"bookingMaterials">>;
   totalCents: number;
 };
+
 export interface DeleteBookingLineArgs {
   organizationId: Id<"organizations">;
   actorProfileId: Id<"userProfile">;
   bookingId: Id<"bookings">;
   lineId: Id<"bookingLines">;
 }
+
 export interface DeleteBookingLineResult {
   deleted: true;
   totalCents: number;
 }
+
 function fail(message: string): never {
   throw new ConvexError(message);
 }
+
 export async function getBookingLineById(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; lineId: Id<"bookingLines"> },
@@ -126,11 +135,13 @@ export async function getBookingLineById(
   if (!line || line.organizationId !== args.organizationId) return null;
   return line;
 }
+
 function assertEditablePricedLine(line: Doc<"bookingLines">): void {
   if (line.occupancySourceLineId !== undefined) {
     fail("Internal resource occupancy rows cannot be edited directly");
   }
 }
+
 async function loadEditableBookingLine(
   ctx: WriteCtx,
   booking: Doc<"bookings">,
@@ -147,6 +158,7 @@ async function loadEditableBookingLine(
   assertEditablePricedLine(line);
   return line;
 }
+
 async function listOccupancyRowsForSourceLine(
   ctx: WriteCtx,
   organizationId: Id<"organizations">,
@@ -170,6 +182,7 @@ async function listOccupancyRowsForSourceLine(
       row.organizationId === organizationId && row.bookingId === bookingId,
   );
 }
+
 async function assertServiceBookingResourceCoverage(
   ctx: WriteCtx,
   booking: Doc<"bookings">,
@@ -194,6 +207,7 @@ async function assertServiceBookingResourceCoverage(
     coverageFromLines(linesScan.rows, booking.organizationId),
   );
 }
+
 export async function listBookingLinesByBooking(
   ctx: DbCtx,
   args: { organizationId: Id<"organizations">; bookingId: Id<"bookings"> },
@@ -208,6 +222,7 @@ export async function listBookingLinesByBooking(
   );
   return rows.filter((line) => line.organizationId === args.organizationId);
 }
+
 /** List raw booking material rows for a booking line scoped to an organization. */
 export async function listBookingMaterialsByLine(
   ctx: DbCtx,
@@ -226,6 +241,7 @@ export async function listBookingMaterialsByLine(
   );
   return rows.filter((row) => row.organizationId === args.organizationId);
 }
+
 function resolveLineWindowBounds(
   rawStart: number | undefined,
   rawEnd: number | undefined,
@@ -237,12 +253,14 @@ function resolveLineWindowBounds(
   }
   return { rangeStart: rawStart, rangeEndExclusive: rawEnd };
 }
+
 export interface ListBookingLineDocsByBookingArgs {
   bookingId: Id<"bookings">;
   organizationId?: Id<"organizations">;
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listBookingLineDocsByBooking(
   ctx: DbCtx,
   args: ListBookingLineDocsByBookingArgs,
@@ -262,6 +280,7 @@ export async function listBookingLineDocsByBooking(
     truncated,
   };
 }
+
 export interface ListBookingLineDocsByOrgWindowArgs {
   organizationId: Id<"organizations">;
   rangeStart?: number;
@@ -270,6 +289,7 @@ export interface ListBookingLineDocsByOrgWindowArgs {
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listBookingLineDocsByOrgWindow(
   ctx: DbCtx,
   args: ListBookingLineDocsByOrgWindowArgs,
@@ -298,6 +318,7 @@ export async function listBookingLineDocsByOrgWindow(
     .take(limit + 1);
   return sliceLookaheadPage(raw, limit);
 }
+
 export interface ListBookingLineDocsByResourceWindowArgs {
   organizationId: Id<"organizations">;
   resourceId: Id<"catalogResources">;
@@ -307,6 +328,7 @@ export interface ListBookingLineDocsByResourceWindowArgs {
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listBookingLineDocsByResourceWindow(
   ctx: DbCtx,
   args: ListBookingLineDocsByResourceWindowArgs,
@@ -339,8 +361,10 @@ export async function listBookingLineDocsByResourceWindow(
     truncated,
   };
 }
+
 export const listBookingLinesByResourceWindow =
   listBookingLineDocsByResourceWindow;
+
 export interface ListActiveBookingLinesForResourceWindowArgs {
   organizationId: Id<"organizations">;
   resourceId: Id<"catalogResources">;
@@ -353,6 +377,7 @@ export interface ListActiveBookingLinesForResourceWindowArgs {
   order?: "asc" | "desc";
   limit?: number;
 }
+
 export async function listActiveBookingLinesForResourceWindow(
   ctx: DbCtx,
   args: ListActiveBookingLinesForResourceWindowArgs,
@@ -382,10 +407,12 @@ export async function listActiveBookingLinesForResourceWindow(
   }
   return { rows, truncated: scan.truncated };
 }
+
 type ReschedulableLine = Pick<
   Doc<"bookingLines">,
   "_id" | "organizationId" | "bookingId" | "startsAt" | "endsAt" | "unitName"
 >;
+
 export interface MoveBookingLinesForOccurrenceRescheduleArgs {
   organizationId: Id<"organizations">;
   startsAt: number;
@@ -396,6 +423,7 @@ export interface MoveBookingLinesForOccurrenceRescheduleArgs {
   previousStartsAt?: number;
   previousEndsAt?: number;
 }
+
 async function loadRescheduleLinesByIds(
   ctx: WriteCtx,
   organizationId: Id<"organizations">,
@@ -411,6 +439,7 @@ async function loadRescheduleLinesByIds(
   }
   return resolved;
 }
+
 async function loadOccurrenceRescheduleLines(
   ctx: WriteCtx,
   organizationId: Id<"organizations">,
@@ -450,6 +479,7 @@ async function loadOccurrenceRescheduleLines(
   }
   return resolved;
 }
+
 export async function moveBookingLinesForOccurrenceReschedule(
   ctx: WriteCtx,
   args: MoveBookingLinesForOccurrenceRescheduleArgs,
@@ -505,11 +535,13 @@ export async function moveBookingLinesForOccurrenceReschedule(
   }
   return { movedLineIds, movedCount: movedLineIds.length };
 }
+
 export interface ListBookingMaterialsByOrgMaterialArgs {
   organizationId: Id<"organizations">;
   materialId: Id<"catalogMaterials">;
   limit?: number;
 }
+
 export async function listBookingMaterialsByOrgMaterial(
   ctx: DbCtx,
   args: ListBookingMaterialsByOrgMaterialArgs,
@@ -525,11 +557,14 @@ export async function listBookingMaterialsByOrgMaterial(
     .take(limit + 1);
   return sliceLookaheadPage(raw, limit);
 }
+
 export const listBookingMaterialDocsByOrgMaterial =
   listBookingMaterialsByOrgMaterial;
+
 /** Alias for {@link listBookingMaterialsByOrgMaterial}. */
 export const listBookingMaterialDocsByMaterial =
   listBookingMaterialsByOrgMaterial;
+
 function assertBookingLinesEditable(booking: Doc<"bookings">): void {
   if (booking.stockConsumed) {
     fail("Cannot modify booking lines after stock has been consumed");
@@ -538,17 +573,20 @@ function assertBookingLinesEditable(booking: Doc<"bookings">): void {
     fail(`Cannot modify booking lines for a ${booking.status} booking`);
   }
 }
+
 function requirePositiveQuantity(value: number): number {
   if (!Number.isSafeInteger(value) || value < 1) {
     fail("Booking line quantity must be a positive integer");
   }
   return value;
 }
+
 function assertNotPast(startsAt: number, allowPastBooking?: boolean): void {
   if (!allowPastBooking && startsAt < Date.now()) {
     fail("Cannot book a date or time in the past.");
   }
 }
+
 function assertDistinctLineMaterialsWithinCap(
   materials: ReadonlyArray<{ materialId: Id<"catalogMaterials"> }>,
 ): number {
@@ -560,6 +598,7 @@ function assertDistinctLineMaterialsWithinCap(
   }
   return distinctCount;
 }
+
 async function countBookingMaterialRowsExcludingLine(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -592,6 +631,7 @@ async function countBookingMaterialRowsExcludingLine(
   }
   return total;
 }
+
 async function loadEventTypeForBooking(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -602,6 +642,7 @@ async function loadEventTypeForBooking(
     eventTypeId: booking.eventTypeId,
   });
 }
+
 async function validateResourceForLine(
   ctx: Pick<MutationCtx, "db">,
   args: {
@@ -680,10 +721,12 @@ async function validateResourceForLine(
     Math.max(0, args.quantity - candidateCredit),
   );
 }
+
 function lineKind(line: Doc<"bookingLines">): "flat" | "time" {
   if (line.kind === "flat" || line.kind === "time") return line.kind;
   return line.unitName !== "unit" || line.rateCents > 0 ? "time" : "flat";
 }
+
 function throwAggregateOverflow(error: unknown, message: string): never {
   if (
     error instanceof Error &&
@@ -693,6 +736,7 @@ function throwAggregateOverflow(error: unknown, message: string): never {
   }
   throw error;
 }
+
 async function committedPaymentNetCents(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -709,6 +753,7 @@ async function committedPaymentNetCents(
     );
   }
 }
+
 async function recomputeBookingTotal(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -736,6 +781,7 @@ async function recomputeBookingTotal(
   await ctx.db.patch("bookings", booking._id, { totalCents: total });
   return total;
 }
+
 async function adjustAllocatedMaterial(
   ctx: Pick<MutationCtx, "db">,
   booking: Doc<"bookings">,
@@ -764,6 +810,7 @@ async function adjustAllocatedMaterial(
     referenceId: `${finalRef}:${deltaMilli < 0 ? "allocate" : "release"}`,
   });
 }
+
 async function auditLineMutation(
   ctx: WriteCtx,
   args: {
@@ -784,6 +831,7 @@ async function auditLineMutation(
     args.details,
   );
 }
+
 export async function addBookingLine(
   ctx: WriteCtx,
   args: AddBookingLineArgs,
@@ -883,6 +931,7 @@ export async function addBookingLine(
   if (!line) fail("Booking line insert failed");
   return { ...line, lineId: line._id };
 }
+
 export async function updateBookingLine(
   ctx: WriteCtx,
   args: UpdateBookingLineArgs,
@@ -993,6 +1042,7 @@ export async function updateBookingLine(
   if (!fresh) fail("Booking line vanished");
   return { ...fresh, lineId: fresh._id };
 }
+
 interface NewMaterialRow {
   materialId: Id<"catalogMaterials">;
   quantityMilli: number;
@@ -1000,6 +1050,7 @@ interface NewMaterialRow {
   costPerUnitCents: number | undefined;
   lineCostCents: number;
 }
+
 function computeManualPricingTerms(
   args: UpdateBookingLinePricingArgs,
   line: Doc<"bookingLines">,
@@ -1038,6 +1089,7 @@ function computeManualPricingTerms(
     timeCostCents,
   };
 }
+
 async function loadBoundedLineMaterials(
   ctx: Pick<MutationCtx, "db">,
   lineId: Id<"bookingLines">,
@@ -1052,6 +1104,7 @@ async function loadBoundedLineMaterials(
     overflowMessage,
   );
 }
+
 function sumMaterialQuantities(
   rows: ReadonlyArray<
     Pick<Doc<"bookingMaterials">, "materialId" | "quantityMilli">
@@ -1066,6 +1119,7 @@ function sumMaterialQuantities(
   }
   return quantities;
 }
+
 async function buildNewMaterialRows(
   ctx: WriteCtx,
   organizationId: Id<"organizations">,
@@ -1128,6 +1182,7 @@ async function buildNewMaterialRows(
     materialCostCents: requireSafeCents(materialTotal, "materialCostCents"),
   };
 }
+
 function materialQuantitiesChanged(
   oldQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
   newQuantities: ReadonlyMap<Id<"catalogMaterials">, number>,
@@ -1138,6 +1193,7 @@ function materialQuantitiesChanged(
   }
   return false;
 }
+
 export async function updateBookingLinePricing(
   ctx: WriteCtx,
   args: UpdateBookingLinePricingArgs,
@@ -1256,6 +1312,7 @@ export async function updateBookingLinePricing(
   );
   return { ...fresh, lineId: fresh._id, materials: freshMaterials, totalCents };
 }
+
 export async function deleteBookingLine(
   ctx: WriteCtx,
   args: DeleteBookingLineArgs,

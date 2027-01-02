@@ -1140,7 +1140,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       slug: "fabrication",
       priceBookId: timeBookId,
     });
-    await ctx.tMaker.mutation(api.bookings.bookings.createBooking, {
+    await ctx.tMaker.mutation(api.bookings.mutations.createBooking, {
       organizationId,
       kind: "service_job",
       eventTypeId: fabType,

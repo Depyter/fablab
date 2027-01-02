@@ -3,10 +3,8 @@ import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internalMutation } from "../_generated/server";
-import {
-  listBookingDocsByOccurrence,
-  transitionBooking,
-} from "../bookings/service";
+import { listBookingDocsByOccurrence } from "../bookings/bookingsManage";
+import { transitionBooking } from "../bookings/lifecycle";
 import { ensureEntityConversation, postSystemMessage } from "../comms/helpers";
 import {
   getMembershipForOrgUser,

@@ -1,16 +1,18 @@
-// Shared bookings payment helpers: pure ledger/refund sums, streaming booking
-
 import { ConvexError } from "convex/values";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;
+
 type PaymentLedgerRow = Pick<
   Doc<"payments">,
   "status" | "kind" | "amountCents"
 >;
+
 export const DEFAULT_PAYMENT_SCAN_LIMIT = 200;
+
 export const MAX_PAYMENT_SCAN_LIMIT = 10_000;
+
 export function resolvePaymentScanLimit(limit: number | undefined): number {
   const resolved = limit ?? DEFAULT_PAYMENT_SCAN_LIMIT;
   if (!Number.isSafeInteger(resolved) || resolved < 1) {
@@ -21,6 +23,7 @@ export function resolvePaymentScanLimit(limit: number | undefined): number {
   }
   return resolved;
 }
+
 export function sumRecordedPayments(
   payments: ReadonlyArray<PaymentLedgerRow>,
 ): number {
@@ -29,6 +32,7 @@ export function sumRecordedPayments(
     return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
   }, 0);
 }
+
 export function sumCommittedPayments(
   payments: ReadonlyArray<PaymentLedgerRow>,
 ): number {
@@ -37,6 +41,7 @@ export function sumCommittedPayments(
     return sum + (p.kind === "payment" ? p.amountCents : -p.amountCents);
   }, 0);
 }
+
 function assertLedgerAmountCents(value: number, label: string): bigint {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new ConvexError(
@@ -45,6 +50,7 @@ function assertLedgerAmountCents(value: number, label: string): bigint {
   }
   return BigInt(value);
 }
+
 function bigintToSafeCents(value: bigint, label: string): number {
   if (
     value > BigInt(Number.MAX_SAFE_INTEGER) ||
@@ -54,11 +60,13 @@ function bigintToSafeCents(value: bigint, label: string): number {
   }
   return Number(value);
 }
+
 export interface StreamPaymentsByBookingArgs {
   bookingId: Id<"bookings">;
   /** When provided, only rows in this organization reach the visitor. */
   organizationId?: Id<"organizations">;
 }
+
 export async function streamPaymentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -77,6 +85,7 @@ export async function streamPaymentsByBooking(
     if (visit(row) === false) return;
   }
 }
+
 async function sumBookingLedger(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -93,6 +102,7 @@ async function sumBookingLedger(
   });
   return bigintToSafeCents(payments - refunds, label);
 }
+
 export async function sumRecordedPaymentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -104,6 +114,7 @@ export async function sumRecordedPaymentsByBooking(
     "Recorded payment total",
   );
 }
+
 export async function sumCommittedPaymentsByBooking(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -115,11 +126,13 @@ export async function sumCommittedPaymentsByBooking(
     "Committed payment total",
   );
 }
+
 export interface BookingPaymentLedgerScan {
   recordedCents: number;
   committedCents: number;
   latestRecordedPayment: Doc<"payments"> | null;
 }
+
 export async function scanBookingPaymentLedger(
   ctx: DbCtx,
   args: StreamPaymentsByBookingArgs,
@@ -155,6 +168,7 @@ export async function scanBookingPaymentLedger(
     latestRecordedPayment,
   };
 }
+
 export interface BookingRefundGuardScan {
   alreadyRefundedCents: number;
   recordedRefundCount: number;
@@ -163,6 +177,7 @@ export interface BookingRefundGuardScan {
   partialCandidateCount: number;
   partialReplayMatch: Doc<"payments"> | null;
 }
+
 export async function scanBookingRefundGuard(
   ctx: DbCtx,
   args: {

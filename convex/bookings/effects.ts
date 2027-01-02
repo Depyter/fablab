@@ -21,11 +21,9 @@ import {
   scheduleReminders,
 } from "../notify/helpers";
 import { enqueueWebhookDeliveriesForEvent } from "../webhooks/helpers";
-import {
-  getBookingById,
-  getPaymentById,
-  listBookingLinesByBooking,
-} from "./service";
+import { listBookingLinesByBooking } from "./bookingLines";
+import { getPaymentById } from "./bookingPayments";
+import { getBookingById } from "./bookingsManage";
 
 const ARCHIVAL_DELAY_MS = 24 * 60 * 60 * 1000;
 const MODERATION_RETRY_DELAY_MS = 30_000;

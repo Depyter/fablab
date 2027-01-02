@@ -203,7 +203,7 @@ const bookedSlots = (
     excludeLineId?: Id<"bookingLines">;
     orgSlug?: string;
   },
-) => ctx.t.query(api.bookings.availability.getBookedTimeSlots, args);
+) => ctx.t.query(api.bookings.queries.getBookedTimeSlots, args);
 
 const book = (
   actor: TestActor,
@@ -221,7 +221,7 @@ const book = (
     }>;
   },
 ) =>
-  actor.mutation(api.bookings.bookings.createBooking, {
+  actor.mutation(api.bookings.mutations.createBooking, {
     organizationId: orgId,
     description: "x",
     ...args,
@@ -530,7 +530,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
 
     await processOutbox(ctx);
     const ownBooking = await ctx.tHarley.query(
-      api.bookings.bookings.getBooking,
+      api.bookings.queries.getBooking,
       { organizationId: orgId, bookingId: booking.bookingId },
     );
     expect(ownBooking.lines[0]).toMatchObject({
@@ -677,7 +677,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       title: "Paid seat",
       lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
     });
-    await ctx.tMaker.mutation(api.bookings.payments.recordPayment, {
+    await ctx.tMaker.mutation(api.bookings.mutations.recordPayment, {
       organizationId: orgId,
       bookingId: paidBooking.bookingId,
       amountCents: 1000,
@@ -704,14 +704,14 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
         },
       ],
     });
-    await ctx.tMaker.mutation(api.bookings.payments.markBookingPaid, {
+    await ctx.tMaker.mutation(api.bookings.mutations.markBookingPaid, {
       organizationId: orgId,
       bookingId: fullyPaidBooking.bookingId,
       receiptString: "FULL-1",
       paymentMode: "cash",
       proof: "receipt",
     });
-    await ctx.tMaker.mutation(api.bookings.bookings.transitionBookingStatus, {
+    await ctx.tMaker.mutation(api.bookings.mutations.transitionBookingStatus, {
       organizationId: orgId,
       bookingId: fullyPaidBooking.bookingId,
       to: "approved",
@@ -973,7 +973,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
       lines: [{ itemId: "ticket", startsAt: start, endsAt: start + HOUR_MS }],
     });
     await processOutbox(ctx);
-    await dana.t.mutation(api.bookings.bookings.transitionBookingStatus, {
+    await dana.t.mutation(api.bookings.mutations.transitionBookingStatus, {
       organizationId: orgId,
       bookingId: danaBooking.bookingId,
       to: "cancelled",
@@ -1172,7 +1172,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
         },
       ],
     });
-    await ctx.tHarley.mutation(api.bookings.bookings.transitionBookingStatus, {
+    await ctx.tHarley.mutation(api.bookings.mutations.transitionBookingStatus, {
       organizationId: orgId,
       bookingId: cancelledBooking.bookingId,
       to: "cancelled",
@@ -1485,7 +1485,7 @@ describe("Phase 7.2 workshop events + booked time slots", () => {
         },
       ],
     });
-    await ctx.tMaker.mutation(api.bookings.payments.recordPayment, {
+    await ctx.tMaker.mutation(api.bookings.mutations.recordPayment, {
       organizationId: orgId,
       bookingId: paidBooking.bookingId,
       amountCents: 1000,
