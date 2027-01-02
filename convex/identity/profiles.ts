@@ -3,6 +3,7 @@ import { internalMutation, internalQuery } from "../_generated/server";
 import { actorIsPlatformAdmin, authzMutation, authzQuery } from "../lib/authz";
 import {
   applyProfileBanState as applyProfileBanStateService,
+  continueAutoJoinProfileOrganizations as continueAutoJoinProfileOrganizationsService,
   getMyProfile as getMyProfileService,
   getMyRole as getMyRoleService,
   getProfileByUserId,
@@ -33,6 +34,18 @@ export const upsertProfileFromAuthUser = internalMutation({
   handler: async (ctx, args) =>
     await upsertProfileFromAuthUserService(ctx, args),
 });
+export const continueAutoJoinProfileOrganizations = internalMutation({
+  args: {
+    profileId: v.id("userProfile"),
+    cursor: v.object({
+      creationTime: v.number(),
+      id: v.id("organizations"),
+    }),
+  },
+  handler: async (ctx, args) =>
+    await continueAutoJoinProfileOrganizationsService(ctx, args),
+});
+
 export const syncProfileFromAuthUpdate = internalMutation({
   args: {
     authUserId: v.string(),

@@ -56,7 +56,7 @@ export const MAX_BAN_EXPIRES_IN_SECONDS = 10 * 365 * 24 * 60 * 60;
 export const BAN_LIFT_RETRY_DELAY_MS = 60_000;
 export const MAX_BAN_LIFT_ATTEMPTS = 5;
 export const MAX_PLATFORM_ADMIN_ROWS = 1000;
-export const MAX_AUTO_JOIN_ORGANIZATION_SCAN = 10000;
+export const AUTO_JOIN_ORGANIZATION_BATCH_SIZE = 500;
 export const PROFILE_MEMBERSHIP_BATCH_SIZE = 200;
 export const MAX_PROFILE_MEMBERSHIP_SCAN = 10000;
 export const MAX_PROFILE_MEMBERSHIP_SUMMARIES = 10000;
@@ -343,20 +343,33 @@ async function scheduleBanExpiryLift(
   );
   return true;
 }
-type AutoJoinMutationCtx = Pick<MutationCtx, "db">;
-async function autoJoinProfileOrganizations(
+type AutoJoinMutationCtx = Pick<MutationCtx, "db"> & BanSchedulerCtx;
+export interface AutoJoinCursor {
+  creationTime: number;
+  id: Id<"organizations">;
+}
+async function processAutoJoinOrganizationBatch(
   ctx: AutoJoinMutationCtx,
   profileId: Id<"userProfile">,
-): Promise<void> {
-  let scanned = 0;
-  for await (const org of ctx.db
+  cursor: AutoJoinCursor | null,
+): Promise<AutoJoinCursor | null> {
+  const rows = await ctx.db
     .query("organizations")
-    .withIndex("by_autoJoinRole_status", (q) =>
-      q.eq("autoJoinRole", "member").eq("status", "active"),
-    )
-    .order("asc")) {
-    scanned += 1;
-    if (scanned > MAX_AUTO_JOIN_ORGANIZATION_SCAN) break;
+    .withIndex("by_autoJoinRole_status", (q) => {
+      const base = q.eq("autoJoinRole", "member").eq("status", "active");
+      return cursor !== null
+        ? base.gte("_creationTime", cursor.creationTime)
+        : base;
+    })
+    .order("asc")
+    // eslint-disable-next-line @convex-dev/no-filter-in-query
+    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
+    .take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE + 1);
+  const hasMore = rows.length > AUTO_JOIN_ORGANIZATION_BATCH_SIZE;
+  const batch = hasMore
+    ? rows.slice(0, AUTO_JOIN_ORGANIZATION_BATCH_SIZE)
+    : rows;
+  for (const org of batch) {
     const existingMembership = await ctx.db
       .query("memberships")
       .withIndex("by_org_user", (q) =>
@@ -375,6 +388,48 @@ async function autoJoinProfileOrganizations(
       actorProfileId: profileId,
       details: `profile=${profileId}; role=member`,
     });
+  }
+  const last = batch[batch.length - 1];
+  return hasMore && last !== undefined
+    ? { creationTime: last._creationTime, id: last._id }
+    : null;
+}
+async function scheduleAutoJoinContinuation(
+  ctx: AutoJoinMutationCtx,
+  profileId: Id<"userProfile">,
+  cursor: AutoJoinCursor,
+): Promise<void> {
+  if (!ctx.scheduler) {
+    throw new ConvexError("Scheduler unavailable for auto-join continuation");
+  }
+  await ctx.scheduler.runAfter(
+    0,
+    internal.identity.profiles.continueAutoJoinProfileOrganizations,
+    { profileId, cursor },
+  );
+}
+export async function continueAutoJoinProfileOrganizations(
+  ctx: AutoJoinMutationCtx,
+  args: { profileId: Id<"userProfile">; cursor: AutoJoinCursor },
+): Promise<void> {
+  const profile = await ctx.db.get("userProfile", args.profileId);
+  if (!profile) return;
+  const next = await processAutoJoinOrganizationBatch(
+    ctx,
+    args.profileId,
+    args.cursor,
+  );
+  if (next !== null) {
+    await scheduleAutoJoinContinuation(ctx, args.profileId, next);
+  }
+}
+async function autoJoinProfileOrganizations(
+  ctx: AutoJoinMutationCtx,
+  profileId: Id<"userProfile">,
+): Promise<void> {
+  const next = await processAutoJoinOrganizationBatch(ctx, profileId, null);
+  if (next !== null) {
+    await scheduleAutoJoinContinuation(ctx, profileId, next);
   }
 }
 
