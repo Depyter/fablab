@@ -744,51 +744,6 @@ export async function cancelPendingNotificationsForAggregate(
   );
 }
 
-export async function listNotificationsForOrg(
-  ctx: { db: QueryCtx["db"] },
-  args: {
-    organizationId: Id<"organizations">;
-    status?: NotificationStatus;
-    limit?: number;
-  },
-) {
-  const limit = resolveScanLimit(args.limit, 200, { defaultLimit: 100 });
-  const status = args.status;
-  const rows =
-    status === undefined
-      ? await ctx.db
-          .query("notifications")
-          .withIndex("by_org_created", (q) =>
-            q.eq("organizationId", args.organizationId),
-          )
-          .order("desc")
-          .take(limit)
-      : await ctx.db
-          .query("notifications")
-          .withIndex("by_org_status", (q) =>
-            q.eq("organizationId", args.organizationId).eq("status", status),
-          )
-          .order("desc")
-          .take(limit);
-  return rows.map((row) => ({
-    _id: row._id,
-    recipientProfileId: row.recipientProfileId,
-    channel: row.channel,
-    templateKey: row.templateKey,
-    eventType: row.eventType,
-    aggregateType: row.aggregateType ?? null,
-    aggregateId: row.aggregateId ?? null,
-    subject: row.subject,
-    body: row.body,
-    status: row.status,
-    fireAt: row.fireAt,
-    nextAttemptAt: row.nextAttemptAt ?? row.fireAt,
-    attempts: row.attempts,
-    lastError: boundNullableError(row.lastError),
-    sentAt: row.sentAt ?? null,
-  }));
-}
-
 /** Bounded dead-letter projection via `by_org_status` (limit + 1 lookahead). */
 export async function listNotificationFailureProjectionForOrg(
   ctx: { db: QueryCtx["db"] },

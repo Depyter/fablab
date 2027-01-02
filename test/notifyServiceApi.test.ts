@@ -568,7 +568,6 @@ describe("notify service API additions", () => {
       notifyService.sendScheduledNotification,
       notifyService.cancelNotificationsForAggregate,
       notifyService.cancelPendingNotificationsForAggregate,
-      notifyService.listNotificationsForOrg,
       notifyService.listNotificationFailureProjectionForOrg,
       notifyService.getNotificationStatusCountsForOrg,
       notifyService.scheduleReminders,

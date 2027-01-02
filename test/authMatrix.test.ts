@@ -1059,12 +1059,6 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toEqual({ remindersOptOut: true, announcementsOptOut: false }),
   },
   {
-    ref: "api.notify.queue.listNotifications",
-    access: "staff",
-    call: (a, fx) => a.query(api.notify.queue.listNotifications, orgArg(fx)),
-    assertAllowed: expectArr,
-  },
-  {
     ref: "api.notify.settings.getNotificationSettings",
     access: "staff",
     call: (a, fx) =>
