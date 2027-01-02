@@ -53,6 +53,13 @@ function assertWallParts(w: WallTimeParts): void {
   }
 }
 
+function zonedWallDate(wall: WallTimeParts, timeZone: string): TZDate {
+  const date = new TZDate(0, timeZone);
+  date.setFullYear(wall.year, wall.month - 1, wall.day);
+  date.setHours(wall.hour, wall.minute, wall.second, 0);
+  return date;
+}
+
 export function wallPartsAt(epochMs: number, timeZone: string): WallTimeParts {
   assertEpochMs(epochMs, "epochMs");
   const date = new TZDate(epochMs, timeZone);
@@ -182,16 +189,7 @@ export function wallTimeToEpoch(
       `Nonexistent local time ${JSON.stringify(wall)} in ${timeZone} (DST gap)`,
     );
   }
-  const shifted = new TZDate(
-    wall.year,
-    wall.month - 1,
-    wall.day,
-    wall.hour,
-    wall.minute,
-    wall.second,
-    timeZone,
-  );
-  const epochMs = shifted.getTime();
+  const epochMs = zonedWallDate(wall, timeZone).getTime();
   if (!Number.isFinite(epochMs)) {
     throw new Error(
       `Cannot resolve local time ${JSON.stringify(wall)} in ${timeZone}`,

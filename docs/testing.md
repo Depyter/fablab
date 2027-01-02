@@ -24,12 +24,12 @@ bun run build             # Vite production build
 
 ## Test layers
 
-| Location                       | Runtime / Tools                                          | Purpose                                                                                                                                                                                                                                                                                                        |
-| ------------------------------ | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `shared/*.test.ts`             | Pure TS + `fast-check`                                   | Pure kernel unit tests, boundary/invalid-input checks, exhaustive finite matrices (workflow transitions, policy matrix), and fixed-seed property tests (money, pricing, ledger, schedule/DST, forms, media, webhook, iCal, CSV, notifications).                                                                |
-| `src/**/*.test.ts`             | Pure TS (no Convex backend)                              | Frontend helper unit tests: booking UI helpers, calendar utilities, catalogue formatting, moderation display predicates, and error mapping.                                                                                                                                                                    |
-| `test/*.test.ts`               | `convex-test` (`transactionLimits: true`) + `fast-check` | Integration, adversarial security/tenant/integrity suites, stateful property models (`statefulBookingStockSeats.test.ts`, `statefulModerationLease.test.ts`), bounded pagination & truncation suites, lean AST boundary checks (`contextBoundaries.test.ts`), and runtime authz checks (`authMatrix.test.ts`). |
-| `scripts/verify-endpoints.mjs` | Standalone Node + TS TypeChecker                         | Compares every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts` against `test/authMatrixContract.ts` (catches unmapped or stale endpoints).                                                                                                                                            |
+| Location                       | Runtime / Tools                                          | Purpose                                                                                                                                                                                                                                                                     |
+| ------------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shared/*.test.ts`             | Pure TS + `fast-check`                                   | Pure kernel unit tests, boundary/invalid-input checks, exhaustive finite matrices (workflow transitions, policy matrix), and fixed-seed property tests (money, pricing, ledger, schedule/DST, forms, media, webhook, iCal, CSV, notifications).                             |
+| `src/**/*.test.ts`             | Pure TS (no Convex backend)                              | Frontend helper unit tests: booking UI helpers, calendar utilities, catalogue formatting, moderation display predicates, and error mapping.                                                                                                                                 |
+| `test/*.test.ts`               | `convex-test` (`transactionLimits: true`) + `fast-check` | Integration, adversarial security/tenant/integrity suites, stateful property models (`statefulBookingStockSeats.test.ts`), bounded pagination & truncation suites, lean AST boundary checks (`contextBoundaries.test.ts`), and runtime authz checks (`authMatrix.test.ts`). |
+| `scripts/verify-endpoints.mjs` | Standalone Node + TS TypeChecker                         | Compares every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts` against `test/authMatrixContract.ts` (catches unmapped or stale endpoints).                                                                                                         |
 
 ### Key cross-cutting suites
 
@@ -56,9 +56,8 @@ bun run build             # Vite production build
   and `test/boundedQueries*.test.ts` verify `+1` look-ahead truncation
   envelopes (`truncated` / `hasMore` / `nextCursor`) and bounded query paths.
 - **Stateful property models (sampled, fixed-seed):**
-  `test/statefulBookingStockSeats.test.ts` and
-  `test/statefulModerationLease.test.ts` run multi-step `fast-check` command
-  sequences against `convex-test` and assert domain invariants after every step.
+  `test/statefulBookingStockSeats.test.ts` runs multi-step `fast-check` command
+  sequences against `convex-test` and asserts domain invariants after every step.
 - **Adversarial & domain suites:** bookings/payments (`bookingIntegrityAdversarial`,
   `paymentCapPoison`, `bookingCreationCardinality`), events/catalog
   (`eventsCatalogAdversarial`, `convexFormConstraints`), files/moderation
@@ -67,9 +66,9 @@ bun run build             # Vite production build
   `moderationDurableIntegration`), identity/comms/notify/webhooks
   (`identityCapsAdversarial`, `membershipIntegrityAdversarial`,
   `commsModerationCapsAdversarial`, `notifyTenantAdversarial`,
-  `webhookRevisionAdversarial`, `webhookClaimLiveness`,
-  `providerReconciliationAging`, `providerSecurityAdversarial`), outbox &
-  reconciliation (`outboxLanes`, `reconciliation`).
+  `webhookRevisionAdversarial`, `webhookWorkpool`,
+  `providerSecurityAdversarial`), and moderation Workpool
+  (`moderationWorkpool`).
 
 ## Harness & environment hygiene
 
@@ -102,14 +101,14 @@ bun run build             # Vite production build
   calendar dates.
 - **Flush scheduled work:** call `flushScheduledFunctions(t)` when testing
   mutations that schedule background jobs; use fake timers/injected clocks for
-  lease/backoff tests.
+  backoff/Workpool tests.
 - **Endpoint additions:** add a matching entry to `test/authMatrixContract.ts`
   and run `bun run verify:endpoints` (after codegen refreshes
   `convex/_generated/api.d.ts` for new modules).
 - **Table/service additions:** update `docs/contexts.md` and `CONTEXT_TABLES` in
   `test/contextBoundaries.test.ts`; keep queries indexed and bounded.
-- **Env additions:** update `convex/lib/config.ts` and `.env.example` together
-  (`test/envInventory.test.ts`).
+- **Env additions:** update `convex/convex.config.ts` typed env declarations and
+  `.env.example` together (`test/envInventory.test.ts`).
 - **Honest labeling:** sampled property/adversarial tests are testing, never
   proofs. If a test exposes a bug, fix the implementation and keep the
   regression test.

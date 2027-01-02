@@ -5,6 +5,7 @@ import { applyQuietHoursZoned } from "../../../shared/zonedTime";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
+import { env } from "../../_generated/server";
 import {
   getOrganizationById,
   getProfileById,
@@ -12,7 +13,6 @@ import {
   isProfileSuspendedProfile,
 } from "../../identity/service";
 import { writeAudit } from "../../lib/audit";
-import { getResendConfig } from "../../lib/config";
 import { assertEpochMs, resolveScanLimit } from "../../lib/invariants";
 import { idempotencyKey as buildSharedIdempotencyKey } from "../../lib/notifications";
 import { sanitizeProviderErrorMessage } from "../../lib/providers/errors";
@@ -80,14 +80,13 @@ export function sanitizeFailure(
   error: unknown,
   fallback = "Delivery failed",
 ): string {
-  const config = getResendConfig();
   return sanitizeProviderErrorMessage(error, {
     fallback,
     maxLength: MAX_ERROR_LENGTH,
-    extraSecrets: [config.apiKey, config.webhookSecret].filter(
-      (secret): secret is string =>
-        typeof secret === "string" && secret.length > 0,
-    ),
+    extraSecrets: [
+      env.RESEND_API_KEY?.trim(),
+      env.RESEND_WEBHOOK_SECRET?.trim(),
+    ].filter((secret): secret is string => Boolean(secret)),
   });
 }
 

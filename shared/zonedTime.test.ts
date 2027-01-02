@@ -1,3 +1,4 @@
+import { TZDate } from "@date-fns/tz";
 import { describe, expect, it } from "vitest";
 import {
   applyQuietHoursZoned,
@@ -283,15 +284,12 @@ describe("invalid timeZone fails closed and early years round-trip", () => {
     ).toThrow(RangeError);
   });
   it("wallTimeToEpoch round-trips year 50 instead of mapping to 1950", () => {
-    const w = wall(50, 6, 15, 12);
-    const expected = new Date(0);
-    expected.setUTCFullYear(50, 5, 15);
-    expected.setUTCHours(12, 0, 0, 0);
-    const result = wallTimeToEpoch(w, "UTC");
-    expect(result).toEqual({
-      epochMs: expected.getTime(),
-      resolution: "exact",
-    });
-    expect(wallPartsAt(result.epochMs, "UTC")).toEqual(w);
+    for (const timeZone of ["UTC", "America/New_York"]) {
+      const w = wall(50, 6, 15, 12);
+      const result = wallTimeToEpoch(w, timeZone);
+      expect(result.resolution).toBe("exact");
+      expect(wallPartsAt(result.epochMs, timeZone)).toEqual(w);
+      expect(new TZDate(result.epochMs, timeZone).getFullYear()).toBe(50);
+    }
   });
 });

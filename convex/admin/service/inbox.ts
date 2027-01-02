@@ -46,13 +46,14 @@ interface ScheduleWindow {
 type ProfileNameResolver = (profileId: Id<"userProfile">) => Promise<string>;
 
 function createProfileNameResolver(ctx: ReadCtx): ProfileNameResolver {
-  const profileNames = new Map<Id<"userProfile">, string>();
+  const profileNames = new Map<Id<"userProfile">, Promise<string>>();
   return async (profileId) => {
-    const cached = profileNames.get(profileId);
-    if (cached !== undefined) return cached;
-    const name = await getProfileDisplayName(ctx, profileId, "Unknown");
-    profileNames.set(profileId, name);
-    return name;
+    let pending = profileNames.get(profileId);
+    if (pending === undefined) {
+      pending = getProfileDisplayName(ctx, profileId, "Unknown");
+      profileNames.set(profileId, pending);
+    }
+    return await pending;
   };
 }
 

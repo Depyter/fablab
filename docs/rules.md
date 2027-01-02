@@ -10,9 +10,9 @@
 ## 1. Architecture rules (concrete-first, clean boundaries)
 
 1. **Concrete-first (Rule of Three); keep existing boundaries clean.** Keep
-   pure reusable math in `shared/` and FabLab-specific presets in
-   `shared/presets/fablab/`, and keep backend domains inside their existing
-   bounded contexts (`convex/identity`, `convex/events`, `convex/catalog`, …).
+   pure reusable math in `shared/` (no backend, env, or UI dependencies), and
+   keep backend domains inside their existing bounded contexts
+   (`convex/identity`, `convex/events`, `convex/catalog`, …).
    For new work, write boring, concrete code first — do **not** invent new
    generic engines, custom codecs, or speculative preset layers until **three
    real call sites** or a second real deployment prove the exact shape.
@@ -41,9 +41,10 @@
    exemption). A module may import the shared kernel, `lib/` utilities, its
    own domain, and another context only through that context's `service.ts`
    barrel — never another context's handler shim, `service/<file>` submodule,
-   or table. Cross-domain asynchronous effects go through the domain-event
-   outbox / scheduler (sole pinned transport exemption: root `http.ts →
-   notify/resend`). Enforced statically by `test/contextBoundaries.test.ts`.
+   or table. Cross-domain asynchronous effects use transactional scheduled
+   internal mutations or Workpool actions in the owning service (sole pinned
+   transport exemption: root `http.ts → notify/resend`). Enforced statically by
+   `test/contextBoundaries.test.ts`.
 7. **Schema changes are forward migrations.** Additive first (new tables,
    optional fields), backfill on the deployment, then drop. Verify index usage
    before dropping/adding indexes; every index must have a querying call site or
@@ -56,9 +57,9 @@
    moderation-clean in the same transaction, and feature modules resolve user
    uploads through `filesGateway/service` helpers rather than direct
    `storage.getUrl`. Replacement/deletion must release matching claims
-   (`releaseGatewayFileClaims*` / `releaseFileClaimsForEntity`); periodic
-   reconciliation repairs orphaned/dead claims without deleting blobs. Public
-   catalog imagery claimed by staff resolves through the same gateway helpers
+   (`releaseGatewayFileClaims*` / `releaseFileClaimsForEntity`); `fileClaims`
+   is the sole claim source of truth. Public catalog imagery claimed by staff
+   resolves through the same gateway helpers
    (`getEligibleStorageUrl` routing; production `ctx.storage` stays inside
    `filesGateway/service/**`). Upload tracking is two-phase via `uploadIntents`
    (`trackUpload` is an action: intent commit → validate/delete rejected blob →
@@ -68,8 +69,8 @@
     anywhere. Rounding is round-half-up via `mulDivRoundHalfUp` (BigInt); any
     new rounding site needs a stated policy + test.
 11. **Time:** store epoch ms. Day/week boundaries use the kernel
-    (`schedule.ts` fixed-offset or `zonedTime.ts` IANA — pick one per concern
-    and never mix within a computation; see `docs/contexts.md` for the
+    (`zonedTime.ts` over `@date-fns/tz` + `date-fns` — pick one zone per
+    concern and never mix within a computation; see `docs/contexts.md` for the
     intentional eventType vs organization zone split). No ad-hoc `Date`
     weekday/day math in handlers.
 
@@ -103,8 +104,8 @@
   `actorIsPlatformAdmin`, …) for fine-grained decisions; do not add ad-hoc role
   checks. Domain handlers must additionally check ownership/relationship from
   the actual resource. The legacy display role (`admin`/`maker`/`client`) lives
-  only in `convex/lib/displayRole.ts` for UI DTO compatibility and must never
-  gate authorization. Every client-callable endpoint exported in
+  no longer exists; DTOs and UI use the canonical org roles directly. Every
+  client-callable endpoint exported in
   `convex/_generated/api.d.ts` must have a matching entry in
   `test/authMatrixContract.ts`, enforced by `bun run verify:endpoints`
   (`scripts/verify-endpoints.mjs`). No raw component-API client exports.
@@ -124,22 +125,25 @@
   hard error when a table grows past a display cap. Reserve throwing guards
   (`convex/lib/boundedRows.ts`) strictly for internal mutations/aggregates
   where silent truncation would corrupt a ledger write or cascade. Read models
-  and endpoints return strict allowlist DTOs only (no raw documents, outbox
-  payload/snapshot, storage IDs, moderation metadata to non-staff, or cross-org
-  fields).
-- **Configuration & providers.** Read environment values through the typed
-  call-time accessors in `convex/lib/config.ts`; put external provider logic
-  behind adapters in `convex/lib/providers/` (OpenAI, Resend, timeout, and
-  error classification/sanitization). Outbound webhook callers re-validate URLs
-  with `validateWebhookUrl`, enforce `redirect: "manual"`, and pair with
-  infrastructure-level egress controls.
+  and endpoints return strict allowlist DTOs only (no raw documents, internal
+  pointers, storage IDs, moderation metadata to non-staff, or cross-org fields).
+- **Configuration & providers.** Declare runtime environment variables in
+  `convex/convex.config.ts` (`defineApp({ env })`) and read them through typed
+  `env` from `convex/_generated/server`; `convex/lib/config.ts` contains only
+  Better Auth OAuth origin validation over that typed env. Put external
+  provider logic behind adapters in `convex/lib/providers/` (OpenAI and error
+  classification/sanitization); Resend client construction lives in
+  `convex/notify/resend.ts`. Outbound webhook callers re-validate URLs with
+  `validateWebhookUrl`, enforce `redirect: "manual"` (3xx permanent failure),
+  and pair with infrastructure-level egress controls.
 - **Dev dummy data** (`convex/admin/dummyData.ts`) is gated by
   `VITE_ENV=development`, a non-prod deployment, `ENABLE_DUMMY_SEEDER=true`,
   and an owner or platform-admin caller — never relax this gate.
 - **Capacity/stock/ledger mutations** must check-and-write in the **same**
   transaction (rely on OCC; re-read the authoritative count inside the handler).
-- **Side effects** (chat messages, emails, archival) are emitted via scheduler /
-  outbox consumers, never fire-and-forget promises inside handlers. All
+- **Side effects** (chat messages, emails, archival, webhook fan-out) are
+  scheduled transactionally as internal mutations or Workpool actions in the
+  owning service, never fire-and-forget promises inside handlers. All
   `claimFiles`-style helpers must be **awaited**.
 - **Crons** must not run at minute 0 (top-of-hour ban); migrations/backfills are
   internal mutations run deliberately via CLI, then deleted after cutover.
@@ -185,8 +189,8 @@ for the full harness layout.
    vars are stripped fail-closed by `test/setupTestEnv.ts` (Vitest `setupFiles`)
    and `test/testEnv.ts`. Opt in explicitly per suite/test (`withEnv`,
    `withUnmoderatedText`, `enableUnmoderatedTextForTests`). Keep
-   `convex/lib/config.ts` env readers in sync with `.env.example`
-   (`test/envInventory.test.ts`).
+   typed env declarations in `convex/convex.config.ts` in sync with
+   `.env.example` (`test/envInventory.test.ts`).
 8. **CI gates:** before marking work done, run `bun run ci:checks`
    (`typecheck` + `verify:endpoints` + `check` + `test:once`) and
    `bun run build` (plus `bunx convex dev --once` when schema/functions
@@ -298,7 +302,8 @@ for the full harness layout.
   `switch-exhaustiveness-check` across production `convex/`, `shared/`, and
   `src/` (tests and scripts are linted by Biome).
 - **Convex ESLint & custom-wrapper checks**: all 12 `@convex-dev/*` rules are
-  enabled at `"error"` (`convex/lib/config.ts` exempt from `no-process-env`;
+  enabled at `"error"` (`convex/lib/config.ts` retains a scoped
+  `no-process-env` exemption for its config helper;
   `convex/admin/dummyData.ts` exempt from `no-collect-in-query`;
   `convex/betterAuth/schema.ts` exempt from `no-duplicate-indexes`). Because
   upstream `@convex-dev/eslint-plugin` only inspects raw `query`/`mutation`/

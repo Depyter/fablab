@@ -303,8 +303,8 @@ export default defineConfig([
     },
   },
   {
-    // Environment access is centralized in convex/lib/config.ts typed call-time
-    // accessors; all other convex modules must call those helpers instead.
+    // convex/lib/config.ts contains OAuth origin validation over typed env;
+    // other convex modules read typed env from _generated/server directly.
     files: ["convex/lib/config.ts"],
     rules: {
       "@convex-dev/no-process-env": "off",
