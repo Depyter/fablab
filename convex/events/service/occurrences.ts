@@ -364,7 +364,6 @@ function recurrenceRuleFor(
       return {
         freq: "yearly",
         ...base,
-        byMonth: undefined,
         byMonthDay: eventType.byMonthDay ?? [],
       };
   }

@@ -883,7 +883,7 @@ describe("notify tenant adversarial fixes", () => {
       },
       "Asia/Manila",
       { onGap: "shift-forward" },
-    ).epochMs;
+    );
     const quietEnd = applyQuietHoursZoned(quietAt, {
       startMinuteOfDay: 22 * 60,
       endMinuteOfDay: 7 * 60,

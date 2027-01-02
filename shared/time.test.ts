@@ -6,7 +6,7 @@ import {
   peakUsageDuring,
   type QuantifiedWindow,
 } from "./availability";
-import { type RecurrenceRule, validateRecurrenceRule } from "./zonedTime";
+import { expandRecurrenceZoned, type RecurrenceRule } from "./zonedTime";
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
 describe("shared/availability time windows", () => {
@@ -126,31 +126,27 @@ describe("shared/availability time windows", () => {
     }
   });
 });
-describe("shared/schedule validateRecurrenceRule", () => {
+describe("shared/zonedTime recurrence validation", () => {
+  const firstStartTime = Date.parse("2026-01-15T09:00:00.000Z");
+  const firstEndTime = firstStartTime + 3_600_000;
+  const expand = (rule: RecurrenceRule) =>
+    expandRecurrenceZoned({
+      rule,
+      firstStartTime,
+      firstEndTime,
+      timeZone: "UTC",
+      rangeEndExclusive: firstStartTime + 400 * 86_400_000,
+    });
+
   test("accepts valid daily, weekly, monthly, and yearly rules", () => {
     const validRules: RecurrenceRule[] = [
       { freq: "daily", interval: 1, count: 5 },
-      {
-        freq: "weekly",
-        interval: 2,
-        byWeekday: [0, 3, 6],
-        until: 0,
-        exdates: [0, 86_400_000],
-      },
-      { freq: "monthly", interval: 1, byMonthDay: [1, 15, -1] },
-      {
-        freq: "monthly",
-        interval: 1,
-        byMonthDay: [],
-        byWeekdayOrdinal: [
-          { weekday: 2, ordinal: 2 },
-          { weekday: 5, ordinal: -1 },
-        ],
-      },
-      { freq: "yearly", interval: 1, byMonth: [1, 6, 12], byMonthDay: [15] },
+      { freq: "weekly", interval: 2, byWeekday: [0, 3, 6], count: 2 },
+      { freq: "monthly", interval: 1, byMonthDay: [1, 15, -1], count: 2 },
+      { freq: "yearly", interval: 1, byMonthDay: [15], count: 1 },
     ];
     for (const rule of validRules) {
-      expect(() => validateRecurrenceRule(rule)).not.toThrow();
+      expect(() => expand(rule)).not.toThrow();
     }
   });
   test("rejects malformed recurrence rules across all fields", () => {
@@ -158,10 +154,6 @@ describe("shared/schedule validateRecurrenceRule", () => {
       freq,
       interval: 1,
       ...extra,
-    });
-    const ord = (weekday: number, ordinal: number) => ({
-      weekday,
-      ordinal,
     });
     const cases: Array<[unknown, RegExp]> = [
       [null, /must be an object/],
@@ -172,11 +164,6 @@ describe("shared/schedule validateRecurrenceRule", () => {
       [
         r("daily", { until: MAX_DATE_MS + 1 }),
         /until must be a finite safe-integer/,
-      ],
-      [r("daily", { exdates: "not-array" }), /exdates must be an array/],
-      [
-        r("daily", { exdates: [MAX_DATE_MS + 1] }),
-        /exdates must contain safe-integer/,
       ],
       [r("weekly", { byWeekday: [] }), /byWeekday must not be empty/],
       [r("weekly", { byWeekday: [7] }), /byWeekday values must be 0\.\.6/],
@@ -191,42 +178,9 @@ describe("shared/schedule validateRecurrenceRule", () => {
         /byMonthDay values must be in \[-31\.\.-1\] or \[1\.\.31\]/,
       ],
       [r("monthly", { byMonthDay: [5, 5] }), /byMonthDay has duplicates/],
-      [
-        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(7, 1)] }),
-        /byWeekdayOrdinal weekday must be 0\.\.6/,
-      ],
-      [
-        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(1, 0)] }),
-        /byWeekdayOrdinal ordinal must be in \[-5\.\.-1\] or \[1\.\.5\]/,
-      ],
-      [
-        r("monthly", { byMonthDay: [], byWeekdayOrdinal: [ord(1, 6)] }),
-        /byWeekdayOrdinal ordinal must be in \[-5\.\.-1\] or \[1\.\.5\]/,
-      ],
-      [
-        r("monthly", {
-          byMonthDay: [],
-          byWeekdayOrdinal: [ord(1, 2), ord(1, 2)],
-        }),
-        /byWeekdayOrdinal has duplicates/,
-      ],
-      [
-        r("yearly", { byMonthDay: [1], byMonth: [] }),
-        /byMonth must not be empty/,
-      ],
-      [
-        r("yearly", { byMonthDay: [1], byMonth: [13] }),
-        /byMonth values must be 1\.\.12/,
-      ],
-      [
-        r("yearly", { byMonthDay: [1], byMonth: [3, 3] }),
-        /byMonth has duplicates/,
-      ],
     ];
     for (const [rule, pattern] of cases) {
-      expect(() => validateRecurrenceRule(rule as RecurrenceRule)).toThrow(
-        pattern,
-      );
+      expect(() => expand(rule as RecurrenceRule)).toThrow(pattern);
     }
   });
 });

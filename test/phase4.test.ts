@@ -80,7 +80,7 @@ function manila(hour: number, minute: number): number {
     },
     "Asia/Manila",
     { onGap: "shift-forward" },
-  ).epochMs;
+  );
 }
 
 const conv = (

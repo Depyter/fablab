@@ -204,7 +204,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       { ...today, hour: 23, minute: 30, second: 0 },
       "Asia/Manila",
       { onGap: "shift-forward" },
-    ).epochMs;
+    );
     const expectedFireAt = applyQuietHoursZoned(quietAt, {
       startMinuteOfDay: 22 * 60,
       endMinuteOfDay: 7 * 60,

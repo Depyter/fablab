@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { validateForm } from "./forms";
 import {
   expandRecurrenceZoned,
-  getTimezoneOffsetMinutes,
   wallPartsAt,
   wallTimeToEpoch,
 } from "./zonedTime";
@@ -72,7 +71,7 @@ describe("forms review hardening", () => {
   });
 });
 describe("zonedTime review hardening", () => {
-  it("validates onGap/onAmbiguous enums and wall fields", () => {
+  it("validates onGap enum and wall fields", () => {
     const wall = {
       year: 2026,
       month: 5,
@@ -84,26 +83,19 @@ describe("zonedTime review hardening", () => {
     expect(() =>
       wallTimeToEpoch(wall, "UTC", { onGap: "bad" as never }),
     ).toThrow(/onGap/);
-    expect(() =>
-      wallTimeToEpoch(wall, "UTC", {
-        onAmbiguous: "bad" as never,
-      }),
-    ).toThrow(/onAmbiguous/);
     expect(() => wallTimeToEpoch({ ...wall, month: 13 }, "UTC")).toThrow(
       /wall month/,
     );
     expect(() =>
       wallTimeToEpoch({ ...wall, month: 2, day: 31 }, "UTC"),
     ).toThrow(/wall day/);
-    expect(() => getTimezoneOffsetMinutes(Number.NaN, "UTC")).toThrow(
-      /timestamp/,
-    );
+    expect(() => wallPartsAt(Number.NaN, "UTC")).toThrow(/timestamp/);
   });
   it("enforces shared recurrence validation in expandRecurrenceZoned", () => {
     const first = wallTimeToEpoch(
       { year: 2026, month: 5, day: 2, hour: 9, minute: 0, second: 0 },
       "America/New_York",
-    ).epochMs;
+    );
     const base = {
       firstStartTime: first,
       firstEndTime: first + H,
@@ -115,12 +107,6 @@ describe("zonedTime review hardening", () => {
         rule: { freq: "monthly", interval: 1, byMonthDay: [1, 1] },
       }),
     ).toThrow(/duplicates/);
-    expect(() =>
-      expandRecurrenceZoned({
-        ...base,
-        rule: { freq: "yearly", interval: 1, byMonth: [], byMonthDay: [1] },
-      }),
-    ).toThrow(/byMonth must not be empty/);
     expect(() =>
       expandRecurrenceZoned({
         ...base,
@@ -145,7 +131,7 @@ describe("zonedTime review hardening", () => {
     const first = wallTimeToEpoch(
       { year: 2011, month: 12, day: 28, hour: 9, minute: 0, second: 0 },
       "Pacific/Apia",
-    ).epochMs;
+    );
     const occ = expandRecurrenceZoned({
       rule: { freq: "daily", interval: 1, count: 4 },
       firstStartTime: first,

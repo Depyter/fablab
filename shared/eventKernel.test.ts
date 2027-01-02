@@ -15,15 +15,13 @@ import {
   canSubmitWithModeration,
   computeRefund,
   expandRecurrenceZoned,
-  getTimezoneOffsetMinutes,
   maxConcurrentUsage,
   quotePriceBook,
   sniffMimeType,
   validateForm,
   wallPartsAt,
   wallTimeToEpoch,
-  zonedDayKey,
-  zonedDayStart,
+  zonedDayBounds,
 } from "./index";
 
 const H = 3600_000;
@@ -39,7 +37,7 @@ const at = (dayKey: string, hour = 0) =>
     },
     "Asia/Manila",
     { onGap: "shift-forward" },
-  ).epochMs +
+  ) +
   hour * H;
 const wall = (
   year: number,
@@ -61,65 +59,30 @@ const eq = (actual: unknown, expected: unknown) =>
 const throws = (fn: () => unknown, pattern?: RegExp | string) =>
   expect(fn).toThrow(pattern);
 describe("zonedTime (IANA/DST)", () => {
-  it("Manila fixed +480; New York standard/daylight offsets", () => {
-    for (const [day, hour, zone, expected] of [
-      ["2026-01-15", 12, "Asia/Manila", 480],
-      ["2026-01-15", 12, "America/New_York", -300],
-      ["2026-07-15", 12, "America/New_York", -240],
-    ] as const) {
-      expect(getTimezoneOffsetMinutes(at(day, hour), zone)).toBe(expected);
-    }
-  });
   it("DST gap: reject by default, shift-forward on request", () => {
     const gap = wall(2026, 3, 8, 2, 30);
     throws(() => wallTimeToEpoch(gap, "America/New_York"), /Nonexistent/);
     const shifted = wallTimeToEpoch(gap, "America/New_York", {
       onGap: "shift-forward",
     });
-    expect(shifted.resolution).toBe("gap-shifted");
-    expect(shifted.epochMs).toBe(Date.parse("2026-03-08T07:30:00.000Z"));
-    expect(wallPartsAt(shifted.epochMs, "America/New_York").hour).toBe(3);
+    expect(shifted).toBe(Date.parse("2026-03-08T07:30:00.000Z"));
+    expect(wallPartsAt(shifted, "America/New_York").hour).toBe(3);
   });
-  it("DST overlap: earlier vs later differ by one hour; reject option throws", () => {
-    const overlap = wall(2026, 11, 1, 1, 30);
-    const earlier = wallTimeToEpoch(overlap, "America/New_York");
-    const later = wallTimeToEpoch(overlap, "America/New_York", {
-      onAmbiguous: "later",
-    });
-    eq(earlier, {
-      epochMs: Date.parse("2026-11-01T05:30:00.000Z"),
-      resolution: "ambiguous-earlier",
-    });
-    eq(later, {
-      epochMs: Date.parse("2026-11-01T06:30:00.000Z"),
-      resolution: "ambiguous-later",
-    });
-    expect(later.epochMs - earlier.epochMs).toBe(H);
-    throws(
-      () =>
-        wallTimeToEpoch(overlap, "America/New_York", { onAmbiguous: "reject" }),
-      /Ambiguous/,
-    );
-  });
-  it("zoned day start and key", () => {
+  it("zoned day bounds start at local midnight", () => {
     const ny = wallTimeToEpoch(wall(2026, 3, 8, 12), "America/New_York");
     expect(
       wallPartsAt(
-        zonedDayStart(ny.epochMs, "America/New_York"),
+        zonedDayBounds("America/New_York", ny).startMs,
         "America/New_York",
       ),
     ).toMatchObject({ hour: 0, minute: 0 });
-    expect(zonedDayKey(at("2026-05-02", 20), "Asia/Manila")).toBe("2026-05-02");
-    expect(zonedDayKey(at("2026-05-02", 20), "America/Los_Angeles")).toBe(
-      "2026-05-02",
-    );
   });
   it("zoned recurrence stays at 9am wall-clock across DST; zoned quiet hours", () => {
     const first = wallTimeToEpoch(wall(2026, 3, 6, 9), "America/New_York");
     const occ = expandRecurrenceZoned({
       rule: { freq: "daily", interval: 1, count: 3 },
-      firstStartTime: first.epochMs,
-      firstEndTime: first.epochMs + H,
+      firstStartTime: first,
+      firstEndTime: first + H,
       timeZone: "America/New_York",
     });
     eq(
@@ -134,7 +97,7 @@ describe("zonedTime (IANA/DST)", () => {
       secondOcc && thirdOcc && thirdOcc.startTime - secondOcc.startTime,
     ).toBe(23 * H);
     const night = wallTimeToEpoch(wall(2026, 5, 2, 23), "America/New_York");
-    const shifted = applyQuietHoursZoned(night.epochMs, {
+    const shifted = applyQuietHoursZoned(night, {
       startMinuteOfDay: 22 * 60,
       endMinuteOfDay: 7 * 60,
       timeZone: "America/New_York",
@@ -145,24 +108,10 @@ describe("zonedTime (IANA/DST)", () => {
     });
   });
   it("zoned quiet hours across DST fall-back overlap never returns a past instant", () => {
-    const secondOneTen = wallTimeToEpoch(
-      wall(2026, 11, 1, 1, 10),
-      "America/New_York",
-      {
-        onAmbiguous: "later",
-      },
-    ).epochMs;
-    const secondOneThirty = wallTimeToEpoch(
-      wall(2026, 11, 1, 1, 30),
-      "America/New_York",
-      {
-        onAmbiguous: "later",
-      },
-    ).epochMs;
+    const secondOneTen = Date.parse("2026-11-01T06:10:00.000Z");
+    const secondOneThirty = Date.parse("2026-11-01T06:30:00.000Z");
     expect(secondOneTen).toBeGreaterThan(
-      wallTimeToEpoch(wall(2026, 11, 1, 1, 30), "America/New_York", {
-        onAmbiguous: "earlier",
-      }).epochMs,
+      wallTimeToEpoch(wall(2026, 11, 1, 1, 30), "America/New_York"),
     );
     const result = applyQuietHoursZoned(secondOneTen, {
       startMinuteOfDay: 22 * 60,
@@ -176,10 +125,7 @@ describe("zonedTime (IANA/DST)", () => {
       endMinuteOfDay: 1 * 60 + 30,
       timeZone: "America/New_York",
     };
-    const base = wallTimeToEpoch(
-      wall(2026, 11, 1, 0, 42),
-      "America/New_York",
-    ).epochMs;
+    const base = wallTimeToEpoch(wall(2026, 11, 1, 0, 42), "America/New_York");
     for (let i = 0; i < 90; i++) {
       const ts = base + i * 60_000;
       const out = applyQuietHoursZoned(ts, quiet);

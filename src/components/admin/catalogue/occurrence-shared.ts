@@ -87,7 +87,7 @@ export function wallInputToEpoch(
   const wall = parseWallTimeInput(value);
   if (!wall) return null;
   try {
-    return wallTimeToEpoch(wall, timeZone).epochMs;
+    return wallTimeToEpoch(wall, timeZone);
   } catch {
     return null;
   }

@@ -1,13 +1,10 @@
-import { TZDate } from "@date-fns/tz";
 import { describe, expect, it } from "vitest";
 import {
   applyQuietHoursZoned,
   expandRecurrenceZoned,
-  getTimezoneOffsetMinutes,
   wallPartsAt,
   wallTimeToEpoch,
   zonedDayBounds,
-  zonedDayStart,
 } from "./zonedTime";
 
 const H = 3_600_000;
@@ -24,6 +21,7 @@ const wall = (
   minute = 0,
   second = 0,
 ) => ({ year, month, day, hour, minute, second });
+
 describe("zonedDayBounds", () => {
   it("Asia/Manila fixed +08:00 day boundaries", () => {
     const bounds = zonedDayBounds(
@@ -38,7 +36,6 @@ describe("zonedDayBounds", () => {
     expect(wallPartsAt(bounds.startMs, "Asia/Manila")).toEqual(
       wall(2026, 3, 15),
     );
-    expect(getTimezoneOffsetMinutes(bounds.startMs, "Asia/Manila")).toBe(480);
   });
   it("UTC day boundaries and exact-midnight boundary ownership", () => {
     const bounds = zonedDayBounds("UTC", utc("2026-03-15T12:34:56.789Z"));
@@ -88,6 +85,14 @@ describe("zonedDayBounds", () => {
       expect(zonedDayBounds("America/New_York", utc(iso))).toEqual(bounds);
     }
   });
+  it("America/Santiago 2026-09-06 midnight transition starts at 01:00 local (23-hour day)", () => {
+    const ts = utc("2026-09-06T12:00:00.000Z");
+    const bounds = zonedDayBounds("America/Santiago", ts);
+    expect(wallPartsAt(bounds.startMs, "America/Santiago")).toEqual(
+      wall(2026, 9, 6, 1),
+    );
+    expect(bounds.endMs - bounds.startMs).toBe(23 * H);
+  });
   it("rejects non-finite timestamps", () => {
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => zonedDayBounds("UTC", bad)).toThrow(
@@ -96,17 +101,15 @@ describe("zonedDayBounds", () => {
     }
   });
 });
+
 describe("wallTimeToEpoch east-zone DST (H1)", () => {
   it("Pacific/Chatham valid wall before the gap resolves exact at +12:45", () => {
     const w = wall(2026, 9, 27, 2, 30);
-    const expected = {
-      epochMs: utc("2026-09-26T13:45:00.000Z"),
-      resolution: "exact",
-    };
-    expect(wallTimeToEpoch(w, "Pacific/Chatham")).toEqual(expected);
+    const expected = utc("2026-09-26T13:45:00.000Z");
+    expect(wallTimeToEpoch(w, "Pacific/Chatham")).toBe(expected);
     expect(
       wallTimeToEpoch(w, "Pacific/Chatham", { onGap: "shift-forward" }),
-    ).toEqual(expected);
+    ).toBe(expected);
   });
   it("Pacific/Auckland gap walls shift by the gap duration, preserving minutes past gap start", () => {
     for (const [minute, iso] of [
@@ -120,51 +123,11 @@ describe("wallTimeToEpoch east-zone DST (H1)", () => {
       );
       expect(
         wallTimeToEpoch(w, "Pacific/Auckland", { onGap: "shift-forward" }),
-      ).toEqual({ epochMs: utc(iso), resolution: "gap-shifted" });
+      ).toBe(utc(iso));
     }
   });
-  it("Pacific/Auckland fall-back wall returns both folds per policy; reject throws", () => {
-    const w = wall(2026, 4, 5, 2, 30);
-    const earlier = {
-      epochMs: utc("2026-04-04T13:30:00.000Z"),
-      resolution: "ambiguous-earlier",
-    };
-    const later = {
-      epochMs: utc("2026-04-04T14:30:00.000Z"),
-      resolution: "ambiguous-later",
-    };
-    expect(wallTimeToEpoch(w, "Pacific/Auckland")).toEqual(earlier);
-    expect(
-      wallTimeToEpoch(w, "Pacific/Auckland", { onAmbiguous: "earlier" }),
-    ).toEqual(earlier);
-    expect(
-      wallTimeToEpoch(w, "Pacific/Auckland", { onAmbiguous: "later" }),
-    ).toEqual(later);
-    expect(() =>
-      wallTimeToEpoch(w, "Pacific/Auckland", { onAmbiguous: "reject" }),
-    ).toThrow(/Ambiguous/);
-  });
-  it("Pacific/Chatham fall-back wall returns both folds per policy; reject throws", () => {
-    const w = wall(2026, 4, 5, 3, 15);
-    expect(wallTimeToEpoch(w, "Pacific/Chatham")).toEqual({
-      epochMs: utc("2026-04-04T13:30:00.000Z"),
-      resolution: "ambiguous-earlier",
-    });
-    expect(
-      wallTimeToEpoch(w, "Pacific/Chatham", { onAmbiguous: "later" }),
-    ).toEqual({
-      epochMs: utc("2026-04-04T14:30:00.000Z"),
-      resolution: "ambiguous-later",
-    });
-    expect(() =>
-      wallTimeToEpoch(w, "Pacific/Chatham", { onAmbiguous: "reject" }),
-    ).toThrow(/Ambiguous/);
-  });
   it("Auckland daily recurrence across the gap shifts instead of throwing", () => {
-    const first = wallTimeToEpoch(
-      wall(2026, 9, 26, 2, 30),
-      "Pacific/Auckland",
-    ).epochMs;
+    const first = wallTimeToEpoch(wall(2026, 9, 26, 2, 30), "Pacific/Auckland");
     const occ = expandRecurrenceZoned({
       rule: { freq: "daily", interval: 1, count: 3 },
       firstStartTime: first,
@@ -187,6 +150,7 @@ describe("wallTimeToEpoch east-zone DST (H1)", () => {
     ).toBe(utc("2026-09-26T14:30:00.000Z"));
   });
 });
+
 describe("expandRecurrenceZoned fold-aware anchor (M2)", () => {
   const anchor = utc("2026-11-01T06:30:00.000Z");
   it("preserves a later-fold anchor in a daily series", () => {
@@ -212,6 +176,7 @@ describe("expandRecurrenceZoned fold-aware anchor (M2)", () => {
     expect(occ.map((o) => o.startTime)).toEqual([anchor]);
   });
 });
+
 describe("applyQuietHoursZoned validation (M5 residue)", () => {
   it("rejects startMinuteOfDay === endMinuteOfDay", () => {
     expect(() =>
@@ -230,44 +195,14 @@ describe("applyQuietHoursZoned validation (M5 residue)", () => {
     ).toThrow(/must differ/);
   });
 });
-describe("expandRecurrenceZoned exdate millisecond tolerance (L5)", () => {
-  it("excludes a .500 occurrence by its second-precision (.000) exdate", () => {
-    const first =
-      wallTimeToEpoch(wall(2026, 5, 2, 9), "America/New_York").epochMs + 500;
-    const exdateMay3 = wallTimeToEpoch(
-      wall(2026, 5, 3, 9),
-      "America/New_York",
-    ).epochMs;
-    expect(exdateMay3 % 1000).toBe(0);
-    const occ = expandRecurrenceZoned({
-      rule: { freq: "daily", interval: 1, count: 3, exdates: [exdateMay3] },
-      firstStartTime: first,
-      firstEndTime: first + H,
-      timeZone: "America/New_York",
-    });
-    expect(occ.map((o) => o.startTime)).toEqual([
-      utc("2026-05-02T13:00:00.500Z"),
-      utc("2026-05-04T13:00:00.500Z"),
-    ]);
-  });
-});
-describe("zonedDayStart on a midnight-transition spring day (L10)", () => {
-  it("America/Santiago 2026-09-06 starts at 01:00 local (23-hour day)", () => {
-    const ts = utc("2026-09-06T12:00:00.000Z");
-    const start = zonedDayStart(ts, "America/Santiago");
-    expect(wallPartsAt(start, "America/Santiago")).toEqual(wall(2026, 9, 6, 1));
-    const bounds = zonedDayBounds("America/Santiago", ts);
-    expect(bounds.startMs).toBe(start);
-    expect(bounds.endMs - bounds.startMs).toBe(23 * H);
-  });
-});
-describe("invalid timeZone fails closed and early years round-trip", () => {
+
+describe("invalid timeZone fails closed", () => {
   const invalid = "Invalid/Zone";
   it("wallPartsAt throws RangeError on an invalid timeZone", () => {
     expect(() => wallPartsAt(0, invalid)).toThrow(RangeError);
   });
-  it("getTimezoneOffsetMinutes throws RangeError on an invalid timeZone", () => {
-    expect(() => getTimezoneOffsetMinutes(0, invalid)).toThrow(RangeError);
+  it("zonedDayBounds throws RangeError on an invalid timeZone", () => {
+    expect(() => zonedDayBounds(invalid, 0)).toThrow(RangeError);
   });
   it("wallTimeToEpoch throws RangeError on an invalid timeZone", () => {
     expect(() => wallTimeToEpoch(wall(2026, 1, 1, 12), invalid)).toThrow(
@@ -282,14 +217,5 @@ describe("invalid timeZone fails closed and early years round-trip", () => {
         timeZone: invalid,
       }),
     ).toThrow(RangeError);
-  });
-  it("wallTimeToEpoch round-trips year 50 instead of mapping to 1950", () => {
-    for (const timeZone of ["UTC", "America/New_York"]) {
-      const w = wall(50, 6, 15, 12);
-      const result = wallTimeToEpoch(w, timeZone);
-      expect(result.resolution).toBe("exact");
-      expect(wallPartsAt(result.epochMs, timeZone)).toEqual(w);
-      expect(new TZDate(result.epochMs, timeZone).getFullYear()).toBe(50);
-    }
   });
 });

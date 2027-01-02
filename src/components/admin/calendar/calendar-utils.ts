@@ -1,12 +1,11 @@
 // Pure admin-calendar helpers: zone-aware day/week math, formatting, and
 // timeline lane placement. Without a `timeZone` they fall back to browser-local.
+import { TZDate } from "@date-fns/tz";
+import { addDays } from "date-fns/addDays";
+import { format } from "date-fns/format";
+import { startOfDay } from "date-fns/startOfDay";
 import { cachedFormatter } from "@/components/admin/shared/format";
-import {
-  wallPartsAt,
-  wallTimeToEpoch,
-  zonedDayBounds,
-  zonedDayKey,
-} from "../../../../shared/zonedTime";
+import { wallPartsAt, zonedDayBounds } from "../../../../shared/zonedTime";
 
 export interface CalendarItemLike {
   _id: string;
@@ -40,13 +39,6 @@ const DAY_MS = 86_400_000;
 const MINUTES_PER_DAY = 1440;
 const pad2 = (value: number) => String(value).padStart(2, "0");
 
-function utcPseudoDate(year: number, month: number, day: number): Date {
-  const date = new Date(0);
-  date.setUTCHours(0, 0, 0, 0);
-  date.setUTCFullYear(year, month - 1, day);
-  return date;
-}
-
 function localWeekStart(anchor: Date): Date {
   const mondayIndex = (anchor.getDay() + 6) % 7;
   return new Date(
@@ -57,9 +49,8 @@ function localWeekStart(anchor: Date): Date {
 }
 
 function zonedMondayIndex(anchor: Date, timeZone: string): number {
-  const wall = wallPartsAt(anchor.getTime(), timeZone);
-  const wallDate = utcPseudoDate(wall.year, wall.month, wall.day);
-  return (wallDate.getUTCDay() + 6) % 7;
+  const date = new TZDate(anchor.getTime(), timeZone);
+  return (date.getDay() + 6) % 7;
 }
 
 /** Monday-start epoch window containing `anchor` (zone midnights when zoned). */
@@ -96,21 +87,9 @@ export function addCalendarDays(
     next.setDate(next.getDate() + days);
     return next;
   }
-  const wall = wallPartsAt(date.getTime(), timeZone);
-  const targetDate = utcPseudoDate(wall.year, wall.month, wall.day + days);
-  const target = wallTimeToEpoch(
-    {
-      year: targetDate.getUTCFullYear(),
-      month: targetDate.getUTCMonth() + 1,
-      day: targetDate.getUTCDate(),
-      hour: 0,
-      minute: 0,
-      second: 0,
-    },
-    timeZone,
-    { onGap: "shift-forward", onAmbiguous: "earlier" },
+  return new Date(
+    startOfDay(addDays(new TZDate(date.getTime(), timeZone), days)).getTime(),
   );
-  return new Date(target.epochMs);
 }
 
 /** The seven Monday-start days of the week containing `anchor`. */
@@ -139,7 +118,8 @@ export function calendarWeekDays(anchor: Date, timeZone?: string): Date[] {
 
 /** Calendar-day key, e.g. "2026-12-21" (zone-aware when `timeZone` is given). */
 export function dayKey(date: Date, timeZone?: string): string {
-  if (timeZone) return zonedDayKey(date.getTime(), timeZone);
+  if (timeZone)
+    return format(new TZDate(date.getTime(), timeZone), "yyyy-MM-dd");
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }
 
