@@ -25,7 +25,7 @@ import {
   enqueueTargetModeration,
   MODERATION_LIMITS,
   sameTextList,
-} from "../content/service";
+} from "../content/helpers";
 import {
   getEventTypeById,
   hasEventTypesReferencingPriceBook,

@@ -11,7 +11,7 @@ import {
   loadModerationTargetState,
   MODERATION_TARGET_TYPES,
   type ModerationTargetType,
-} from "../convex/content/service/moderationTargets";
+} from "../convex/content/helpers";
 import {
   createOrg,
   type InsertModerationTaskArgs,
@@ -237,7 +237,7 @@ describe("adversarial: retry ignores corrupt preferred-task pointers", () => {
       const ctx = await setupUsers();
       const org = await createOrg(ctx, "Retry Pointer Org");
       const retry = (targetId: Id<"catalogResources">) =>
-        ctx.tMaker.mutation(api.content.moderationQueue.retryTargetModeration, {
+        ctx.tMaker.mutation(api.content.mutations.retryTargetModeration, {
           organizationId: org,
           targetType: "catalogResource",
           targetId,

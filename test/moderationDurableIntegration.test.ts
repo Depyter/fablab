@@ -37,7 +37,7 @@ function requireRow<T>(row: T | null | undefined, label: string): T {
 }
 
 const getTask = (ctx: Ctx, taskId: Id<"moderationTasks">) =>
-  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
+  ctx.t.query(internal.content.queries.getModerationTask, { taskId });
 
 const getMsg = (ctx: Ctx, id: Id<"commsMessages">) =>
   ctx.t.run((c) => c.db.get("commsMessages", id));
@@ -215,10 +215,10 @@ describe("durable moderation integration: production chat send path", () => {
       });
 
       await new Promise((resolve) => setTimeout(resolve, 5));
-      await ctx.t.mutation(
-        internal.content.moderationQueue.purgeModerationTasks,
-        { maxAgeMs: 0, limit: 100 },
-      );
+      await ctx.t.mutation(internal.content.mutations.purgeModerationTasks, {
+        maxAgeMs: 0,
+        limit: 100,
+      });
       expect(await getTask(ctx, task._id)).toBeNull();
       expect(
         (await getMsg(ctx, sent.messageId))?.moderationTaskId,
@@ -462,10 +462,10 @@ describe("durable moderation integration: production file upload path", () => {
       ).toBe(true);
 
       await new Promise((resolve) => setTimeout(resolve, 5));
-      await ctx.t.mutation(
-        internal.content.moderationQueue.purgeModerationTasks,
-        { maxAgeMs: 0, limit: 100 },
-      );
+      await ctx.t.mutation(internal.content.mutations.purgeModerationTasks, {
+        maxAgeMs: 0,
+        limit: 100,
+      });
       expect(await getTask(ctx, task._id)).toBeNull();
       expect((await getFile(ctx.t, fileId))?.moderationTaskId).toBeUndefined();
     });

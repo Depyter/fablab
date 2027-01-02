@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { normalizeModerationTexts } from "../convex/content/moderationQueue";
-import { loadModerationTargetState } from "../convex/content/service/moderationTargets";
+import {
+  loadModerationTargetState,
+  normalizeModerationTexts,
+} from "../convex/content/helpers";
 import { moderateInputs } from "../convex/lib/providers/openai";
 import {
   auditActions,
@@ -212,13 +214,13 @@ const getMat = (a: TestActor, org: OrgId, id: MatId) =>
 const listMat = (a: TestActor, org: OrgId) =>
   a.query(api.catalog.queries.listMaterials, { organizationId: org });
 const retryMod = (a: TestActor, org: OrgId, type: TargetType, id: string) =>
-  a.mutation(api.content.moderationQueue.retryTargetModeration, {
+  a.mutation(api.content.mutations.retryTargetModeration, {
     organizationId: org,
     targetType: type,
     targetId: id,
   });
 const getTask = (ctx: TestSetup, id: TaskId) =>
-  ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+  ctx.t.query(internal.content.queries.getModerationTask, {
     taskId: id,
   });
 const patchDue = (ctx: TestSetup, id: TaskId) =>
@@ -238,7 +240,7 @@ const runTask = async (ctx: TestSetup, id: TaskId) => {
     bypassed?: boolean;
     mimeType?: string;
   };
-  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+  await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
     workId: "test-work" as never,
     context: { taskId: id },
     result: { kind: "success", returnValue: attempt.returnValue },
@@ -309,7 +311,7 @@ const applyTaskResult = async (
     target.exists &&
     target.moderationTaskId === taskId &&
     target.moderationStatus === "pending";
-  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+  await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
     workId: "test-work" as never,
     context: { taskId },
     result: {
@@ -322,7 +324,7 @@ const applyTaskResult = async (
 const applyClean = async (ctx: TestSetup, taskId: TaskId) =>
   expect(await applyTaskResult(ctx, taskId, false)).toEqual({ applied: true });
 async function recordFailure(ctx: TestSetup, taskId: TaskId, error: string) {
-  await ctx.t.mutation(internal.content.moderationQueue.onModerationComplete, {
+  await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
     workId: "test-work" as never,
     context: { taskId },
     result: { kind: "failed", error },
@@ -1129,10 +1131,10 @@ describe("Phase 7 queued server-side text moderation", () => {
       }
       vi.advanceTimersByTime(5);
       expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.purgeModerationTasks,
-          { maxAgeMs: 0, limit: 100 },
-        ),
+        await ctx.t.mutation(internal.content.mutations.purgeModerationTasks, {
+          maxAgeMs: 0,
+          limit: 100,
+        }),
       ).toEqual({ deleted: 4 });
       const remaining = await ctx.t.run((c) =>
         c.db.query("moderationTasks").collect(),
@@ -1140,10 +1142,10 @@ describe("Phase 7 queued server-side text moderation", () => {
       expect(remaining).toHaveLength(1);
       expect(remaining[0]?.status).toBe("pending");
       expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.purgeModerationTasks,
-          { maxAgeMs: 60_000, limit: 100 },
-        ),
+        await ctx.t.mutation(internal.content.mutations.purgeModerationTasks, {
+          maxAgeMs: 60_000,
+          limit: 100,
+        }),
       ).toEqual({ deleted: 0 });
     });
   });
@@ -1829,10 +1831,10 @@ describe("Phase 7 queued server-side text moderation", () => {
 
       vi.advanceTimersByTime(5);
       expect(
-        await ctx.t.mutation(
-          internal.content.moderationQueue.purgeModerationTasks,
-          { maxAgeMs: 0, limit: 100 },
-        ),
+        await ctx.t.mutation(internal.content.mutations.purgeModerationTasks, {
+          maxAgeMs: 0,
+          limit: 100,
+        }),
       ).toEqual({ deleted: 1 });
       expect(
         (

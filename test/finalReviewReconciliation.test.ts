@@ -187,7 +187,7 @@ describe("final review reconciliation regressions", () => {
       schedule: { type: "daily", hourUTC: 3, minuteUTC: 5 },
     });
     expect(jobs["purge expired moderation tasks"]).toMatchObject({
-      name: "content/moderationQueue:purgeModerationTasks",
+      name: "content/mutations:purgeModerationTasks",
       args: [{ maxAgeMs: 30 * 24 * 60 * 60 * 1000, limit: 200 }],
       schedule: { type: "daily", hourUTC: 4, minuteUTC: 15 },
     });

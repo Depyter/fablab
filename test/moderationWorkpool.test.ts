@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
-import { moderationWorkpool } from "../convex/content/service/moderationWorkpool";
+import { moderationWorkpool } from "../convex/content/helpers";
 import { createOrg, moderationResponse } from "./fixtures";
 import { setupUsers } from "./helper";
 import { withEnv } from "./testEnv";

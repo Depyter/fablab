@@ -2,12 +2,12 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { sanitizeModerationErrorMessage } from "../convex/content/service/moderation";
 import {
   enqueueFileModerationTask,
   enqueueTargetModeration,
   retryTargetModeration,
-} from "../convex/content/service/moderationQueue";
+  sanitizeModerationErrorMessage,
+} from "../convex/content/helpers";
 import { writeAudit } from "../convex/lib/audit";
 import { sanitizeProviderErrorMessage } from "../convex/lib/providers/errors";
 import { zonedDayBounds } from "../shared/zonedTime";
@@ -132,7 +132,7 @@ const addLineBooking = (
   );
 
 const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
-  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
+  ctx.t.query(internal.content.queries.getModerationTask, { taskId });
 
 describe("final review: admin inbox today schedule bounds", () => {
   test("includes a booking line overlapping today that started more than 24h earlier", async () => {

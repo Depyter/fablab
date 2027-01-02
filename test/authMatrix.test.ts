@@ -779,7 +779,7 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectArr,
   },
   {
-    ref: "api.content.moderationQueue.retryTargetModeration",
+    ref: "api.content.mutations.retryTargetModeration",
     access: "staff",
     call: async (a, fx) => {
       await fx.ctx.t.run((c) =>
@@ -789,7 +789,7 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
           moderationTaskId: undefined,
         }),
       );
-      return a.mutation(api.content.moderationQueue.retryTargetModeration, {
+      return a.mutation(api.content.mutations.retryTargetModeration, {
         ...orgArg(fx),
         targetType: "eventType",
         targetId: fx.privateEventTypeId,

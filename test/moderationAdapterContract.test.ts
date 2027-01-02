@@ -2,10 +2,10 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { MutationCtx } from "../convex/_generated/server";
 import {
+  applyModerationTargetState,
   isModerationStaff,
   MODERATION_LIMITS,
-} from "../convex/content/service/moderation";
-import { applyModerationTargetState } from "../convex/content/service/moderationTargets";
+} from "../convex/content/helpers";
 import { createOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

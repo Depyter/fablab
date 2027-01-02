@@ -363,10 +363,9 @@ describe("comms-review chat moderation fail-closed", () => {
           await runModerationTask(ctx, task._id);
           expect((await getMsg(badId))?.moderationStatus).toBe("failed");
           expect(
-            await ctx.t.query(
-              internal.content.moderationQueue.getModerationTask,
-              { taskId: task._id },
-            ),
+            await ctx.t.query(internal.content.queries.getModerationTask, {
+              taskId: task._id,
+            }),
           ).toMatchObject({ status: "failed", attempts: 1, texts: [] });
         }
       },

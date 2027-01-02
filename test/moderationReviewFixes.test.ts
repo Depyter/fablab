@@ -6,7 +6,7 @@ import {
   applyModerationTargetState,
   loadModerationTargetState,
   type ModerationTargetType,
-} from "../convex/content/service/moderationTargets";
+} from "../convex/content/helpers";
 import { applyFileModeration } from "../convex/filesGateway/service";
 import {
   assertFileModerationTransition,
@@ -44,7 +44,7 @@ const MOD_ENV = {
 } as const;
 
 const getTask = (ctx: TestSetup, taskId: Id<"moderationTasks">) =>
-  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
+  ctx.t.query(internal.content.queries.getModerationTask, { taskId });
 const getRes = (ctx: TestSetup, id: Id<"catalogResources">) =>
   ctx.t.run((c) => c.db.get("catalogResources", id));
 
@@ -368,14 +368,11 @@ describe("moderation review fixes: fail-closed completion", () => {
           entry.orgName,
           `${entry.orgName} text`,
         );
-      await ctx.t.mutation(
-        internal.content.moderationQueue.onModerationComplete,
-        {
-          workId: "test-work" as never,
-          context: { taskId },
-          result: entry.result,
-        },
-      );
+      await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
+        workId: "test-work" as never,
+        context: { taskId },
+        result: entry.result,
+      });
       expect(await getTask(ctx, taskId)).toMatchObject({
         status: "failed",
         lastError: entry.expectedError,
@@ -406,17 +403,14 @@ describe("moderation review fixes: stale worker isolation", () => {
         moderationStatus: "flagged",
       }),
     );
-    await ctx.t.mutation(
-      internal.content.moderationQueue.onModerationComplete,
-      {
-        workId: "test-work" as never,
-        context: { taskId },
-        result: {
-          kind: "success",
-          returnValue: { kind: "verdict", flagged: false, categories: "" },
-        },
+    await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
+      workId: "test-work" as never,
+      context: { taskId },
+      result: {
+        kind: "success",
+        returnValue: { kind: "verdict", flagged: false, categories: "" },
       },
-    );
+    });
     const task = await getTask(ctx, taskId);
     expect(task).toMatchObject({ status: "superseded", texts: [] });
     expect(task?.lastError).toBeUndefined();
@@ -444,26 +438,23 @@ describe("moderation review fixes: stale worker isolation", () => {
       });
       openaiMock.create.mockClear();
       await expect(
-        ctx.t.action(internal.content.moderationQueue.runModerationAction, {
+        ctx.t.action(internal.content.actions.runModerationAction, {
           taskId,
         }),
       ).resolves.toEqual({ kind: "stale" });
       expect(openaiMock.create).not.toHaveBeenCalled();
-      await ctx.t.mutation(
-        internal.content.moderationQueue.onModerationComplete,
-        {
-          workId: "test-work" as never,
-          context: { taskId },
-          result: {
-            kind: "success",
-            returnValue: {
-              kind: "verdict",
-              flagged: true,
-              categories: "hate",
-            },
+      await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
+        workId: "test-work" as never,
+        context: { taskId },
+        result: {
+          kind: "success",
+          returnValue: {
+            kind: "verdict",
+            flagged: true,
+            categories: "hate",
           },
         },
-      );
+      });
       expect(await getRes(ctx, resourceId)).toMatchObject({
         moderationStatus: "clean",
       });

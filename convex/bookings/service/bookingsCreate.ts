@@ -23,7 +23,7 @@ import {
   enqueueTargetModeration,
   MODERATION_LIMITS,
   normalizeBoundedText,
-} from "../../content/service";
+} from "../../content/helpers";
 import {
   createRegistrationRecord,
   getEventTypeById,

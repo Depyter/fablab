@@ -6,7 +6,7 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { ActionCtx, MutationCtx, QueryCtx } from "../../_generated/server";
 import { env } from "../../_generated/server";
 import { ALLOWED_MIME_TYPES, MAX_FILE_SIZE_BYTES } from "../../constants";
-import { enqueueFileModerationTask } from "../../content/service";
+import { enqueueFileModerationTask } from "../../content/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc } from "../../lib/invariants";

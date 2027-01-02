@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { MAX_FILE_SIZE_BYTES } from "../convex/constants";
-import { enqueueFileModerationTask } from "../convex/content/service";
+import { enqueueFileModerationTask } from "../convex/content/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaims,
@@ -587,10 +587,9 @@ describe("files gateway moderation action", () => {
           moderationStatus: "pending",
         });
         expect(
-          await ctx.t.query(
-            internal.content.moderationQueue.getModerationTask,
-            { taskId },
-          ),
+          await ctx.t.query(internal.content.queries.getModerationTask, {
+            taskId,
+          }),
         ).toMatchObject({ status: "pending", attempts: 0 });
       }
       await runModerationTask(ctx, taskId);

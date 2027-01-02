@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { Doc } from "../convex/_generated/dataModel";
 import { createAuthOptions } from "../convex/auth";
-import type { ModerationTargetType as QueueModerationTargetType } from "../convex/content/moderationQueue";
+import type { ModerationTargetType as QueueModerationTargetType } from "../convex/content/helpers";
 import schema from "../convex/schema";
 import { withEnv } from "./testEnv";
 

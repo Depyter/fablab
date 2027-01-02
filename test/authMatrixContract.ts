@@ -754,8 +754,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "org.read plus conversation access (participant or staff tier).",
   ],
   [
-    "api.content.moderationQueue.retryTargetModeration",
-    "content.moderationQueue",
+    "api.content.mutations.retryTargetModeration",
+    "content.mutations",
     "retryTargetModeration",
     "authzMutation",
     "staff",

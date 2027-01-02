@@ -16,7 +16,7 @@ crons.daily(
 crons.daily(
   "purge expired moderation tasks",
   { hourUTC: 4, minuteUTC: 15 },
-  internal.content.moderationQueue.purgeModerationTasks,
+  internal.content.mutations.purgeModerationTasks,
   { maxAgeMs: MODERATION_RETENTION_MS, limit: 200 },
 );
 

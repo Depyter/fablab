@@ -7,7 +7,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { env } from "../_generated/server";
 import { removeOrgMemberCommsAccess } from "../comms/helpers";
-import { normalizeBoundedText } from "../content/service";
+import { normalizeBoundedText } from "../content/helpers";
 import {
   claimGatewayFileIds,
   getFileRecordById,

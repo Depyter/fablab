@@ -7,7 +7,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { env } from "../_generated/server";
 import { getBookingById } from "../bookings/service";
-import { enqueueTargetModeration, isModerationStaff } from "../content/service";
+import { enqueueTargetModeration, isModerationStaff } from "../content/helpers";
 import {
   claimGatewayFileIds,
   resolveFileRef,

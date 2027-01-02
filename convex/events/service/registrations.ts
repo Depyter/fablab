@@ -8,7 +8,7 @@ import {
   getBookingById,
   listBookingDocsByOccurrence,
 } from "../../bookings/service";
-import { MODERATION_LIMITS, normalizeBoundedText } from "../../content/service";
+import { MODERATION_LIMITS, normalizeBoundedText } from "../../content/helpers";
 import {
   getMembership,
   getProfileById,

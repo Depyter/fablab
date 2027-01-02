@@ -52,7 +52,7 @@ const retry = (ctx: Ctx, org: OrgId, fileId: FileId) =>
     fileId,
   });
 const task = (ctx: Ctx, taskId: TaskId) =>
-  ctx.t.query(internal.content.moderationQueue.getModerationTask, { taskId });
+  ctx.t.query(internal.content.queries.getModerationTask, { taskId });
 const fileRow = (ctx: Ctx, fileId: FileId) => getFile(ctx.t, fileId);
 const expectFile = async (
   ctx: Ctx,

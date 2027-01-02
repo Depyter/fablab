@@ -14,7 +14,7 @@ import {
   MODERATION_LIMITS,
   normalizeBoundedText,
   sameTextList,
-} from "../../content/service";
+} from "../../content/helpers";
 import { getEventTypeById } from "../../events/service";
 import {
   claimGatewayFileIds,

@@ -6,7 +6,7 @@ import workpoolComponent from "@convex-dev/workpool/test";
 import { convexTest } from "convex-test";
 import { components } from "../convex/_generated/api";
 import betterAuthSchema from "../convex/betterAuth/schema";
-import { moderationWorkpool } from "../convex/content/service/moderationWorkpool";
+import { moderationWorkpool } from "../convex/content/helpers";
 import schema from "../convex/schema";
 import { webhookWorkpool } from "../convex/webhooks/helpers";
 import { installDeterministicTestEnvDefaults } from "./testEnv";

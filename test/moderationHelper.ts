@@ -31,28 +31,22 @@ export async function runModerationTask(
 > {
   try {
     const returnValue = await ctx.t.action(
-      internal.content.moderationQueue.runModerationAction,
+      internal.content.actions.runModerationAction,
       { taskId },
     );
-    await ctx.t.mutation(
-      internal.content.moderationQueue.onModerationComplete,
-      {
-        workId: "test-work" as never,
-        context: { taskId },
-        result: { kind: "success", returnValue },
-      },
-    );
+    await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
+      workId: "test-work" as never,
+      context: { taskId },
+      result: { kind: "success", returnValue },
+    });
     return { kind: "success", returnValue };
   } catch (error) {
     const message = failureMessage(error);
-    await ctx.t.mutation(
-      internal.content.moderationQueue.onModerationComplete,
-      {
-        workId: "test-work" as never,
-        context: { taskId },
-        result: { kind: "failed", error: message },
-      },
-    );
+    await ctx.t.mutation(internal.content.mutations.onModerationComplete, {
+      workId: "test-work" as never,
+      context: { taskId },
+      result: { kind: "failed", error: message },
+    });
     return { kind: "failed", error: message, errorObject: error };
   }
 }
@@ -64,7 +58,7 @@ export async function runModerationAttempt(
 ) {
   try {
     const returnValue = await ctx.t.action(
-      internal.content.moderationQueue.runModerationAction,
+      internal.content.actions.runModerationAction,
       { taskId },
     );
     return { kind: "success" as const, returnValue };

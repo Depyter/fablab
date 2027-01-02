@@ -2,15 +2,13 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
-  enqueueTargetModeration,
-  gatherTargetTexts,
-} from "../convex/content/service/moderationQueue";
-import {
   applyModerationTargetState,
   clearModerationTargetTaskReference,
+  enqueueTargetModeration,
+  gatherTargetTexts,
   loadModerationTargetState,
   MODERATION_TARGET_TYPES,
-} from "../convex/content/service/moderationTargets";
+} from "../convex/content/helpers";
 import {
   isFileEligible,
   moderationBypassEnabled,
@@ -205,7 +203,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       );
       if (!taskId) throw new Error("expected moderation task");
       expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+        await ctx.t.query(internal.content.queries.getModerationTask, {
           taskId,
         }),
       ).toMatchObject({
@@ -262,10 +260,9 @@ describe("moderation unification: commsMessage generic queue integration", () =>
           error: "OpenAI moderation request failed with status 503",
         });
         expect(
-          await ctx.t.query(
-            internal.content.moderationQueue.getModerationTask,
-            { taskId: retryTaskId },
-          ),
+          await ctx.t.query(internal.content.queries.getModerationTask, {
+            taskId: retryTaskId,
+          }),
         ).toMatchObject({
           status: "pending",
           attempts: 0,
@@ -287,7 +284,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       });
 
       const retried = await ctx.tMaker.mutation(
-        api.content.moderationQueue.retryTargetModeration,
+        api.content.mutations.retryTargetModeration,
         { organizationId, targetType: "commsMessage", targetId: retryMsgId },
       );
       expect(retried.taskId).toBeTruthy();
@@ -295,12 +292,12 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       if (!retried.taskId) throw new Error("expected retried task");
       const freshTaskId = retried.taskId;
       expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+        await ctx.t.query(internal.content.queries.getModerationTask, {
           taskId: retryTaskId,
         }),
       ).toMatchObject({ status: "superseded", texts: [] });
       expect(
-        await ctx.t.query(internal.content.moderationQueue.getModerationTask, {
+        await ctx.t.query(internal.content.queries.getModerationTask, {
           taskId: freshTaskId,
         }),
       ).toMatchObject({
@@ -396,10 +393,11 @@ describe("moderation unification: fileRecord fail-closed target and shared pipel
           /do not support generic text moderation/,
         );
         await expect(
-          ctx.tMaker.mutation(
-            api.content.moderationQueue.retryTargetModeration,
-            { organizationId, targetType: "fileRecord", targetId: fileId },
-          ),
+          ctx.tMaker.mutation(api.content.mutations.retryTargetModeration, {
+            organizationId,
+            targetType: "fileRecord",
+            targetId: fileId,
+          }),
         ).rejects.toThrow(/do not support generic text moderation/);
       });
       expect(

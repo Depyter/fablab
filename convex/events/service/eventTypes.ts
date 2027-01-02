@@ -16,7 +16,7 @@ import {
   normalizeBoundedText,
   sameTextList,
   stripModerationMetadata,
-} from "../../content/service";
+} from "../../content/helpers";
 import {
   claimGatewayFileIds,
   resolveFileRefsForStorageIds,
