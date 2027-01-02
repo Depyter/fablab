@@ -102,12 +102,15 @@ coverage is enforced by `bun run verify:endpoints`
 (`scripts/verify-endpoints.mjs`): its lean TypeScript guard compares every
 client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts`
 against exported `authzQuery`/`authzMutation`/`authzAction`/`publicQuery`
-wrappers in source, and verifies `test/authMatrixContract.ts` plus the public
-endpoint allowlist. Source-level Convex best practices (validators, args
-object syntax, query purity, indexed/bounded reads, schema cycles) are enforced
-by `@convex-dev/eslint-plugin` in `eslint.config.mjs`;
-`test/authMatrix.test.ts` exercises runtime authorization tiers and actor
-states.
+wrappers in source, enforces the single `{ args, handler }` object shape with
+an explicit `args` validator, rejects direct `Math.random()` calls in all
+wrapper handlers and `Date.now()` in `authzQuery`/`publicQuery` handlers,
+verifies every `test/authMatrixContract.ts` ref exists in source and every
+public endpoint module has at least one runtime-matrix contract entry, and
+checks `PUBLIC_ENDPOINT_ALLOWLIST` parity. Standard Convex registrar rules
+(validators, indexed/bounded reads, schema cycles) stay in
+`@convex-dev/eslint-plugin`; `test/authMatrix.test.ts` exercises runtime
+authorization tiers and actor states.
 
 ## Zone sources (intentional split)
 
@@ -309,20 +312,21 @@ do not already cover:
   `.withSearchIndex(` with a literal index name defined on that queried table;
   every schema `(table, index)` pair is used on its own table by production
   source (table-qualified dead-index check; 3 pinned exemptions above).
-  Unindexed iteration is rejected and query-builder dataflow tracking proves
-  `.take()` bounds across aliases/variables; `.collect()` is enforced by
-  `@convex-dev/no-collect-in-query`.
+  Unindexed iteration is rejected, query-builder dataflow tracking proves
+  `.take()` bounds across aliases/variables, and `.collect()` is rejected on
+  both `ctx.db` and `convex-helpers` `stream(...)` query chains (the ESLint
+  plugin only recognizes `convex/server`'s `OrderedQuery`, not streams).
 - No helper module imports or re-exports runtime `convex/lib/authz.ts` symbols
   outside the small allowlist of pure Actor/policy helpers.
 - Production contains no retired legacy moderation visibility helpers.
 - Adversarial self-check fixtures cover authz-helper leaks, unindexed
-  iteration, huge takes, dynamic index arguments, table/index mismatches,
-  relationship-helper ownership violations, and `getManyFrom` usage.
+  iteration, `.collect()` on db/stream chains, huge takes, dynamic index
+  arguments, table/index mismatches, relationship-helper ownership violations,
+  and `getManyFrom` usage.
 
-Storage isolation (`ctx.storage` stays inside `convex/filesGateway/**`),
-`process.env` centralization, source syntax, and bounded-query `.collect()`
-rules are enforced by Biome GritQL plugins and `@convex-dev/eslint-plugin`, so
-the AST guard does not duplicate them.
+Storage isolation (`ctx.storage` stays inside `convex/filesGateway/**`) and
+`process.env` centralization are enforced by Biome GritQL plugins and ESLint;
+source syntax stays in the lint plugins.
 
 The only remaining architecture exemptions are the import/table-access ones
 already listed above: the dev-only `convex/admin/dummyData.ts` seeder (table
@@ -357,9 +361,10 @@ copied as a pattern for feature code.
    no direct db access.
 5. **Add tests** for helper unit/invariants and endpoint authorization/
    validation paths, run `bunx vitest run test/contextBoundaries.test.ts` plus
-   affected suites, `bunx tsc --noEmit`, and `bun run check`. If a new client
-   endpoint is exported, refresh generated API types, add it to
-   `test/authMatrixContract.ts` and `PUBLIC_ENDPOINT_ALLOWLIST` when public,
-   and run `bun run verify:endpoints`; keep `docs/testing.md` aligned when
-   adding new test categories. New env vars must be added to `convex/convex.config.ts`,
+   affected suites, `bunx tsc --noEmit`, and `bun run check`. If a new public
+   endpoint module is exported, refresh generated API types, add at least one
+   entry to `test/authMatrixContract.ts` and runtime coverage in
+   `test/authMatrix.test.ts`, add `PUBLIC_ENDPOINT_ALLOWLIST` when public, and
+   run `bun run verify:endpoints`; keep `docs/testing.md` aligned when adding
+   new test categories. New env vars must be added to `convex/convex.config.ts`,
    `.env.example`, and `test/envInventory.test.ts` expectations.

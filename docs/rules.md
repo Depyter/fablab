@@ -107,9 +107,15 @@
   no longer exists; DTOs and UI use the canonical org roles directly. Every
   client-callable endpoint exported in
   `convex/_generated/api.d.ts` must come from an exported `authzQuery` /
-  `authzMutation` / `authzAction` / `publicQuery` wrapper and have a matching
-  invariant entry (tier, platform-admin bypass, runtime coverage) in
-  `test/authMatrixContract.ts`; public endpoints must also be on
+  `authzMutation` / `authzAction` / `publicQuery` wrapper using the single
+  `{ args, handler }` object shape with an explicit `args` validator. Direct
+  `Math.random()` calls are rejected in all wrapper handlers, and direct
+  `Date.now()` calls are rejected in `authzQuery`/`publicQuery` handlers.
+  `test/authMatrixContract.ts` is the lean curated runtime-matrix contract
+  (tier + platform-admin bypass for endpoints exercised in
+  `test/authMatrix.test.ts`); `bun run verify:endpoints` verifies every
+  contract ref exists in source and every public endpoint module has at least
+  one runtime-matrix contract entry. Public endpoints must also be on
   `PUBLIC_ENDPOINT_ALLOWLIST`. Enforced by `bun run verify:endpoints`
   (`scripts/verify-endpoints.mjs`). No raw component-API client exports.
   Better Auth is authentication only: never register Better Auth's admin plugin
@@ -174,8 +180,9 @@ for the full harness layout.
    `transactionLimits: true`): cover happy paths, auth failures
    (anon/other-user/suspended/non-member/cross-org), guard rejections
    (last-owner, insufficient stock, capacity), bounded pagination & truncation
-   envelopes, and audit rows where applicable. Keep `test/authMatrixContract.ts`
-   in sync with every new client-callable endpoint and extend
+   envelopes, and audit rows where applicable. Keep
+   `test/authMatrixContract.ts` in sync with runtime-matrix endpoints and add
+   at least one entry for every new public endpoint module; extend
    `test/authMatrix.test.ts` when adding new authorization tiers or patterns.
    Run `bun run verify:endpoints` after adding or renaming any endpoint.
 4. **Stateful property models** (`fast-check`): model multi-step protocols
@@ -305,16 +312,19 @@ for the full harness layout.
   `switch-exhaustiveness-check` across production `convex/`, `shared/`, and
   `src/` (tests and scripts are linted by Biome).
 - **Convex ESLint & endpoint surface guard**: all 12 `@convex-dev/*` rules are
-  enabled at `"error"` (`convex/lib/config.ts` retains a scoped
-  `no-process-env` exemption for its config helper;
-  `convex/admin/dummyData.ts` exempt from `no-collect-in-query`;
-  `convex/betterAuth/schema.ts` exempt from `no-duplicate-indexes`). The plugin
+  enabled at `"error"` (`convex/admin/dummyData.ts` exempt from
+  `no-collect-in-query`; `convex/betterAuth/schema.ts` exempt from
+  `no-duplicate-indexes`; no `no-process-env` exemptions remain). The plugin
   covers standard Convex registrars (validators, args object syntax, indexed
-  reads, time/random and schema rules); TypeScript enforces the
-  `{ args, handler }` shape of the custom authz wrappers. The lean
-  `scripts/verify-endpoints.mjs` guard (`bun run verify:endpoints`) checks
-  generated `api.d.ts` public refs against exported source wrappers and
-  validates the auth-matrix contract and public allowlist parity.
+  reads, time/random and schema rules) but skips the project's custom
+  `authz*`/`publicQuery` wrappers. The lean
+  `scripts/verify-endpoints.mjs` guard (`bun run verify:endpoints`) enforces
+  the single `{ args, handler }` shape + explicit `args` validator, rejects
+  direct `Math.random()` in all wrapper handlers and `Date.now()` in
+  `authzQuery`/`publicQuery`, checks generated `api.d.ts` public refs against
+  exported source wrappers, verifies contract refs exist and every public
+  endpoint module has runtime-matrix coverage, and enforces public allowlist
+  parity.
 - **TanStack ESLint rules (all 12 at `"error"` on `src/`)**: all 4
   `@tanstack/router/*` and all 8 `@tanstack/query/*` rules.
 - `convex/lib/authz.ts` is the sole wrapper file allowed to import raw Convex

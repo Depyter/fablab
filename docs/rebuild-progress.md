@@ -9,7 +9,7 @@ See [`convex/README.md`](../convex/README.md) for the current backend guide,
 
 ## Current status
 
-- Backend: bounded contexts (`identity`, `events`, `catalog`, `filesGateway`, `bookings`, `outbox`, `comms`, `notify`, `webhooks`, `content`), read models (`publishing`, `calendar`, `admin`, `reporting`), two-lane ordered outbox, daily reconciliation, unified moderation target registry with durable tasks, ref-counted file claims, two-phase `uploadIntents` action, typed config/provider adapters.
+- Backend: flat per-domain layouts (`queries.ts`/`mutations.ts`/`actions.ts` + `helpers.ts` and cohesive helper siblings) across `identity`, `events`, `catalog`, `filesGateway`, `bookings`, `comms`, `notify`, `webhooks`, `content`; read models (`publishing`, `calendar`, `admin`, `reporting`), unified moderation target registry with durable tasks, ref-counted file claims, two-phase `uploadIntents` action, typed config/provider adapters.
 - Frontend: TanStack Start + Vite + Cloudflare Workers migrated to the rebuilt Convex API.
 - Verification: `bun run ci:checks` (`typecheck`, `verify:endpoints`, `check`, `test:once`) + `bun run build` in `.github/workflows/verify.yml` (reusable release gate invoked by `preview.yml` and `deploy.yml`).
 

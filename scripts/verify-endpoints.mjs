@@ -48,6 +48,72 @@ const calleeName = (expr) => {
   if (ts.isIdentifier(inner)) return inner.text;
   return ts.isPropertyAccessExpression(inner) ? inner.name.text : null;
 };
+const propName = (prop) =>
+  !ts.isSpreadAssignment(prop) &&
+  prop.name &&
+  (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
+    ? prop.name.text
+    : null;
+function resolveHandler(expr, sf) {
+  const value = unwrap(expr);
+  if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) return value;
+  if (!ts.isIdentifier(value)) return null;
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === value.text)
+      return stmt;
+    if (ts.isVariableStatement(stmt))
+      for (const d of stmt.declarationList.declarations)
+        if (
+          ts.isIdentifier(d.name) &&
+          d.name.text === value.text &&
+          d.initializer
+        )
+          return resolveHandler(d.initializer, sf);
+  }
+  return null;
+}
+function validateWrapperCall(init, wrapper, sf, rel, exportName, outErrors) {
+  const at = `convex/${rel}:${exportName}`;
+  const arg = init.arguments.length === 1 ? unwrap(init.arguments[0]) : null;
+  if (!arg || !ts.isObjectLiteralExpression(arg)) {
+    outErrors.push(
+      `${at}: ${wrapper} must be called with a single object literal { args, handler }`,
+    );
+    return;
+  }
+  if (!arg.properties.some((prop) => propName(prop) === "args"))
+    outErrors.push(`${at}: ${wrapper} must declare an explicit args validator`);
+  const handlerProp = arg.properties.find(
+    (prop) => propName(prop) === "handler",
+  );
+  const handler =
+    handlerProp && ts.isPropertyAssignment(handlerProp)
+      ? resolveHandler(handlerProp.initializer, sf)
+      : null;
+  if (!handler) {
+    outErrors.push(
+      `${at}: ${wrapper} must declare an inline or locally declared handler`,
+    );
+    return;
+  }
+  const banned = new Set();
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const text = unwrap(node.expression).getText(sf).replace(/\s+/g, "");
+      if (/^Math(?:\.random|\[["']random["']\])$/.test(text))
+        banned.add("Math.random");
+      if (
+        (wrapper === "authzQuery" || wrapper === "publicQuery") &&
+        /^Date(?:\.now|\[["']now["']\])$/.test(text)
+      )
+        banned.add("Date.now");
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(handler);
+  for (const target of banned)
+    outErrors.push(`${at}: ${wrapper} handler must not call ${target}()`);
+}
 
 function loadContract() {
   const file = path.join(ROOT, "test/authMatrixContract.ts");
@@ -100,7 +166,8 @@ function scanConvexSource(convexDir, outErrors = errors) {
   for (const file of walkConvex(convexDir)) {
     const rel = path.relative(convexDir, file).split(path.sep).join("/");
     const moduleName = rel.replace(/\.ts$/, "").replaceAll("/", ".");
-    for (const stmt of parseFile(file).statements) {
+    const sf = parseFile(file);
+    for (const stmt of sf.statements) {
       if (!ts.isVariableStatement(stmt) || !isExported(stmt)) continue;
       for (const decl of stmt.declarationList.declarations) {
         if (!decl.initializer) continue;
@@ -111,6 +178,7 @@ function scanConvexSource(convexDir, outErrors = errors) {
         if (ts.isIdentifier(decl.name)) {
           const exportName = decl.name.text;
           if (Object.hasOwn(WRAPPERS, callee)) {
+            validateWrapperCall(init, callee, sf, rel, exportName, outErrors);
             endpoints.push({
               ref: `api.${moduleName}.${exportName}`,
               wrapper: callee,
@@ -244,8 +312,17 @@ function verifyAll() {
   for (const ep of source)
     if (!typedByRef.has(ep.ref))
       fail(`source endpoint missing from api.d.ts: ${ep.ref}`);
-  if (!sorted(Object.keys(AUTH_MATRIX_CONTRACT)))
-    fail("AUTH_MATRIX_CONTRACT keys unsorted");
+  const contractRefs = Object.keys(AUTH_MATRIX_CONTRACT);
+  if (!sorted(contractRefs)) fail("AUTH_MATRIX_CONTRACT keys unsorted");
+  const moduleOfRef = (ref) => ref.split(".").slice(1, -1).join(".");
+  for (const ref of contractRefs)
+    if (!sourceByRef.has(ref)) fail(`stale authMatrixContract entry: ${ref}`);
+  const coveredModules = new Set(contractRefs.map(moduleOfRef));
+  for (const module of new Set(source.map((ep) => moduleOfRef(ep.ref))))
+    if (!coveredModules.has(module))
+      fail(
+        `public endpoint module lacks runtime authMatrix coverage: ${module}`,
+      );
   const allowlist = [...PUBLIC_ENDPOINT_ALLOWLIST];
   if (!sorted(allowlist)) fail("PUBLIC_ENDPOINT_ALLOWLIST unsorted");
   const allowSet = new Set(allowlist);

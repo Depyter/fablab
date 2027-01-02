@@ -192,9 +192,10 @@ function throwExportCap(label: string): never {
  */
 export async function getOrgAnalyticsSummaryForOrg(
   ctx: ReadCtx,
-  args: { organizationId: Id<"organizations">; now: number },
+  args: { organizationId: Id<"organizations">; now?: number },
 ): Promise<OrgAnalyticsSummary> {
-  assertEpochMs(args.now, "now");
+  const now = args.now ?? Date.now();
+  assertEpochMs(now, "now");
   const organizationId = args.organizationId;
   let truncated = false;
   const bounded = <T>(rows: T[]): T[] => {
@@ -251,7 +252,7 @@ export async function getOrgAnalyticsSummaryForOrg(
 
   const futureOccurrenceSummary = await countScheduledFutureOccurrencesForOrg(
     ctx,
-    { organizationId, now: args.now, limit: MAX_ANALYTICS_ROWS },
+    { organizationId, now, limit: MAX_ANALYTICS_ROWS },
   );
   if (futureOccurrenceSummary.truncated) truncated = true;
 

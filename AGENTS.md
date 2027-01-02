@@ -63,14 +63,16 @@ back _before_ editing files when any trigger below fires:
 - **Tooling:** use `bun` / `bunx` and existing `package.json` scripts.
 - **Authz & endpoints:** every client-callable endpoint uses
   `convex/lib/authz.ts` wrappers (`authzQuery`/`authzMutation`/`authzAction`/
-  `publicQuery`) and has an entry in `test/authMatrixContract.ts`
-  (`bun run verify:endpoints`). Never trust client-supplied user/org IDs; check
-  resource ownership inside the owning service.
+  `publicQuery`) and `{ args, handler }` shape with an explicit `args`
+  validator; every public endpoint module has runtime-matrix coverage in
+  `test/authMatrixContract.ts` (`bun run verify:endpoints`). Never trust
+  client-supplied user/org IDs; check resource ownership inside the owning
+  helper.
 - **Bounded contexts:** each table has one owning context (`docs/contexts.md`);
-  cross-context calls go through `convex/<ctx>/service.ts` barrels only
-  (`test/contextBoundaries.test.ts`).
+  cross-context calls go through flat `convex/<ctx>/helpers.ts` modules (or
+  allowlisted helper siblings) only (`test/contextBoundaries.test.ts`).
 - **Storage:** all production `ctx.storage` calls stay inside
-  `convex/filesGateway/service/**`.
+  `convex/filesGateway/**`.
 - **Money, time, purity, bounds:** integer minor units only (no float money);
   `shared/` is pure (no `Date.now()`, `Math.random()`, DOM, or network); no
   unindexed scans or unbounded `.collect()` in production.

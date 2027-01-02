@@ -22,10 +22,6 @@ import { enableUnmoderatedTextForTests, withEnv } from "./testEnv";
 
 enableUnmoderatedTextForTests();
 
-function moduleOfRef(ref: string): string {
-  return ref.split(".").slice(1, -1).join(".");
-}
-
 type Ctx = Awaited<ReturnType<typeof setupUsers>>;
 type Actor = {
   query: Ctx["t"]["query"];
@@ -1306,9 +1302,8 @@ const isolatedOwnerRejections = (fx: MatrixFixture) =>
   ] as const;
 
 describe("runtime authz wrapper matrix", () => {
-  test("runtime matrix matches the curated contract for every endpoint and module", () => {
+  test("runtime matrix matches the curated contract for every endpoint", () => {
     const matrixRefs = new Set<string>();
-    const runtimeModules = new Set<string>();
     for (const endpoint of MATRIX_ENDPOINTS) {
       expect(matrixRefs.has(endpoint.ref), `duplicate ${endpoint.ref}`).toBe(
         false,
@@ -1318,16 +1313,9 @@ describe("runtime authz wrapper matrix", () => {
       expect(contract, `missing contract entry ${endpoint.ref}`).toBeDefined();
       if (!contract) continue;
       expect(endpoint.access, `${endpoint.ref} tier`).toBe(contract.tier);
-      runtimeModules.add(moduleOfRef(endpoint.ref));
     }
     expect([...matrixRefs].sort(compareCodePoints)).toEqual(
       Object.keys(AUTH_MATRIX_CONTRACT).sort(compareCodePoints),
-    );
-    const contractModules = new Set(
-      Object.keys(AUTH_MATRIX_CONTRACT).map((ref) => moduleOfRef(ref)),
-    );
-    expect([...runtimeModules].sort(compareCodePoints)).toEqual(
-      [...contractModules].sort(compareCodePoints),
     );
   });
 

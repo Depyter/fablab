@@ -275,8 +275,7 @@ export default defineConfig([
       "no-restricted-syntax": [
         "error",
         {
-          selector:
-            "VariableDeclarator[id.type='ObjectPattern'][init.name='ctx'] > ObjectPattern > Property[key.name='storage']",
+          selector: "ObjectPattern > Property[key.name='storage']",
           message:
             "Direct ctx.storage access is forbidden outside convex/filesGateway/**.",
         },
@@ -297,14 +296,6 @@ export default defineConfig([
     files: ["convex/filesGateway/**/*.{ts,tsx}", "convex/admin/dummyData.ts"],
     rules: {
       "no-restricted-syntax": "off",
-    },
-  },
-  {
-    // convex/lib/config.ts contains OAuth origin validation over typed env;
-    // other convex modules read typed env from _generated/server directly.
-    files: ["convex/lib/config.ts"],
-    rules: {
-      "@convex-dev/no-process-env": "off",
     },
   },
   {

@@ -6,12 +6,14 @@
 // 2. Zero direct ctx.db access outside helper paths and zero dynamic table/index args.
 // 3. Cross-context relative imports target only the owner's flat helpers.
 // 4. Every query uses withIndex/withSearchIndex on a valid index for that table,
-//    no unindexed query iteration, bounded take literals, and no dead schema indexes.
+//    no unindexed query iteration, no .collect() (including convex-helpers
+//    streams), bounded take literals, and no dead schema indexes.
 // 5. Moderation visibility uses only the strict fail-closed gate.
 // 6. No convex/*/helpers.ts module imports endpoint wrappers from convex/lib/authz.
 //
-// Storage isolation, .collect(), process.env, and source syntax are enforced by
-// Biome/ESLint and @convex-dev/eslint-plugin rules instead of duplicating them here.
+// Storage isolation and process.env are enforced by Biome/ESLint; .collect() on
+// both ctx.db and stream(...) chains is checked here because the ESLint plugin
+// only recognizes convex/server OrderedQuery.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
@@ -602,6 +604,7 @@ interface QueryChainFact {
   table: string | null;
   line: number;
   indexes: Array<{ name: string | null; line: number }>;
+  hasCollect: boolean;
   hasTerminal: boolean;
   hugeTakes: Array<{ value: number; line: number }>;
 }
@@ -792,6 +795,9 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
               : null,
           line: lineOf(sf, step.call),
         });
+      } else if (step.method === "collect") {
+        chain.hasCollect = true;
+        chain.hasTerminal = true;
       } else if (step.method === "take") {
         chain.hasTerminal = true;
         const takeArg = step.call.arguments[0];
@@ -957,6 +963,7 @@ function analyzeFile(file: string, sf: ts.SourceFile): FileFacts {
                   : null,
               line: lineOf(sf, parsed.queryCall),
               indexes: [],
+              hasCollect: false,
               hasTerminal: false,
               hugeTakes: [],
             };
@@ -1178,6 +1185,7 @@ describe("context boundaries: imports & helper/authz isolation", () => {
 describe("context boundaries: query discipline & schema indexes", () => {
   test("every production query uses a valid table index, no .collect(), no unindexed iteration, and bounded take literals", () => {
     const unindexed: string[] = [];
+    const collects: string[] = [];
     const dynamicOrUnknownIndexes: string[] = [];
     const hugeTakes: string[] = [];
     const iterations: string[] = [];
@@ -1188,6 +1196,9 @@ describe("context boundaries: query discipline & schema indexes", () => {
       for (const chain of facts.queryChains) {
         if (chain.indexes.length === 0) {
           unindexed.push(`${facts.file}:${chain.line} (${chain.table})`);
+        }
+        if (chain.hasCollect) {
+          collects.push(`${facts.file}:${chain.line} (${chain.table})`);
         }
         for (const ht of chain.hugeTakes) {
           hugeTakes.push(`${facts.file}:${ht.line} (.take(${ht.value}))`);
@@ -1215,6 +1226,7 @@ describe("context boundaries: query discipline & schema indexes", () => {
     }
 
     expect(unindexed).toEqual([]);
+    expect(collects).toEqual([]);
     expect(iterations).toEqual([]);
     expect(dynamicOrUnknownIndexes).toEqual([]);
     expect(hugeTakes).toEqual([]);
@@ -1330,6 +1342,26 @@ describe("context boundaries: AST analyzer self-tests", () => {
       ),
     );
     expect(facts.queryIterations).toHaveLength(1);
+  });
+
+  test("flags .collect() on both ctx.db and stream query chains", () => {
+    const file = "convex/events/helpers.ts";
+    const facts = analyzeFile(
+      file,
+      parseSnippet(
+        file,
+        [
+          `async function direct(ctx: any) {`,
+          `  return await ctx.db.query("bookings").collect();`,
+          `}`,
+          `async function streamed(ctx: any, schema: any) {`,
+          `  return await stream(ctx.db, schema).query("bookings").collect();`,
+          `}`,
+        ].join("\n"),
+      ),
+    );
+    expect(facts.queryChains).toHaveLength(2);
+    expect(facts.queryChains.every((chain) => chain.hasCollect)).toBe(true);
   });
 
   test("flags huge take bounds via constants and constant arithmetic", () => {

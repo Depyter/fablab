@@ -24,22 +24,23 @@ bun run build             # Vite production build
 
 ## Test layers
 
-| Location                       | Runtime / Tools                                          | Purpose                                                                                                                                                                                                                                                                     |
-| ------------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `shared/*.test.ts`             | Pure TS + `fast-check`                                   | Pure kernel unit tests, boundary/invalid-input checks, exhaustive finite matrices (workflow transitions, policy matrix), and fixed-seed property tests (money, pricing, ledger, schedule/DST, forms, media, webhook, iCal, CSV, notifications).                             |
-| `src/**/*.test.ts`             | Pure TS (no Convex backend)                              | Frontend helper unit tests: booking UI helpers, calendar utilities, catalogue formatting, moderation display predicates, and error mapping.                                                                                                                                 |
-| `test/*.test.ts`               | `convex-test` (`transactionLimits: true`) + `fast-check` | Integration, adversarial security/tenant/integrity suites, stateful property models (`statefulBookingStockSeats.test.ts`), bounded pagination & truncation suites, lean AST boundary checks (`contextBoundaries.test.ts`), and runtime authz checks (`authMatrix.test.ts`). |
-| `scripts/verify-endpoints.mjs` | Standalone Node + TypeScript compiler API                | Compares every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts` against exported authz/public wrappers in source, validates contract completeness/tiers, and enforces public allowlist parity.                                                      |
+| Location                       | Runtime / Tools                                          | Purpose                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `shared/*.test.ts`             | Pure TS + `fast-check`                                   | Pure kernel unit tests, boundary/invalid-input checks, exhaustive finite matrices (workflow transitions, policy matrix), and fixed-seed property tests (money, pricing, ledger, schedule/DST, forms, media, webhook, iCal, CSV, notifications).                                                                                       |
+| `src/**/*.test.ts`             | Pure TS (no Convex backend)                              | Frontend helper unit tests: booking UI helpers, calendar utilities, catalogue formatting, moderation display predicates, and error mapping.                                                                                                                                                                                           |
+| `test/*.test.ts`               | `convex-test` (`transactionLimits: true`) + `fast-check` | Integration, adversarial security/tenant/integrity suites, stateful property models (`statefulBookingStockSeats.test.ts`), bounded pagination & truncation suites, lean AST boundary checks (`contextBoundaries.test.ts`), and runtime authz checks (`authMatrix.test.ts`).                                                           |
+| `scripts/verify-endpoints.mjs` | Standalone Node + TypeScript compiler API                | Compares every client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts` against exported authz/public wrappers in source, checks `{ args, handler }` shape/validators and handler time/random rules, verifies contract refs exist and every public module has runtime coverage, and enforces public allowlist parity. |
 
 ### Key cross-cutting suites
 
 - **Auth & endpoint surface:** `test/authMatrix.test.ts` exercises runtime
   actor states (anon, suspended, expired-ban lift, non-member, other-org,
   member/staff/admin/owner, platform-admin org member vs non-member) against
-  representative endpoints. `test/authMatrixContract.ts` carries the
-  non-TypeScript invariant fields (tier, platform-admin bypass, runtime
-  coverage) for every client-callable endpoint and is checked by
-  `bun run verify:endpoints`.
+  representative endpoints. `test/authMatrixContract.ts` is the lean curated
+  runtime-matrix contract (tier and platform-admin bypass for the endpoints
+  exercised by `test/authMatrix.test.ts`); `bun run verify:endpoints` verifies
+  every contract ref exists in source and every public endpoint module has at
+  least one runtime-matrix contract entry.
   `test/authSchemaGuards.test.ts` pins `moderationTasks`/`userProfile` schema
   invariants and `createAuthOptions` verification/secret fail-closed rules.
   `test/identityEntrypointJourney.test.ts` covers preview HTTP signup
@@ -47,13 +48,12 @@ bun run build             # Vite production build
   since no `sendVerificationEmail` callback is configured).
 - **Architecture & env guards:** `test/contextBoundaries.test.ts` (AST check of
   table ownership, endpoint no-db, flat-helper imports, indexed queries,
-  table-qualified dead indexes, bounded query chains, helper authz isolation,
-  and moderation gate discipline — see `docs/contexts.md`; storage,
-  `process.env`, and `.collect()` are enforced by Biome/ESLint and
-  `@convex-dev/eslint-plugin`); `test/collectDiscipline.test.ts`;
-  `test/dtoAllowlistBoundary.test.ts`; `test/envInventory.test.ts` (pins
-  `convex/lib/config.ts` readers against `.env.example`);
-  `test/testEnvSanitization.test.ts`.
+  table-qualified dead indexes, bounded query chains, `.collect()` on both
+  `ctx.db` and `stream(...)` chains, helper authz isolation, and moderation
+  gate discipline — see `docs/contexts.md`; storage and `process.env` are
+  enforced by Biome/ESLint); `test/dtoAllowlistBoundary.test.ts`;
+  `test/envInventory.test.ts` (pins `convex/lib/config.ts` readers against
+  `.env.example`); `test/testEnvSanitization.test.ts`.
 - **Bounded pagination & truncation:** `test/readModelTruncation.test.ts`,
   `test/readModelAdversarial.test.ts`, `test/visibleListCaps.test.ts`,
   `test/bookingPaginationSeek.test.ts`, `test/catalogStockPagination.test.ts`,
@@ -106,10 +106,11 @@ bun run build             # Vite production build
 - **Flush scheduled work:** call `flushScheduledFunctions(t)` when testing
   mutations that schedule background jobs; use fake timers/injected clocks for
   backoff/Workpool tests.
-- **Endpoint additions:** add a matching invariant entry to
-  `test/authMatrixContract.ts` (and `PUBLIC_ENDPOINT_ALLOWLIST` when using
-  `publicQuery`) and run `bun run verify:endpoints` after codegen refreshes
-  `convex/_generated/api.d.ts` for new/changed modules.
+- **Endpoint additions:** every public endpoint module needs at least one
+  entry in `test/authMatrixContract.ts` (and `PUBLIC_ENDPOINT_ALLOWLIST` when
+  using `publicQuery`), plus runtime matrix coverage in
+  `test/authMatrix.test.ts`; run `bun run verify:endpoints` after codegen
+  refreshes `convex/_generated/api.d.ts` for new/changed modules.
 - **Table/helper additions:** update `docs/contexts.md` and `CONTEXT_TABLES` in
   `test/contextBoundaries.test.ts`; keep queries indexed and bounded.
 - **Env additions:** update `convex/convex.config.ts` typed env declarations and

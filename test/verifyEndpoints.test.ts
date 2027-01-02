@@ -11,7 +11,6 @@ type FixtureResult = {
     ref: string;
     wrapper: string;
     kind: string;
-    exportName: string;
   }>;
 };
 type VerifyEndpointsModule = {
@@ -66,6 +65,40 @@ describe("verify-endpoints lean guard", () => {
       ["api.bookings.queries.getPublic", "publicQuery", "query"],
       ["api.bookings.queries.listBookings", "authzQuery", "query"],
     ]);
+  });
+
+  test("rejects malformed wrapper calls and handler time/random calls", () => {
+    const cases: Array<[string, RegExp]> = [
+      [
+        "export const badMissingArgs = authzQuery({ handler: async () => Date.now() + Math.random() });",
+        /must declare an explicit args validator/,
+      ],
+      [
+        "export const badFnSyntax = authzMutation(async (_ctx) => Math.random());",
+        /must be called with a single object literal/,
+      ],
+      [
+        "export const badRandom = authzMutation({ args: {}, handler: async () => Math.random() });",
+        /must not call Math\.random\(\)/,
+      ],
+      [
+        "export const badPublicTime = publicQuery({ args: {}, handler: async () => Date.now() });",
+        /must not call Date\.now\(\)/,
+      ],
+      [
+        "const evilHandler = async () => Date.now();\nexport const badQueryTime = authzQuery({ args: {}, handler: evilHandler });",
+        /must not call Date\.now\(\)/,
+      ],
+    ];
+    for (const [source, pattern] of cases) {
+      const result = runFixture({ "probe.ts": source });
+      expect(result.errors.join("\n"), source).toMatch(pattern);
+    }
+    const missingArgs = runFixture({
+      "probe.ts":
+        "export const badMissingArgs = authzQuery({ handler: async () => null });",
+    });
+    expect(missingArgs.errors.join("\n")).not.toMatch(/must not call/);
   });
 
   test("rejects raw public wrappers and component API exports", () => {

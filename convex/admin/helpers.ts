@@ -338,10 +338,11 @@ export async function getStaffInbox(
   args: {
     organizationId: Id<"organizations">;
     timeZone: string;
-    now: number;
+    now?: number;
   },
 ) {
-  const { organizationId, timeZone, now } = args;
+  const { organizationId, timeZone } = args;
+  const now = args.now ?? Date.now();
   const profileName = createProfileNameResolver(ctx);
   const decisions = await loadDecisions(ctx, organizationId, profileName);
   const moneyToVerify = await loadMoneyToVerify(

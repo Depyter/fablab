@@ -52,7 +52,7 @@ The generic-first backend rebuild and legacy cutover are complete (originally on
 
 - **Phase 0–6**: shared pure kernel + presets, generic tenancy/identity/authz, events/registrations, catalog/stock ledger/price books, files gateway, bookings/payments/outbox, comms/notify, publishing/discovery, reporting/exports, webhooks.
 - **Phase 7**: frontend migrated to the rebuilt API; legacy Convex modules and legacy tables removed; dev legacy data migrated and reconciled exactly (8 projects / 3,897,000 cents; second run idempotent); temporary backfill/reconciliation tooling deleted; pre-existing legacy dangling references reported for manual follow-up. No migration code remains.
-- **Backend hardening**: flat per-domain layouts (`queries.ts`/`mutations.ts`/`actions.ts` + `helpers.ts` and cohesive helper siblings) with AST-enforced table ownership/import/query guards, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider adapters, lean endpoint-surface verification (`verify:endpoints` comparing checked-in `api.d.ts` with exported authz wrappers and the auth contract), Vitest `setupFiles` env sanitization + env-inventory guard, deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, aging-bounded provider reconciliation, and streaming payment aggregates.
+- **Backend hardening**: flat per-domain layouts (`queries.ts`/`mutations.ts`/`actions.ts` + `helpers.ts` and cohesive helper siblings) with AST-enforced table ownership/import/query guards, unified moderation target registry with durable tasks and a strict clean-only visibility gate, ref-counted file claims, typed config/provider adapters, lean endpoint-surface verification (`verify:endpoints` comparing checked-in `api.d.ts` with exported authz wrappers and the auth contract), Vitest `setupFiles` env sanitization + env-inventory guard, deploy/preview gating on the reusable verify workflow (Bun pinned 1.3.14), two-phase `uploadIntents` rejected-upload cleanup, webhook `revision` fields, and streaming payment aggregates.
 
 See [`docs/rebuild-progress.md`](docs/rebuild-progress.md) for current status and open product questions, [`docs/contexts.md`](docs/contexts.md) for the canonical context ownership/import map, [`docs/testing.md`](docs/testing.md) for test conventions, and [`convex/README.md`](convex/README.md) for the backend guide.
 
@@ -78,9 +78,9 @@ graph TD
     end
 
     subgraph Convex["convex/ — Convex deployment"]
-        Fns["Queries · mutations · actions<br/>thin authz wrappers → context service barrels"]
+        Fns["Queries · mutations · actions<br/>thin authz wrappers → flat domain helpers"]
         Components["Components<br/>betterAuth · rateLimiter · resend"]
-        Workers["Crons · scheduler<br/>outbox state/effect lanes · notifications · reminders · webhooks · moderation · reconciliation · purge"]
+        Workers["Crons · scheduler<br/>notifications · reminders · webhooks · moderation · purge"]
         DB[("Convex database<br/>rebuilt tables")]
         Storage[("Convex storage")]
     end
