@@ -314,6 +314,23 @@ describe("webhooks delivery service contract", () => {
       expect(errError).not.toContain(secret);
     }
 
+    const endpointSecretErr = await run(
+      "w1ab-endpoint-secret-evt",
+      async () => {
+        throw new Error(`upstream rejected ${SECRET} unexpectedly`);
+      },
+    );
+    const endpointSecretError = endpointSecretErr.row?.lastError ?? "";
+    expect(endpointSecretError).not.toContain(SECRET);
+    expect(endpointSecretError).toContain("[redacted]");
+    const leakedAudits = (await auditActions(ctx.t, org)).filter(
+      (row) => row.targetId === endpointSecretErr.id,
+    );
+    expect(leakedAudits.length).toBeGreaterThan(0);
+    for (const audit of leakedAudits) {
+      expect(String(audit.details ?? "")).not.toContain(SECRET);
+    }
+
     const badPayload = await run(
       "w1ab-bad-json-evt",
       async () => new Response(null, { status: 204 }),

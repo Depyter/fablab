@@ -104,6 +104,7 @@ export async function getWebhookDispatchSnapshot(
 function safeError(
   error: unknown,
   fallback = "Webhook delivery failed",
+  extraSecrets?: ReadonlyArray<string>,
 ): string {
   const raw =
     error instanceof Error
@@ -114,6 +115,7 @@ function safeError(
   return sanitizeProviderErrorMessage(raw, {
     fallback,
     maxLength: MAX_ERROR_LENGTH,
+    ...(extraSecrets !== undefined ? { extraSecrets } : {}),
   });
 }
 
@@ -300,7 +302,7 @@ export async function runWebhookDelivery(
       deliveryId: delivery._id,
       error: signal.aborted
         ? `Webhook delivery timed out after ${timeoutMs}ms`
-        : safeError(error),
+        : safeError(error, "Webhook delivery failed", [endpoint.secret]),
       permanent: false,
     });
   }
@@ -313,10 +315,11 @@ export async function runWebhookDelivery(
       ? `Redirect not allowed (HTTP ${statusCode})`
       : `HTTP ${statusCode}`;
   const permanent =
-    statusCode >= 400 &&
-    statusCode < 500 &&
-    statusCode !== 408 &&
-    statusCode !== 429;
+    (statusCode >= 300 && statusCode < 400) ||
+    (statusCode >= 400 &&
+      statusCode < 500 &&
+      statusCode !== 408 &&
+      statusCode !== 429);
   return await failDeliveryAttempt(ctx, {
     deliveryId: delivery._id,
     error,

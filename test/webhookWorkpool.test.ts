@@ -136,6 +136,31 @@ describe("webhook Workpool integration", () => {
     }
   });
 
+  test("3xx redirects dead-letter after one attempt without retries", async () => {
+    const { ctx, deliveryId } = await setupEnqueuedDelivery(
+      "Webhook Pool Redirect",
+    );
+    let calls = 0;
+    setWebhookDeliveryFetchForTests(async () => {
+      calls++;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://127.0.0.1/secret" },
+      });
+    });
+    vi.useFakeTimers();
+    await ctx.t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(calls).toBe(1);
+    expect(
+      await ctx.t.run((c) => c.db.get("webhookDeliveries", deliveryId)),
+    ).toMatchObject({
+      status: "deadLetter",
+      attempts: 1,
+      lastError:
+        "dead-lettered after 1 attempts: Redirect not allowed (HTTP 302)",
+    });
+  });
+
   test("transient 503 retries through Workpool and succeeds; permanent 400 stops immediately", async () => {
     const transient = await setupEnqueuedDelivery("Webhook Pool Retry");
     let transientCalls = 0;
