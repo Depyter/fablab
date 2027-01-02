@@ -183,7 +183,7 @@ describe("Catalog review: price books", () => {
       priceBookId,
     });
     const dto = (
-      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+      await ctx.t.query(api.publishing.queries.listPublicEventTypes, {})
     ).find((row) => row.slug === "time-unit-service");
     if (!dto) throw new Error("public DTO missing");
     expect(dto.pricing).toMatchObject({
@@ -327,7 +327,7 @@ describe("Catalog review: price books", () => {
     });
 
     const dto = (
-      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+      await ctx.t.query(api.publishing.queries.listPublicEventTypes, {})
     ).find((row) => row.slug === "multi-base-service");
     if (!dto) throw new Error("public DTO missing");
     expect(dto.pricing).toMatchObject({
@@ -373,7 +373,7 @@ describe("Catalog review: price books", () => {
     expect(booking.totalCents).toBe(dto.pricing?.amountCents);
 
     const detail = await ctx.t.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { slug: "multi-base-service" },
     );
     expect(detail?.pricing?.primaryItemId).toBe("zeta");
@@ -444,7 +444,7 @@ describe("Catalog review: price books", () => {
       c.db.patch("priceBooks", archivedLinkedBookId, { status: "archived" }),
     );
     const archivedEvent = (
-      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {})
+      await ctx.t.query(api.publishing.queries.listPublicEventTypes, {})
     ).find((row) => row.slug === "archived-priced-event");
     if (!archivedEvent) throw new Error("archived priced event missing");
     expect(archivedEvent).toMatchObject({
@@ -453,7 +453,7 @@ describe("Catalog review: price books", () => {
       status: "Unavailable",
     });
     expect(
-      await ctx.t.query(api.publishing.discovery.getPublicEventType, {
+      await ctx.t.query(api.publishing.queries.getPublicEventType, {
         slug: "archived-priced-event",
       }),
     ).toMatchObject({ kind: null, pricing: null, status: "Unavailable" });
@@ -1215,12 +1215,12 @@ describe("Catalog review: publishing discovery", () => {
     });
 
     expect(
-      await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+      await ctx.t.query(api.publishing.queries.getPublicOrganization, {
         orgSlug: "discovery-private-lab",
       }),
     ).toMatchObject({ publicEventTypeCount: 1, truncated: false });
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "discovery-private-lab" },
     );
     expect(listed.map((row) => row.slug)).toEqual(["visible-public"]);
@@ -1266,7 +1266,7 @@ describe("Catalog review: publishing discovery", () => {
     });
 
     const detail = await ctx.t.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { slug: "cancelled-flood-event" },
     );
     expect(detail?.upcomingOccurrences).toHaveLength(1);
@@ -1277,14 +1277,14 @@ describe("Catalog review: publishing discovery", () => {
     expect(detail?.truncated).toBe(false);
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicOccurrences,
+      api.publishing.queries.listPublicOccurrences,
       { orgSlug: "discovery-cancelled-lab", eventTypeId },
     );
     expect(listed.map((row) => row._id)).toEqual([scheduledId]);
     expect(listed[0]?.truncated).toBe(false);
 
     const withCancelled = await ctx.t.query(
-      api.publishing.discovery.listPublicOccurrences,
+      api.publishing.queries.listPublicOccurrences,
       {
         orgSlug: "discovery-cancelled-lab",
         eventTypeId,
@@ -1336,7 +1336,7 @@ describe("Catalog review: publishing discovery", () => {
     });
 
     const withPast = await ctx.t.query(
-      api.publishing.discovery.listPublicOccurrences,
+      api.publishing.queries.listPublicOccurrences,
       { orgSlug: "discovery-past-lab", eventTypeId, includePast: true },
     );
     expect(withPast).toHaveLength(100);
@@ -1345,7 +1345,7 @@ describe("Catalog review: publishing discovery", () => {
     expect(withPast.every((row) => row.truncated)).toBe(true);
 
     const futureOnly = await ctx.t.query(
-      api.publishing.discovery.listPublicOccurrences,
+      api.publishing.queries.listPublicOccurrences,
       { orgSlug: "discovery-past-lab", eventTypeId },
     );
     expect(futureOnly).toHaveLength(1);
@@ -1375,19 +1375,19 @@ describe("Catalog review: publishing discovery", () => {
       }
     });
     expect(
-      await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+      await ctx.t.query(api.publishing.queries.getPublicOrganization, {
         orgSlug: "discovery-type-cap-lab",
       }),
     ).toMatchObject({ publicEventTypeCount: 501, truncated: true });
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "discovery-type-cap-lab", limit: 10 },
     );
     expect(listed).toHaveLength(10);
     expect(listed.every((row) => row.truncated === true)).toBe(true);
     expect(
       (
-        await ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+        await ctx.t.query(api.publishing.queries.getPublicEventIcal, {
           orgSlug: "discovery-type-cap-lab",
         })
       ).truncated,
@@ -1425,7 +1425,7 @@ describe("Catalog review: publishing discovery", () => {
       }
     });
     const detail = await ctx.t.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { orgSlug: "discovery-upcoming-cap-lab", slug: "many-upcoming" },
     );
     expect(detail?.upcomingOccurrences).toHaveLength(50);
@@ -1470,13 +1470,13 @@ describe("Catalog review: publishing discovery", () => {
           }
         });
         const listed = await ctx.t.query(
-          api.publishing.discovery.listPublicEventTypes,
+          api.publishing.queries.listPublicEventTypes,
           { orgSlug: "discovery-moderation-cap" },
         );
         expect(listed.map((row) => row.slug)).toEqual(["clean-visible"]);
         expect(listed[0]?.truncated).toBe(false);
         expect(
-          await ctx.t.query(api.publishing.discovery.getPublicOrganization, {
+          await ctx.t.query(api.publishing.queries.getPublicOrganization, {
             orgSlug: "discovery-moderation-cap",
           }),
         ).toMatchObject({ publicEventTypeCount: 1, truncated: false });
@@ -1542,10 +1542,9 @@ describe("Catalog review: publishing discovery", () => {
       };
     });
 
-    const feed = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
-      { orgSlug: "ical-review-lab" },
-    );
+    const feed = await ctx.t.query(api.publishing.queries.getPublicEventIcal, {
+      orgSlug: "ical-review-lab",
+    });
     expect(feed.filename).toBe("ical-review-lab.ics");
     expect(feed.truncated).toBe(false);
     expect(feed.ics.match(/BEGIN:VEVENT/g)?.length).toBe(2);
@@ -1562,13 +1561,13 @@ describe("Catalog review: publishing discovery", () => {
     }
 
     const singleFeed = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
+      api.publishing.queries.getPublicEventIcal,
       { orgSlug: "ical-review-lab", eventTypeSlug: "ical-public" },
     );
     expect(singleFeed.filename).toBe("ical-review-lab-ical-public.ics");
     expect(singleFeed.ics.match(/BEGIN:VEVENT/g)?.length).toBe(2);
     await expect(
-      ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+      ctx.t.query(api.publishing.queries.getPublicEventIcal, {
         orgSlug: "ical-review-lab",
         eventTypeSlug: "ical-private",
       }),

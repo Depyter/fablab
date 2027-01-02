@@ -1,10 +1,3 @@
-// Publishing & discovery endpoints: unauthenticated read-only public views
-// over active organizations and published event types/occurrences. All table
-// access, DTO projection, and bounded projection logic live in
-// ./service/discovery.ts; this module only declares validators and delegates.
-// Responses use strict DTOs — never expose memberships, payments, emails,
-// internal config, or private records. Unlisted event types are reachable only
-// by direct slug lookup (or an explicit iCal slug request).
 import { v } from "convex/values";
 import { publicQuery } from "../lib/authz";
 import {
@@ -13,7 +6,7 @@ import {
   getPublicOrganization as getPublicOrganizationService,
   listPublicEventTypes as listPublicEventTypesService,
   listPublicOccurrences as listPublicOccurrencesService,
-} from "./service/discovery";
+} from "./helpers";
 
 export const getPublicOrganization = publicQuery({
   args: { orgSlug: v.optional(v.string()) },

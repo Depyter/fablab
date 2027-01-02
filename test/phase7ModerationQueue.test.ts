@@ -268,11 +268,11 @@ const runTask = async (ctx: TestSetup, id: TaskId) => {
   };
 };
 const listPub = (ctx: TestSetup) =>
-  ctx.t.query(api.publishing.discovery.listPublicEventTypes, {});
+  ctx.t.query(api.publishing.queries.listPublicEventTypes, {});
 const getPub = (ctx: TestSetup, slug: string) =>
-  ctx.t.query(api.publishing.discovery.getPublicEventType, { slug });
+  ctx.t.query(api.publishing.queries.getPublicEventType, { slug });
 const getIcal = (ctx: TestSetup, slug: string) =>
-  ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+  ctx.t.query(api.publishing.queries.getPublicEventIcal, {
     eventTypeSlug: slug,
   });
 const findAudit = async (
@@ -395,7 +395,7 @@ describe("Phase 7 queued server-side text moderation", () => {
 
       await expectPublicHidden(ctx, "moderated-workshop");
       expect(
-        await ctx.t.query(api.publishing.discovery.listPublicOccurrences, {
+        await ctx.t.query(api.publishing.queries.listPublicOccurrences, {
           eventTypeSlug: "moderated-workshop",
         }),
       ).toEqual([]);

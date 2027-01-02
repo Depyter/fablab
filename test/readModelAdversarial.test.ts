@@ -432,14 +432,14 @@ describe("read-model adversarial contracts", () => {
     });
 
     const orgDto = await ctx.t.query(
-      api.publishing.discovery.getPublicOrganization,
+      api.publishing.queries.getPublicOrganization,
       { orgSlug: "discovery-count-lab" },
     );
     expect(orgDto?.truncated).toBe(false);
     expect(orgDto?.publicEventTypeCount).toBe(1);
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "discovery-count-lab" },
     );
     expect(listed.map((r) => r.slug)).toEqual(["visible-last"]);

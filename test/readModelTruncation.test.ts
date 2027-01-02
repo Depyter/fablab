@@ -102,7 +102,7 @@ describe("read-model truncation contracts", () => {
     });
     for (let i = 0; i < 3; i += 1) await insertType(ctx, org, i);
     const list = (limit: number, search?: string) =>
-      ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+      ctx.t.query(api.publishing.queries.listPublicEventTypes, {
         orgSlug: "types-truncation-lab",
         limit,
         ...(search ? { search } : {}),
@@ -132,7 +132,7 @@ describe("read-model truncation contracts", () => {
     const type = await insertType(ctx, org, 0);
     await seedOcc(ctx, org, type, Date.now() + DAY_MS, 3, HOUR_MS, true);
     const list = (limit: number) =>
-      ctx.t.query(api.publishing.discovery.listPublicOccurrences, {
+      ctx.t.query(api.publishing.queries.listPublicOccurrences, {
         orgSlug: "occurrences-truncation-lab",
         limit,
       });

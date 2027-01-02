@@ -1414,8 +1414,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "org.update: owner/admin or platform.admin org member; default key/placeholder validation.",
   ],
   [
-    "api.publishing.discovery.getPublicEventIcal",
-    "publishing.discovery",
+    "api.publishing.queries.getPublicEventIcal",
+    "publishing.queries",
     "getPublicEventIcal",
     "publicQuery",
     "public",
@@ -1424,8 +1424,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "publicQuery; active org; explicit slug allows active public/unlisted moderation-visible types while all-types feed scans public types only; RFC5545 feed without private fields.",
   ],
   [
-    "api.publishing.discovery.getPublicEventType",
-    "publishing.discovery",
+    "api.publishing.queries.getPublicEventType",
+    "publishing.queries",
     "getPublicEventType",
     "publicQuery",
     "public",
@@ -1434,8 +1434,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "publicQuery; active org + active public/unlisted moderation-visible event type; upcoming occurrences, public DTO only.",
   ],
   [
-    "api.publishing.discovery.getPublicOrganization",
-    "publishing.discovery",
+    "api.publishing.queries.getPublicOrganization",
+    "publishing.queries",
     "getPublicOrganization",
     "publicQuery",
     "public",
@@ -1444,8 +1444,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "publicQuery; active org only; public org fields + public event type count.",
   ],
   [
-    "api.publishing.discovery.listPublicEventTypes",
-    "publishing.discovery",
+    "api.publishing.queries.listPublicEventTypes",
+    "publishing.queries",
     "listPublicEventTypes",
     "publicQuery",
     "public",
@@ -1454,8 +1454,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "publicQuery; active org; public active moderation-visible event types, filtered/limit-bounded.",
   ],
   [
-    "api.publishing.discovery.listPublicOccurrences",
-    "publishing.discovery",
+    "api.publishing.queries.listPublicOccurrences",
+    "publishing.queries",
     "listPublicOccurrences",
     "publicQuery",
     "public",
@@ -1593,9 +1593,9 @@ export const AUTH_MATRIX_CONTRACT: Readonly<
  */
 export const PUBLIC_ENDPOINT_ALLOWLIST: ReadonlyArray<string> = Object.freeze([
   "api.bookings.availability.getBookedTimeSlots",
-  "api.publishing.discovery.getPublicEventIcal",
-  "api.publishing.discovery.getPublicEventType",
-  "api.publishing.discovery.getPublicOrganization",
-  "api.publishing.discovery.listPublicEventTypes",
-  "api.publishing.discovery.listPublicOccurrences",
+  "api.publishing.queries.getPublicEventIcal",
+  "api.publishing.queries.getPublicEventType",
+  "api.publishing.queries.getPublicOrganization",
+  "api.publishing.queries.listPublicEventTypes",
+  "api.publishing.queries.listPublicOccurrences",
 ]);

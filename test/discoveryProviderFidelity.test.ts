@@ -65,7 +65,7 @@ describe("discovery provider fidelity", () => {
     );
 
     const detail = await ctx.t.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { orgSlug: "price-page-lab", slug: "overflow-hydration-event" },
     );
     expect(detail?.truncated).toBe(true);
@@ -73,7 +73,7 @@ describe("discovery provider fidelity", () => {
     expect(detail?.pricing?.variants).toHaveLength(499);
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "price-page-lab" },
     );
     expect(listed).toHaveLength(1);
@@ -126,7 +126,7 @@ describe("discovery provider fidelity", () => {
     expect(strict.rows.some((row) => row._id === visibleId)).toBe(false);
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "lookahead-page-lab" },
     );
     expect(listed.map((row) => row.slug)).toEqual(["visible-last"]);
@@ -134,15 +134,14 @@ describe("discovery provider fidelity", () => {
     expect(listed[0]?.truncated).toBe(false);
 
     const orgDto = await ctx.t.query(
-      api.publishing.discovery.getPublicOrganization,
+      api.publishing.queries.getPublicOrganization,
       { orgSlug: "lookahead-page-lab" },
     );
     expect(orgDto?.truncated).toBe(false);
 
-    const ical = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
-      { orgSlug: "lookahead-page-lab" },
-    );
+    const ical = await ctx.t.query(api.publishing.queries.getPublicEventIcal, {
+      orgSlug: "lookahead-page-lab",
+    });
     expect(ical.truncated).toBe(false);
   });
 });

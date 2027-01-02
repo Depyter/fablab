@@ -336,7 +336,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     );
 
     const first = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "poison-lab-a" },
     );
     const alpha = first.find((row) => row.slug === "alpha-poison");
@@ -361,7 +361,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     ).toBe(alpha.images[0]);
 
     expect(
-      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+      await ctx.t.query(api.publishing.queries.listPublicEventTypes, {
         orgSlug: "poison-lab-a",
       }),
     ).toEqual(first);
@@ -596,7 +596,7 @@ describe("final review: public discovery hydration budget", () => {
     }
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "hydration-budget", limit: 100 },
     );
     expect(listed).toHaveLength(5);
@@ -631,7 +631,7 @@ describe("final review: public discovery hydration budget", () => {
     }
 
     expect(
-      await ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+      await ctx.t.query(api.publishing.queries.listPublicEventTypes, {
         orgSlug: "hydration-budget",
         limit: 100,
       }),

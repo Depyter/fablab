@@ -1,19 +1,13 @@
-// Publishing discovery read model: public projection over active organizations
-// and published event types/occurrences. Thin endpoints live in
-// convex/publishing/discovery.ts. Responses are strict fixed-key DTOs (never raw
-// docs, memberships, payments, emails, moderation metadata, storage ids, or
-// private records) with honest `truncated` flags. Cross-domain reads route
-// through owner service barrels; no direct table access.
 import { ConvexError } from "convex/values";
-import { buildIcalFeed, type IcalEvent } from "../../../shared/ical";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { QueryCtx } from "../../_generated/server";
+import { buildIcalFeed, type IcalEvent } from "../../shared/ical";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
 import {
   getMaterialById,
   getPriceBookById,
   getResourceById,
   listPriceBookRowsPage,
-} from "../../catalog/service";
+} from "../catalog/service";
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,
@@ -22,40 +16,62 @@ import {
   listEventTypeResourceDocs,
   listOccurrenceDocsByOrgWindow,
   listOccurrenceDocsByTypeWindow,
-} from "../../events/service";
-import { resolveFileRefForStorageId } from "../../filesGateway/service";
+} from "../events/service";
+import { resolveFileRefForStorageId } from "../filesGateway/service";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,
-} from "../../identity/service";
-import { compareByCreationAsc, compareStrings } from "../../lib/invariants";
-import { isModerationVisible } from "../../lib/moderationState";
+} from "../identity/service";
+import { compareByCreationAsc, compareStrings } from "../lib/invariants";
+import { isModerationVisible } from "../lib/moderationState";
 
 const MAX_SEARCH_LENGTH = 200;
+
 const MAX_CATEGORY_LENGTH = 100;
+
 const MAX_TAG_LENGTH = 50;
+
 const MAX_PUBLIC_TYPES_SCAN = 500;
+
 const MAX_DEFAULT_ORG_SCAN = 500;
+
 const MAX_PRICE_ITEMS_HYDRATION = 500;
+
 const MAX_EVENT_TYPE_LINKS_HYDRATION = 200;
+
 // Response-wide hydration budget: fail closed with `truncated` instead of
 // exceeding Convex transaction read limits. Storage resolution reserves the
 // worst-case sibling scan cost.
 const MAX_PUBLIC_RESPONSE_HYDRATION_READS = 2_000;
+
 const FILE_SIBLING_HYDRATION_READS = 201;
+
 const DEFAULT_LIST_LIMIT = 50;
+
 const MAX_LIST_LIMIT = 100;
+
 const MAX_UPCOMING_RETURN = 50;
+
 const DEFAULT_OCCURRENCE_LIMIT = 100;
+
 const MAX_OCCURRENCE_LIMIT = 200;
+
 const MAX_OCCURRENCE_SCAN = 1000;
+
 const ICAL_HORIZON_MS = 90 * 86_400_000;
+
 const ICAL_MAX_TOTAL_EVENTS = 1000;
+
 const ICAL_MAX_SCAN_DOCS = 2000;
+
 type DbCtx = Pick<QueryCtx, "db">;
+
 type ReadCtx = Pick<QueryCtx, "db" | "storage">;
+
 type OccurrenceStatus = Doc<"occurrences">["status"];
+
 type EventTypeVisibility = "public" | "unlisted";
+
 type EventTypeKind = "WORKSHOP" | "FABRICATION";
 
 function normalizeFilter(
@@ -71,6 +87,7 @@ function normalizeFilter(
   const normalized = trimmed.toLowerCase();
   return normalized === "" ? undefined : normalized;
 }
+
 async function loadActiveOrganization(
   ctx: DbCtx,
   orgSlug?: string,
@@ -80,6 +97,7 @@ async function loadActiveOrganization(
   }
   return await getOldestActiveOrganization(ctx, MAX_DEFAULT_ORG_SCAN);
 }
+
 function createPublicDtoCtx(ctx: ReadCtx, orgId: Id<"organizations">) {
   return {
     ctx,
@@ -101,7 +119,9 @@ function createPublicDtoCtx(ctx: ReadCtx, orgId: Id<"organizations">) {
     truncated: false,
   };
 }
+
 type PublicDtoCtx = ReturnType<typeof createPublicDtoCtx>;
+
 function reserveHydrationReads(dtoCtx: PublicDtoCtx, count: number): boolean {
   if (dtoCtx.readsLeft < count) {
     dtoCtx.truncated = true;
@@ -110,6 +130,7 @@ function reserveHydrationReads(dtoCtx: PublicDtoCtx, count: number): boolean {
   dtoCtx.readsLeft -= count;
   return true;
 }
+
 function accountHydrationScan(
   dtoCtx: PublicDtoCtx,
   scan: { rows: ReadonlyArray<unknown>; truncated: boolean },
@@ -118,6 +139,7 @@ function accountHydrationScan(
   dtoCtx.readsLeft = Math.max(0, dtoCtx.readsLeft - cost);
   if (scan.truncated) dtoCtx.truncated = true;
 }
+
 function priceBaseFields(row: Doc<"priceItems"> | null) {
   return {
     ...(row?.amountCents !== undefined && { amountCents: row.amountCents }),
@@ -130,14 +152,17 @@ function priceBaseFields(row: Doc<"priceItems"> | null) {
     ...(row?.unitName !== undefined && { unitName: row.unitName }),
   };
 }
+
 function priceVariantDto(row: Doc<"priceItems">) {
   return { name: row.variantName ?? "", ...priceBaseFields(row) };
 }
+
 function toEventTypeKind(kind: unknown): EventTypeKind | null {
   if (kind === "flat") return "WORKSHOP";
   if (kind === "time") return "FABRICATION";
   return null;
 }
+
 // Primary base row follows the canonical booking rule (base rows ordered by
 // creation time then id) so public kind/price matches quote/booking pricing.
 function buildPricingItem(
@@ -164,6 +189,7 @@ function buildPricingItem(
   variantsByItemId.set(itemId, variants);
   return { itemId, kind: itemKind, base: priceBaseFields(base), variants };
 }
+
 function buildPricingDto(book: Doc<"priceBooks">, rows: Doc<"priceItems">[]) {
   if (book.status !== "active" || !/^[A-Z]{3}$/.test(book.currency)) {
     return null;
@@ -198,6 +224,7 @@ function buildPricingDto(book: Doc<"priceBooks">, rows: Doc<"priceItems">[]) {
     ...priceBaseFields(primary),
   };
 }
+
 async function resolveCachedFileUrl(
   dtoCtx: PublicDtoCtx,
   storageId: Id<"_storage">,
@@ -226,6 +253,7 @@ async function resolveCachedFileUrl(
     dtoCtx.fileInFlight.delete(storageId);
   }
 }
+
 async function resolveImageUrls(
   dtoCtx: PublicDtoCtx,
   storageIds: Id<"_storage">[] | undefined,
@@ -294,6 +322,7 @@ async function loadPublicLinkedDocs<
   );
   return out;
 }
+
 async function loadPublicMaterials(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
@@ -335,6 +364,7 @@ async function loadPublicMaterials(
     },
   });
 }
+
 async function loadPublicResources(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
@@ -367,6 +397,7 @@ async function loadPublicResources(
       }),
   });
 }
+
 async function buildPublicEventTypeDto(
   dtoCtx: PublicDtoCtx,
   eventType: Doc<"eventTypes">,
@@ -446,6 +477,7 @@ async function buildPublicEventTypeDto(
     truncated,
   };
 }
+
 async function scanActivePublicTypes(
   ctx: DbCtx,
   organizationId: Id<"organizations">,
@@ -455,6 +487,7 @@ async function scanActivePublicTypes(
     limit: MAX_PUBLIC_TYPES_SCAN,
   });
 }
+
 export async function getPublicOrganization(
   ctx: DbCtx,
   args: { orgSlug?: string },
@@ -474,6 +507,7 @@ export async function getPublicOrganization(
     truncated: scanned.truncated,
   };
 }
+
 export async function listPublicEventTypes(
   ctx: ReadCtx,
   args: {
@@ -539,6 +573,7 @@ export async function listPublicEventTypes(
   }
   return items;
 }
+
 function isPublishedEventType(
   eventType: Doc<"eventTypes"> | null,
 ): eventType is Doc<"eventTypes"> & { visibility: EventTypeVisibility } {
@@ -549,6 +584,7 @@ function isPublishedEventType(
     (eventType.visibility === "public" || eventType.visibility === "unlisted")
   );
 }
+
 export async function getPublicEventType(
   ctx: ReadCtx,
   args: { orgSlug?: string; slug: string },
@@ -592,12 +628,14 @@ export async function getPublicEventType(
     truncated: upcomingTruncated || dtoCtx.truncated,
   };
 }
+
 function compareOccurrenceRows(
   a: Doc<"occurrences">,
   b: Doc<"occurrences">,
 ): number {
   return a.startsAt - b.startsAt || compareStrings(a._id, b._id);
 }
+
 export async function listPublicOccurrences(
   ctx: DbCtx,
   args: {
@@ -756,6 +794,7 @@ export async function listPublicOccurrences(
     truncated: scanTruncated || limitTruncated,
   }));
 }
+
 export async function getPublicEventIcal(
   ctx: DbCtx,
   args: { orgSlug?: string; eventTypeSlug?: string },

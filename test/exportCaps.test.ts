@@ -29,7 +29,7 @@ describe("export and iCal cap boundaries", () => {
       }
     });
     const typeCapFeed = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
+      api.publishing.queries.getPublicEventIcal,
       { orgSlug: "ical-type-cap" },
     );
     expect(typeCapFeed.filename).toBe("ical-type-cap.ics");
@@ -74,7 +74,7 @@ describe("export and iCal cap boundaries", () => {
     expect(seriesId).toBeTruthy();
 
     const orgFeed = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
+      api.publishing.queries.getPublicEventIcal,
       { orgSlug: "ical-occ-cap" },
     );
     expect(orgFeed.filename).toBe("ical-occ-cap.ics");
@@ -82,7 +82,7 @@ describe("export and iCal cap boundaries", () => {
     expect(orgFeed.ics.match(/BEGIN:VEVENT/g)).toHaveLength(1000);
 
     const singleFeed = await ctx.t.query(
-      api.publishing.discovery.getPublicEventIcal,
+      api.publishing.queries.getPublicEventIcal,
       { orgSlug: "ical-occ-cap", eventTypeSlug: "cap-event" },
     );
     expect(singleFeed.filename).toBe("ical-occ-cap-cap-event.ics");

@@ -292,24 +292,24 @@ describe("strict moderation gate parity", () => {
       materialIds: [materialId],
     });
 
-    const d = api.publishing.discovery;
+    const d = api.publishing.queries;
     void d;
     const oq = { orgSlug };
     const etQ = { orgSlug, slug: "gate-public-event" };
     for (const status of ALL_GATE_STATUSES) {
       await patchMod(ctx, "eventTypes", et, status);
       const [orgDto, listed, detail, occs, ical] = await Promise.all([
-        ctx.t.query(api.publishing.discovery.getPublicOrganization, oq),
-        ctx.t.query(api.publishing.discovery.listPublicEventTypes, oq),
-        ctx.t.query(api.publishing.discovery.getPublicEventType, etQ),
-        ctx.t.query(api.publishing.discovery.listPublicOccurrences, {
+        ctx.t.query(api.publishing.queries.getPublicOrganization, oq),
+        ctx.t.query(api.publishing.queries.listPublicEventTypes, oq),
+        ctx.t.query(api.publishing.queries.getPublicEventType, etQ),
+        ctx.t.query(api.publishing.queries.listPublicOccurrences, {
           orgSlug,
           eventTypeId: et,
         }),
-        ctx.t.query(api.publishing.discovery.getPublicEventIcal, oq),
+        ctx.t.query(api.publishing.queries.getPublicEventIcal, oq),
       ]);
       const bySlug = () =>
-        ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+        ctx.t.query(api.publishing.queries.getPublicEventIcal, {
           orgSlug,
           eventTypeSlug: "gate-public-event",
         });
@@ -334,7 +334,7 @@ describe("strict moderation gate parity", () => {
       await patchMod(ctx, "catalogResources", resourceId, status);
       await patchMod(ctx, "catalogMaterials", materialId, status);
       const detail = await ctx.t.query(
-        api.publishing.discovery.getPublicEventType,
+        api.publishing.queries.getPublicEventType,
         etQ,
       );
       expect(detail?.resources.map((r) => r._id)).toEqual(

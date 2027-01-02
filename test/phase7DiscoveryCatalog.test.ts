@@ -234,12 +234,12 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     });
 
     const publicOrg = await ctx.t.query(
-      api.publishing.discovery.getPublicOrganization,
+      api.publishing.queries.getPublicOrganization,
       {},
     );
     expect(publicOrg?.slug).toBe("discovery-extended-lab");
     const all = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       {},
     );
     expect(all.map((r) => r.slug)).toEqual([
@@ -247,7 +247,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
       "beta-fabrication",
     ]);
     const otherList = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "second-discovery-lab" },
     );
     expect(otherList.map((r) => r.slug)).toEqual(["other-org-event"]);
@@ -430,7 +430,7 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
     });
 
     const listed = await ctx.t.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: "discovery-sibling-cap-lab" },
     );
     expect(
@@ -502,11 +502,9 @@ describe("Phase 7.2 public discovery + extended public DTOs", () => {
 
     const listOccs = (
       args: Parameters<
-        typeof ctx.t.query<
-          typeof api.publishing.discovery.listPublicOccurrences
-        >
+        typeof ctx.t.query<typeof api.publishing.queries.listPublicOccurrences>
       >[1] = {},
-    ) => ctx.t.query(api.publishing.discovery.listPublicOccurrences, args);
+    ) => ctx.t.query(api.publishing.queries.listPublicOccurrences, args);
 
     const listed = await listOccs();
     expect(listed.map((r) => r._id)).toEqual([

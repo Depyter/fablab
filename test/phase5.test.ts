@@ -213,7 +213,7 @@ const listFb = (
   });
 
 const pubOrg = (ctx: TestSetup, orgSlug: string) =>
-  ctx.t.query(api.publishing.discovery.getPublicOrganization, { orgSlug });
+  ctx.t.query(api.publishing.queries.getPublicOrganization, { orgSlug });
 
 const pubTypes = (
   ctx: TestSetup,
@@ -225,16 +225,16 @@ const pubTypes = (
     limit?: number;
   } = {},
 ) =>
-  ctx.t.query(api.publishing.discovery.listPublicEventTypes, {
+  ctx.t.query(api.publishing.queries.listPublicEventTypes, {
     orgSlug,
     ...extra,
   });
 
 const pubType = (ctx: TestSetup, orgSlug: string, slug: string) =>
-  ctx.t.query(api.publishing.discovery.getPublicEventType, { orgSlug, slug });
+  ctx.t.query(api.publishing.queries.getPublicEventType, { orgSlug, slug });
 
 const pubIcal = (ctx: TestSetup, orgSlug: string, eventTypeSlug?: string) =>
-  ctx.t.query(api.publishing.discovery.getPublicEventIcal, {
+  ctx.t.query(api.publishing.queries.getPublicEventIcal, {
     orgSlug,
     ...(eventTypeSlug !== undefined ? { eventTypeSlug } : {}),
   });

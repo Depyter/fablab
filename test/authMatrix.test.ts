@@ -1107,10 +1107,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("templateId"),
   },
   {
-    ref: "api.publishing.discovery.getPublicOrganization",
+    ref: "api.publishing.queries.getPublicOrganization",
     access: "public",
     call: (a, fx) =>
-      a.query(api.publishing.discovery.getPublicOrganization, {
+      a.query(api.publishing.queries.getPublicOrganization, {
         orgSlug: fx.orgSlug,
       }),
     assertAllowed: (r, fx) => {
@@ -1124,10 +1124,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.publishing.discovery.listPublicEventTypes",
+    ref: "api.publishing.queries.listPublicEventTypes",
     access: "public",
     call: (a, fx) =>
-      a.query(api.publishing.discovery.listPublicEventTypes, {
+      a.query(api.publishing.queries.listPublicEventTypes, {
         orgSlug: fx.orgSlug,
       }),
     assertAllowed: (r, fx) => {
@@ -1144,10 +1144,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.publishing.discovery.getPublicEventType",
+    ref: "api.publishing.queries.getPublicEventType",
     access: "public",
     call: (a, fx) =>
-      a.query(api.publishing.discovery.getPublicEventType, {
+      a.query(api.publishing.queries.getPublicEventType, {
         orgSlug: fx.orgSlug,
         slug: fx.eventTypeSlug,
       }),
@@ -1166,10 +1166,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.publishing.discovery.listPublicOccurrences",
+    ref: "api.publishing.queries.listPublicOccurrences",
     access: "public",
     call: (a, fx) =>
-      a.query(api.publishing.discovery.listPublicOccurrences, {
+      a.query(api.publishing.queries.listPublicOccurrences, {
         orgSlug: fx.orgSlug,
       }),
     assertAllowed: (r, fx) => {
@@ -1185,10 +1185,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.publishing.discovery.getPublicEventIcal",
+    ref: "api.publishing.queries.getPublicEventIcal",
     access: "public",
     call: (a, fx) =>
-      a.query(api.publishing.discovery.getPublicEventIcal, {
+      a.query(api.publishing.queries.getPublicEventIcal, {
         orgSlug: fx.orgSlug,
         eventTypeSlug: fx.eventTypeSlug,
       }),
@@ -1353,7 +1353,7 @@ describe("runtime authz wrapper matrix", () => {
     ).toEqual([...PUBLIC_ENDPOINT_ALLOWLIST]);
 
     const publicOrg = await anon.query(
-      api.publishing.discovery.getPublicOrganization,
+      api.publishing.queries.getPublicOrganization,
       { orgSlug: fx.orgSlug },
     );
     expect(sortedObjectKeys(publicOrg)).toEqual(PUBLIC_ORGANIZATION_KEYS);
@@ -1365,7 +1365,7 @@ describe("runtime authz wrapper matrix", () => {
     expectPublicPayloadSafe(publicOrg, fx, "getPublicOrganization");
 
     const publicTypes = await anon.query(
-      api.publishing.discovery.listPublicEventTypes,
+      api.publishing.queries.listPublicEventTypes,
       { orgSlug: fx.orgSlug },
     );
     expect(publicTypes.map((t) => t.slug)).toEqual([fx.eventTypeSlug]);
@@ -1386,7 +1386,7 @@ describe("runtime authz wrapper matrix", () => {
     expectPublicPayloadSafe(publicType, fx, "listPublicEventTypes row");
 
     const publicDetail = await anon.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { orgSlug: fx.orgSlug, slug: fx.eventTypeSlug },
     );
     expect(sortedObjectKeys(publicDetail)).toEqual(
@@ -1407,7 +1407,7 @@ describe("runtime authz wrapper matrix", () => {
     expectPublicPayloadSafe(publicDetail, fx, "getPublicEventType public");
 
     const unlistedDetail = await anon.query(
-      api.publishing.discovery.getPublicEventType,
+      api.publishing.queries.getPublicEventType,
       { orgSlug: fx.orgSlug, slug: fx.unlistedEventTypeSlug },
     );
     expect(sortedObjectKeys(unlistedDetail)).toEqual(
@@ -1431,7 +1431,7 @@ describe("runtime authz wrapper matrix", () => {
     ];
     for (const slug of hiddenSlugs) {
       expect(
-        await anon.query(api.publishing.discovery.getPublicEventType, {
+        await anon.query(api.publishing.queries.getPublicEventType, {
           orgSlug: fx.orgSlug,
           slug,
         }),
@@ -1440,7 +1440,7 @@ describe("runtime authz wrapper matrix", () => {
     }
 
     const publicOccurrences = await anon.query(
-      api.publishing.discovery.listPublicOccurrences,
+      api.publishing.queries.listPublicOccurrences,
       { orgSlug: fx.orgSlug },
     );
     expect(publicOccurrences.map((r) => r._id)).toEqual([fx.occurrenceId]);
@@ -1455,7 +1455,7 @@ describe("runtime authz wrapper matrix", () => {
     );
     expect(
       (
-        await anon.query(api.publishing.discovery.listPublicOccurrences, {
+        await anon.query(api.publishing.queries.listPublicOccurrences, {
           orgSlug: fx.orgSlug,
           eventTypeId: fx.unlistedEventTypeId,
         })
@@ -1469,7 +1469,7 @@ describe("runtime authz wrapper matrix", () => {
     ];
     for (const eventTypeId of hiddenIds) {
       expect(
-        await anon.query(api.publishing.discovery.listPublicOccurrences, {
+        await anon.query(api.publishing.queries.listPublicOccurrences, {
           orgSlug: fx.orgSlug,
           eventTypeId,
         }),
@@ -1508,10 +1508,10 @@ describe("runtime authz wrapper matrix", () => {
       [fx.eventTypeSlug, "Auth Matrix Workshop", "public"],
       [fx.unlistedEventTypeSlug, "Auth Matrix Unlisted Workshop", "unlisted"],
     ] as const) {
-      const ical = await anon.query(
-        api.publishing.discovery.getPublicEventIcal,
-        { orgSlug: fx.orgSlug, eventTypeSlug: slug },
-      );
+      const ical = await anon.query(api.publishing.queries.getPublicEventIcal, {
+        orgSlug: fx.orgSlug,
+        eventTypeSlug: slug,
+      });
       expect(sortedObjectKeys(ical)).toEqual(PUBLIC_ICAL_KEYS);
       expect(ical).toMatchObject({
         filename: `${fx.orgSlug}-${slug}.ics`,
@@ -1523,7 +1523,7 @@ describe("runtime authz wrapper matrix", () => {
     for (const slug of hiddenSlugs) {
       await expectRejected(
         `hidden event ical ${slug}`,
-        anon.query(api.publishing.discovery.getPublicEventIcal, {
+        anon.query(api.publishing.queries.getPublicEventIcal, {
           orgSlug: fx.orgSlug,
           eventTypeSlug: slug,
         }),
@@ -1531,7 +1531,7 @@ describe("runtime authz wrapper matrix", () => {
       );
     }
     const allIcal = await anon.query(
-      api.publishing.discovery.getPublicEventIcal,
+      api.publishing.queries.getPublicEventIcal,
       { orgSlug: fx.orgSlug },
     );
     expect(sortedObjectKeys(allIcal)).toEqual(PUBLIC_ICAL_KEYS);
@@ -1544,23 +1544,23 @@ describe("runtime authz wrapper matrix", () => {
 
     for (const orgSlug of ["missing-auth-matrix-org", fx.archivedOrgSlug]) {
       expect(
-        await anon.query(api.publishing.discovery.getPublicOrganization, {
+        await anon.query(api.publishing.queries.getPublicOrganization, {
           orgSlug,
         }),
       ).toBeNull();
       expect(
-        await anon.query(api.publishing.discovery.listPublicEventTypes, {
+        await anon.query(api.publishing.queries.listPublicEventTypes, {
           orgSlug,
         }),
       ).toEqual([]);
       expect(
-        await anon.query(api.publishing.discovery.getPublicEventType, {
+        await anon.query(api.publishing.queries.getPublicEventType, {
           orgSlug,
           slug: fx.eventTypeSlug,
         }),
       ).toBeNull();
       expect(
-        await anon.query(api.publishing.discovery.listPublicOccurrences, {
+        await anon.query(api.publishing.queries.listPublicOccurrences, {
           orgSlug,
         }),
       ).toEqual([]);
@@ -1573,7 +1573,7 @@ describe("runtime authz wrapper matrix", () => {
       ).toEqual([]);
       await expectRejected(
         `inactive org ical ${orgSlug}`,
-        anon.query(api.publishing.discovery.getPublicEventIcal, { orgSlug }),
+        anon.query(api.publishing.queries.getPublicEventIcal, { orgSlug }),
         /Organization not found/,
       );
     }
