@@ -102,7 +102,7 @@ const uploadFile = async (
   size?: number,
 ) => {
   const storageId = await storeBlob(ctx.t, bytes, "image/png");
-  const tracked = await actor.action(api.filesGateway.files.trackUpload, {
+  const tracked = await actor.action(api.filesGateway.actions.trackUpload, {
     originalName,
     upload: storageId,
     size: size ?? (typeof bytes === "string" ? bytes.length : bytes.length),
@@ -414,10 +414,10 @@ describe("durable moderation integration: production file upload path", () => {
       expect(isFileEligible(record)).toBe(false);
 
       await expect(
-        ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
+        ctx.tMaker.query(api.filesGateway.queries.getFileUrl, { fileId }),
       ).rejects.toThrow(/moderation incomplete/);
       expect(
-        await ctx.tMaker.query(api.filesGateway.files.getFileStatuses, {
+        await ctx.tMaker.query(api.filesGateway.queries.getFileStatuses, {
           fileIds: [fileId],
         }),
       ).toEqual([
@@ -452,7 +452,7 @@ describe("durable moderation integration: production file upload path", () => {
       expect(cleanFileTask.leaseUntil).toBeUndefined();
       expect(isFileEligible(cleanRecord)).toBe(true);
       await expect(
-        ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
+        ctx.tMaker.query(api.filesGateway.queries.getFileUrl, { fileId }),
       ).resolves.toEqual(expect.any(String));
       const audits = await auditActions(ctx.t, organizationId);
       expect(
@@ -584,7 +584,7 @@ describe("durable moderation integration: production file upload path", () => {
         staleId,
         "stale task",
       );
-      await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
         fileId: staleId,
         status: "flagged",
         categories: "violence",

@@ -7,7 +7,7 @@ import {
   loadModerationTargetState,
   type ModerationTargetType,
 } from "../convex/content/helpers";
-import { applyFileModeration } from "../convex/filesGateway/service";
+import { applyFileModeration } from "../convex/filesGateway/helpers";
 import {
   assertFileModerationTransition,
   assertModerationTransition,
@@ -263,7 +263,7 @@ describe("moderation review fixes: transition enforcement across all targets", (
       ctx.t.run((c) => applyFileModeration(c, { fileId, status: "clean" })),
     ).rejects.toThrow(/Invalid moderation status transition/);
     await expect(
-      ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
         fileId,
         status: "clean",
       }),

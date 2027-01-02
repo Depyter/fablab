@@ -7,7 +7,7 @@
 // 3. Cross-context relative imports target only the owner's service barrel.
 // 4. Every query uses withIndex/withSearchIndex on a valid index for that table,
 //    no unbounded .collect() or unindexed query iteration, no dead schema indexes.
-// 5. ctx.storage.* stays inside convex/filesGateway/service/**.
+// 5. ctx.storage.* stays inside convex/filesGateway/**.
 // 6. Moderation visibility uses only the strict fail-closed gate.
 // 7. No convex/*/service/** module imports endpoint wrappers from convex/lib/authz
 //    (and read-model/pure services never import convex/lib/authz at all).
@@ -1357,15 +1357,15 @@ describe("context boundaries: query discipline & schema indexes", () => {
 });
 
 describe("context boundaries: storage, moderation gate, and env centralization", () => {
-  test("ctx.storage.* stays inside convex/filesGateway/service/**", () => {
+  test("ctx.storage.* stays inside convex/filesGateway/**", () => {
     const violations = PROD_FACTS.filter(
-      (f) => !f.file.startsWith("convex/filesGateway/service/"),
+      (f) => !f.file.startsWith("convex/filesGateway/"),
     ).flatMap((f) => f.storageUsages);
     expect(violations).toEqual([]);
     expect(
       PROD_FACTS.some(
         (f) =>
-          f.file.startsWith("convex/filesGateway/service/") &&
+          f.file.startsWith("convex/filesGateway/") &&
           f.storageUsages.length > 0,
       ),
     ).toBe(true);

@@ -408,7 +408,7 @@ const trackAction = async (
   oId?: OId,
 ) => {
   const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
-  return await a.action(api.filesGateway.files.trackUpload, {
+  return await a.action(api.filesGateway.actions.trackUpload, {
     ...(oId ? { organizationId: oId } : {}),
     upload: storageId,
     originalName: `${name}.png`,

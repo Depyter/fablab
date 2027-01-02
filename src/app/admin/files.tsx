@@ -9,7 +9,7 @@ export const Route = createFileRoute("/admin/files")({
     // Initial filter is "attention": flagged + failed + skipped + pending queues.
     await Promise.allSettled(
       ATTENTION_STATUSES.map((moderationStatus) =>
-        prefetchStatic(context, api.filesGateway.admin.listModeratableFiles, {
+        prefetchStatic(context, api.filesGateway.queries.listModeratableFiles, {
           moderationStatus,
           limit: 100,
         }),

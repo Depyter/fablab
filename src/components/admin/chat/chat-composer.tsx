@@ -129,9 +129,9 @@ function uploadToStorage(
 
 function useAttachmentUploads() {
   const generateUploadUrl = useMutation(
-    api.filesGateway.files.generateUploadUrl,
+    api.filesGateway.mutations.generateUploadUrl,
   );
-  const trackUpload = useAction(api.filesGateway.files.trackUpload);
+  const trackUpload = useAction(api.filesGateway.actions.trackUpload);
   const [pending, setPending] = useState<Array<PendingAttachment>>([]);
   const previewUrlsRef = useRef<Set<string>>(new Set());
 
@@ -150,7 +150,7 @@ function useAttachmentUploads() {
   const fileIds = pending.flatMap((a) => (a.fileId ? [a.fileId] : []));
   const statusQuery = useQuery(
     convexQuery(
-      api.filesGateway.files.getFileStatuses,
+      api.filesGateway.queries.getFileStatuses,
       fileIds.length > 0 ? { fileIds } : "skip",
     ),
   );

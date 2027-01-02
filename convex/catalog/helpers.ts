@@ -33,12 +33,12 @@ import {
   listEventTypeResourceDocsByResource,
   listOccurrenceDocsByOrgWindow,
 } from "../events/service";
-import type { ClaimGatewayFileIdsArgs } from "../filesGateway/service";
+import type { ClaimGatewayFileIdsArgs } from "../filesGateway/helpers";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
   resolveFileRefForStorageId,
-} from "../filesGateway/service";
+} from "../filesGateway/helpers";
 import { writeAudit } from "../lib/audit";
 import {
   compareByCreationDesc,

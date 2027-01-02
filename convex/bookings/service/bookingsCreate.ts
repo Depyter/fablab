@@ -31,7 +31,7 @@ import {
   listOccurrenceDocsByTypeWindow,
   listRegistrationsForOccurrenceParticipant,
 } from "../../events/service";
-import { claimGatewayFileIds } from "../../filesGateway/service";
+import { claimGatewayFileIds } from "../../filesGateway/helpers";
 import {
   getMembership,
   getProfileById,

@@ -13,7 +13,7 @@ import {
   getFileRecordById,
   getFileRecordByStorageId,
   releaseGatewayFileClaimsByStorageIds,
-} from "../filesGateway/service";
+} from "../filesGateway/helpers";
 import { writeAudit } from "../lib/audit";
 import type { Actor } from "../lib/authz";
 import { assertBoundedRows } from "../lib/boundedRows";

@@ -14,7 +14,7 @@ import {
   getEligibleStorageUrl,
   resolveFileRef,
   resolveFileRefForStorageId,
-} from "../../filesGateway/service";
+} from "../../filesGateway/helpers";
 import { getProfileById } from "../../identity/helpers";
 import {
   compareByCreationAsc,

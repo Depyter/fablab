@@ -183,7 +183,7 @@ describe("final review reconciliation regressions", () => {
       }
     }
     expect(jobs["gateway purge orphaned files"]).toMatchObject({
-      name: "filesGateway/files:purgeOrphanedFiles",
+      name: "filesGateway/mutations:purgeOrphanedFiles",
       schedule: { type: "daily", hourUTC: 3, minuteUTC: 5 },
     });
     expect(jobs["purge expired moderation tasks"]).toMatchObject({

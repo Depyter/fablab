@@ -5,17 +5,13 @@ import { MAX_FILE_SIZE_BYTES } from "../convex/constants";
 import { enqueueFileModerationTask } from "../convex/content/helpers";
 import {
   claimGatewayFileIds,
+  getEligibleStorageUrl,
   releaseGatewayFileClaims,
   releaseGatewayFileClaimsByStorageIds,
-} from "../convex/filesGateway/claims";
-import {
+  resolveFileRefForStorageId,
   resolveUploadMetadata,
   validateUploadMetadata,
-} from "../convex/filesGateway/files";
-import {
-  getEligibleStorageUrl,
-  resolveFileRefForStorageId,
-} from "../convex/filesGateway/service";
+} from "../convex/filesGateway/helpers";
 import {
   addMember,
   auditActions,
@@ -183,7 +179,7 @@ describe("files gateway trackUpload hardening", () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, "abc");
     await expect(
-      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
         originalName: "missing-type.png",
         upload: storageId,
         size: 3,
@@ -203,7 +199,7 @@ describe("files gateway trackUpload hardening", () => {
       "application/x-msdownload",
     );
     await expect(
-      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
         originalName: "disguised.png",
         upload: storageId,
         size: 18,
@@ -233,7 +229,7 @@ describe("files gateway trackUpload hardening", () => {
     const allowedStorage = await storeBlob(ctx, "ok", "image/png");
     await patchSize(allowedStorage, MAX_FILE_SIZE_BYTES);
     const tracked = await ctx.tMaker.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       {
         originalName: "max.png",
         upload: allowedStorage,
@@ -245,7 +241,7 @@ describe("files gateway trackUpload hardening", () => {
     const tooLargeStorage = await storeBlob(ctx, "no", "image/png");
     await patchSize(tooLargeStorage, MAX_FILE_SIZE_BYTES + 1);
     await expect(
-      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
         originalName: "too-large.png",
         upload: tooLargeStorage,
       }),
@@ -268,7 +264,7 @@ describe("files gateway trackUpload hardening", () => {
     for (const [originalName, size, type, expected] of cases) {
       const upload = await storeBlob(ctx, "abc", "image/png");
       await expect(
-        ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+        ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
           originalName,
           upload,
           size,
@@ -281,7 +277,7 @@ describe("files gateway trackUpload hardening", () => {
     const boundaryStorage = await storeBlob(ctx, "abc", "image/png");
     const boundaryName = "b".repeat(255);
     const boundary = await ctx.tMaker.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       {
         originalName: boundaryName,
         upload: boundaryStorage,
@@ -308,7 +304,7 @@ describe("files gateway trackUpload hardening", () => {
       organizationId?: Id<"organizations">,
     ) => {
       const upload = await storeBlob(ctx, name, "image/png");
-      const res = await actor.action(api.filesGateway.files.trackUpload, {
+      const res = await actor.action(api.filesGateway.actions.trackUpload, {
         ...(organizationId ? { organizationId } : {}),
         originalName: name,
         upload,
@@ -528,7 +524,7 @@ describe("files gateway moderation action", () => {
       originalName: "image.png",
       mimeType: "image/png",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId,
       status: "failed",
       categories: "moderation-unavailable",
@@ -537,7 +533,7 @@ describe("files gateway moderation action", () => {
       moderationStatus: "failed",
     });
     await expect(
-      ctx.tMaker.mutation(internal.filesGateway.files.claimFilesInternal, {
+      ctx.tMaker.mutation(internal.filesGateway.mutations.claimFilesInternal, {
         storageIds: [storageId],
         claimedByType: "catalogResource",
         claimedById: "res-1",
@@ -545,10 +541,10 @@ describe("files gateway moderation action", () => {
       }),
     ).rejects.toThrow(/moderation failed/);
     await expect(
-      ctx.tMaker.query(api.filesGateway.files.getFileUrl, { fileId }),
+      ctx.tMaker.query(api.filesGateway.queries.getFileUrl, { fileId }),
     ).rejects.toThrow(/moderation incomplete/);
     expect(
-      await ctx.tMaker.query(api.filesGateway.files.getFileStatuses, {
+      await ctx.tMaker.query(api.filesGateway.queries.getFileStatuses, {
         fileIds: [fileId],
       }),
     ).toEqual([
@@ -684,7 +680,7 @@ describe("files gateway moderation action", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 5));
     const purged = await ctx.t.mutation(
-      internal.filesGateway.files.purgeOrphanedFiles,
+      internal.filesGateway.mutations.purgeOrphanedFiles,
       { graceMs: 0 },
     );
     expect(purged.purged).toBe(2);
@@ -901,33 +897,33 @@ describe("files gateway cross-tenant platform-admin access", () => {
     const unauthorized = /Unauthorized: you do not have access to this file\./;
 
     await expect(
-      ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
+      ctx.tAera.query(api.filesGateway.queries.getFileUrl, { fileId }),
     ).rejects.toThrow(unauthorized);
     expect(
-      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+      await ctx.tAera.query(api.filesGateway.queries.getFileStatuses, {
         fileIds: [fileId],
       }),
     ).toEqual([]);
 
     await addMember(ctx, orgA, ctx.aeraId, "member");
     await expect(
-      ctx.tAera.query(api.filesGateway.files.getFileUrl, { fileId }),
+      ctx.tAera.query(api.filesGateway.queries.getFileUrl, { fileId }),
     ).rejects.toThrow(unauthorized);
     expect(
-      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+      await ctx.tAera.query(api.filesGateway.queries.getFileStatuses, {
         fileIds: [fileId],
       }),
     ).toEqual([]);
 
     await addMember(ctx, orgB, ctx.aeraId, "member");
     await expect(
-      ctx.tAera.query(api.filesGateway.files.getFileUrl, {
+      ctx.tAera.query(api.filesGateway.queries.getFileUrl, {
         organizationId: orgB,
         fileId,
       }),
     ).resolves.toEqual(expect.any(String));
     expect(
-      await ctx.tAera.query(api.filesGateway.files.getFileStatuses, {
+      await ctx.tAera.query(api.filesGateway.queries.getFileStatuses, {
         organizationId: orgB,
         fileIds: [fileId],
       }),

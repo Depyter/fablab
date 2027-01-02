@@ -19,7 +19,7 @@ import { getEventTypeById } from "../../events/service";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaims,
-} from "../../filesGateway/service";
+} from "../../filesGateway/helpers";
 import {
   getMembership,
   getProfileById,

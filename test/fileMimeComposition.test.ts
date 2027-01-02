@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { ALLOWED_MIME_TYPES } from "../convex/constants";
-import { planFileModerationContent } from "../convex/filesGateway/service/files";
+import { planFileModerationContent } from "../convex/filesGateway/helpers";
 import { sniffMimeType } from "../shared/media";
 import {
   blobExists,
@@ -392,7 +392,7 @@ describe("allowed MIME upload -> durable moderation integration", () => {
           for (const item of chunk) {
             const storageId = await storeBlob(ctx, item.bytes, item.mime);
             const result = await ctx.tMaker.action(
-              api.filesGateway.files.trackUpload,
+              api.filesGateway.actions.trackUpload,
               {
                 originalName: item.fileName,
                 upload: storageId,
@@ -445,7 +445,7 @@ describe("shared-blob protection for legacy duplicate records", () => {
 
   const png = raw(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0);
   const applyFlagged = (ctx: Ctx, fileId: Id<"fileRecords">) =>
-    ctx.t.mutation(internal.filesGateway.files.applyModerationInternal, {
+    ctx.t.mutation(internal.filesGateway.mutations.applyModerationInternal, {
       fileId,
       status: "flagged",
       categories: "violence",
@@ -525,9 +525,12 @@ describe("shared-blob protection for legacy duplicate records", () => {
       const other = await insertDirectRecord(ctx, { storageId, ...sibling });
       vi.setSystemTime(base + 1500);
       expect(
-        await ctx.t.mutation(internal.filesGateway.files.purgeOrphanedFiles, {
-          graceMs: 1000,
-        }),
+        await ctx.t.mutation(
+          internal.filesGateway.mutations.purgeOrphanedFiles,
+          {
+            graceMs: 1000,
+          },
+        ),
       ).toEqual({ purged: 1, flaggedSwept: 0 });
       expect(await getFile(ctx, stale)).toBeNull();
       expect(await getFile(ctx, other)).not.toBeNull();
@@ -552,7 +555,7 @@ describe("rejected-upload cleanup (two-phase trackUpload)", () => {
     );
 
     await expect(
-      ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+      ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
         originalName: "evil.png",
         upload: storageId,
         size: 24,

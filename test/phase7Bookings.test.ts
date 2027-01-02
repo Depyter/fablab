@@ -936,11 +936,11 @@ describe("Phase 7.2 booking status/details/lines gaps", () => {
       fulfillmentMode: "full-service",
       attachmentFileIds: [f1.fileId, f2.fileId],
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: f2.fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: f2.fileId,
       status: "flagged",
       categories: "violence",
@@ -1568,11 +1568,11 @@ describe("Phase 7.2 bookings review regression fixes", () => {
     );
     expect(byMat.get(cleanMatId)?.imageUrl).toEqual(expect.any(String));
     expect(byMat.get(pendingMatId)?.imageUrl).toBeNull();
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: cleanFile.fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: cleanFile.fileId,
       status: "flagged",
       categories: "violence",

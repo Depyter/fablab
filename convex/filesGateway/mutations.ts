@@ -1,31 +1,22 @@
-// Thin files-gateway endpoints over service/files.ts.
 import { v } from "convex/values";
-import { internalMutation, internalQuery } from "../_generated/server";
-import { authzAction, authzMutation, authzQuery } from "../lib/authz";
+import { internalMutation } from "../_generated/server";
+import {
+  authzMutation,
+  requireOrganization,
+  requirePolicy,
+  requireStaffTier,
+} from "../lib/authz";
 import {
   applyFileModeration,
   beginUploadIntent,
   claimGatewayFiles as claimGatewayFilesService,
   generateUploadUrl as generateUploadUrlService,
-  getFileRecordById,
-  getFileRecordForModeration,
-  getFileStatuses as getFileStatusesService,
-  getFileUrl as getFileUrlService,
   insertTrackedUpload,
-  listFileRecordsByStorageId,
   purgeOrphanedFiles as purgeOrphanedFilesService,
   resolveUploadIntent,
-  resolveUploadMetadata as resolveUploadMetadataService,
+  retryFileModeration as retryFileModerationService,
   setFileModeration as setFileModerationService,
-  trackUploadAction,
-} from "./service/files";
-
-export {
-  claimGatewayFiles,
-  resolveUploadMetadata,
-  type UploadFileMetadata,
-  validateUploadMetadata,
-} from "./service/files";
+} from "./helpers";
 
 const uploadFields = {
   originalName: v.string(),
@@ -33,41 +24,52 @@ const uploadFields = {
   type: v.optional(v.string()),
   size: v.optional(v.number()),
 };
+
 const actorUploadFields = {
   actorProfileId: v.id("userProfile"),
   organizationId: v.optional(v.id("organizations")),
   ...uploadFields,
 };
+
 const moderationStatusArg = v.union(
+  v.literal("pending"),
   v.literal("clean"),
   v.literal("flagged"),
   v.literal("failed"),
   v.literal("skipped"),
-  v.literal("pending"),
 );
+
+export const retryFileModeration = authzMutation({
+  rateLimit: "retryFileModeration",
+  args: { fileId: v.id("fileRecords") },
+  handler: async (ctx, args) => {
+    const org = requireOrganization(ctx.actor);
+    requirePolicy(ctx.actor, "org.read");
+    requireStaffTier(ctx.actor);
+    return await retryFileModerationService(ctx, {
+      ...args,
+      organizationId: org._id,
+      actorProfileId: ctx.actor.profile._id,
+    });
+  },
+});
+
 export const generateUploadUrl = authzMutation({
   rateLimit: "generateUploadUrl",
   args: {},
   handler: async (ctx) => await generateUploadUrlService(ctx),
 });
-export const trackUpload = authzAction({
-  rateLimit: "uploadFiles",
-  args: uploadFields,
-  handler: async (ctx, args) =>
-    await trackUploadAction(ctx, {
-      ...args,
-      actorProfileId: ctx.actor.profile._id,
-      organizationId: ctx.actor.organization?._id ?? args.organizationId,
-    }),
-});
+
 export const beginUploadIntentInternal = internalMutation({
   args: actorUploadFields,
   handler: async (ctx, args) => await beginUploadIntent(ctx, args),
 });
+
 export const insertTrackedUploadInternal = internalMutation({
   args: { ...actorUploadFields, intentId: v.optional(v.id("uploadIntents")) },
   handler: async (ctx, args) => await insertTrackedUpload(ctx, args),
 });
+
 export const resolveUploadIntentInternal = internalMutation({
   args: {
     intentId: v.id("uploadIntents"),
@@ -83,29 +85,7 @@ export const resolveUploadIntentInternal = internalMutation({
     await resolveUploadIntent(ctx, args);
   },
 });
-export const getFileRecordsByStorageInternal = internalQuery({
-  args: { storageId: v.id("_storage") },
-  handler: async (ctx, args) =>
-    await listFileRecordsByStorageId(ctx, args.storageId),
-});
-export const resolveUploadMetadataInternal = internalQuery({
-  args: { storageId: v.id("_storage") },
-  handler: async (ctx, args) =>
-    await resolveUploadMetadataService(ctx, args.storageId),
-});
-export const getFileUrl = authzQuery({
-  args: { fileId: v.id("fileRecords") },
-  handler: async (ctx, args) =>
-    await getFileUrlService(ctx, { actor: ctx.actor, fileId: args.fileId }),
-});
-export const getFileStatuses = authzQuery({
-  args: { fileIds: v.array(v.id("fileRecords")) },
-  handler: async (ctx, args) =>
-    await getFileStatusesService(ctx, {
-      actor: ctx.actor,
-      fileIds: args.fileIds,
-    }),
-});
+
 export const claimFilesInternal = internalMutation({
   args: {
     storageIds: v.array(v.id("_storage")),
@@ -119,15 +99,7 @@ export const claimFilesInternal = internalMutation({
     await claimGatewayFilesService(ctx, args);
   },
 });
-export const getRecordInternal = internalQuery({
-  args: { fileId: v.id("fileRecords") },
-  handler: async (ctx, args) => await getFileRecordById(ctx, args.fileId),
-});
-export const getRecordForModerationInternal = internalQuery({
-  args: { targetId: v.string() },
-  handler: async (ctx, args) =>
-    await getFileRecordForModeration(ctx, args.targetId),
-});
+
 export const applyModerationInternal = internalMutation({
   args: {
     fileId: v.id("fileRecords"),
@@ -139,6 +111,7 @@ export const applyModerationInternal = internalMutation({
     await applyFileModeration(ctx, args);
   },
 });
+
 export const setFileModeration = internalMutation({
   args: {
     fileId: v.id("fileRecords"),
@@ -149,6 +122,7 @@ export const setFileModeration = internalMutation({
     await setFileModerationService(ctx, args);
   },
 });
+
 export const purgeOrphanedFiles = internalMutation({
   args: { graceMs: v.optional(v.number()) },
   handler: async (ctx, args) => await purgeOrphanedFilesService(ctx, args),

@@ -31,9 +31,10 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 
-const fileAdminApi = api.filesGateway.admin;
+const fileQueries = api.filesGateway.queries;
+const fileMutations = api.filesGateway.mutations;
 type ModeratableFile = FunctionReturnType<
-  typeof fileAdminApi.listModeratableFiles
+  typeof fileQueries.listModeratableFiles
 >[number];
 type QueueFilter =
   "attention" | "flagged" | "failed" | "skipped" | "pending" | "clean" | "all";
@@ -269,7 +270,7 @@ function QueueSection({
   );
 }
 function useRetry() {
-  const retryFileModeration = useMutation(fileAdminApi.retryFileModeration);
+  const retryFileModeration = useMutation(fileMutations.retryFileModeration);
   const { run } = useAdminAction();
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const markBusy = (fileId: string, busy: boolean) => {
@@ -300,7 +301,7 @@ function useStatusQuery(
   enabled: boolean,
 ) {
   return useQuery({
-    ...convexQuery(fileAdminApi.listModeratableFiles, {
+    ...convexQuery(fileQueries.listModeratableFiles, {
       ...(moderationStatus ? { moderationStatus } : {}),
       limit: 100,
     }),

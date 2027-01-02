@@ -12,7 +12,7 @@ import {
   claimGatewayFileIds,
   resolveFileRef,
   textModerationBypassEnabled,
-} from "../filesGateway/service";
+} from "../filesGateway/helpers";
 import {
   getActiveOrgMember,
   getMembershipForOrgUser,

@@ -1,7 +1,7 @@
 // Shared payment DTO projection: resolves gateway proof-file references
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
-import { resolveFileRefForStorageId } from "../../filesGateway/service";
+import { resolveFileRefForStorageId } from "../../filesGateway/helpers";
 import { getProfileById } from "../../identity/helpers";
 
 type FileResolveCtx = { db: QueryCtx["db"]; storage: QueryCtx["storage"] };

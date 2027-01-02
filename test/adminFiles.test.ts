@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { getStaffInboxFilesAttentionProjection } from "../convex/filesGateway/service";
+import { getStaffInboxFilesAttentionProjection } from "../convex/filesGateway/helpers";
 import {
   auditActions,
   createExtraUser,
@@ -142,7 +142,7 @@ describe("filesGateway/admin moderation queue", () => {
     } = await setupQueue();
 
     const rows = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA },
     );
     const ids = rows.map((r) => r.fileId);
@@ -174,38 +174,38 @@ describe("filesGateway/admin moderation queue", () => {
     const { orgA, staff, flaggedId, cleanId } = await setupQueue();
 
     const flagged = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, moderationStatus: "flagged" },
     );
     expect(flagged.map((r) => r.fileId)).toEqual([flaggedId]);
 
     const claimed = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, status: "claimed" },
     );
     expect(claimed.map((r) => r.fileId)).toEqual([cleanId]);
 
     const pending = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, moderationStatus: "pending" },
     );
     expect(pending.every((r) => r.moderationStatus === "pending")).toBe(true);
     expect(pending.length).toBeGreaterThan(0);
 
     const limited = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, limit: 1 },
     );
     expect(limited).toHaveLength(1);
     await expect(
-      staff.t.query(api.filesGateway.admin.listModeratableFiles, {
+      staff.t.query(api.filesGateway.queries.listModeratableFiles, {
         organizationId: orgA,
         limit: 101,
       }),
     ).rejects.toThrow(/limit/);
     for (const badLimit of [0, -1, 1.5]) {
       await expect(
-        staff.t.query(api.filesGateway.admin.listModeratableFiles, {
+        staff.t.query(api.filesGateway.queries.listModeratableFiles, {
           organizationId: orgA,
           limit: badLimit,
         }),
@@ -217,19 +217,19 @@ describe("filesGateway/admin moderation queue", () => {
     const { orgA, staff, cleanId } = await setupQueue();
 
     const claimedClean = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, status: "claimed", moderationStatus: "clean" },
     );
     expect(claimedClean.map((r) => r.fileId)).toEqual([cleanId]);
 
     const claimedPending = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, status: "claimed", moderationStatus: "pending" },
     );
     expect(claimedPending).toEqual([]);
 
     const pendingClean = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, status: "pending", moderationStatus: "clean" },
     );
     expect(pendingClean).toEqual([]);
@@ -239,12 +239,12 @@ describe("filesGateway/admin moderation queue", () => {
     const { ctx, orgA, pendingId } = await setupQueue();
 
     await expect(
-      ctx.tHarley.query(api.filesGateway.admin.listModeratableFiles, {
+      ctx.tHarley.query(api.filesGateway.queries.listModeratableFiles, {
         organizationId: orgA,
       }),
     ).rejects.toThrow(/Forbidden/);
     await expect(
-      ctx.tHarley.mutation(api.filesGateway.admin.retryFileModeration, {
+      ctx.tHarley.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: pendingId,
       }),
@@ -263,7 +263,7 @@ describe("filesGateway/admin moderation queue", () => {
     } = await setupQueue();
 
     const result = await staff.t.mutation(
-      api.filesGateway.admin.retryFileModeration,
+      api.filesGateway.mutations.retryFileModeration,
       { organizationId: orgA, fileId: skippedId },
     );
     expect(result).toEqual({ fileId: skippedId, scheduled: true });
@@ -287,19 +287,19 @@ describe("filesGateway/admin moderation queue", () => {
     expect(afterFlush?.moderationStatus).toBe("skipped");
 
     await expect(
-      staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
+      staff.t.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: flaggedId,
       }),
     ).rejects.toThrow(/Flagged files cannot be re-moderated/);
     await expect(
-      staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
+      staff.t.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: otherOrgId,
       }),
     ).rejects.toThrow(/File not found in this organization/);
     await expect(
-      staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
+      staff.t.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: outsiderUploadId,
       }),
@@ -310,7 +310,7 @@ describe("filesGateway/admin moderation queue", () => {
     const { orgA, staff, cleanId } = await setupQueue();
 
     await expect(
-      staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
+      staff.t.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: cleanId,
       }),
@@ -339,7 +339,7 @@ describe("filesGateway/admin moderation queue", () => {
     });
 
     const rows = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, moderationStatus: "pending", limit: 100 },
     );
     expect(rows).toHaveLength(100);
@@ -400,23 +400,23 @@ describe("filesGateway/admin moderation queue", () => {
     });
 
     expect(
-      await otherStaff.t.query(api.filesGateway.admin.listModeratableFiles, {
+      await otherStaff.t.query(api.filesGateway.queries.listModeratableFiles, {
         organizationId: otherOrg,
       }),
     ).toEqual([]);
     const defaultRows = await defaultStaff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: defaultOrg },
     );
     expect(defaultRows.map((row) => row.fileId)).toContain(uploadId);
     const adminRows = await ctx.tAera.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: otherOrg },
     );
     expect(adminRows.map((row) => row.fileId)).not.toContain(uploadId);
 
     const uploaderStatuses = await uploader.t.query(
-      api.filesGateway.files.getFileStatuses,
+      api.filesGateway.queries.getFileStatuses,
       { fileIds: [uploadId] },
     );
     expect(uploaderStatuses.map((row) => row.fileId)).toEqual([uploadId]);
@@ -425,7 +425,7 @@ describe("filesGateway/admin moderation queue", () => {
       organizationId: defaultOrg,
     });
     const afterArchive = await otherStaff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: otherOrg },
     );
     expect(afterArchive.map((row) => row.fileId)).toContain(uploadId);
@@ -443,7 +443,7 @@ describe("filesGateway/admin moderation queue", () => {
     });
 
     const failedRows = await staff.t.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: orgA, moderationStatus: "failed" },
     );
     expect(failedRows.map((row) => row.fileId)).toEqual([failedId]);
@@ -453,7 +453,7 @@ describe("filesGateway/admin moderation queue", () => {
     });
 
     const retried = await staff.t.mutation(
-      api.filesGateway.admin.retryFileModeration,
+      api.filesGateway.mutations.retryFileModeration,
       { organizationId: orgA, fileId: failedId },
     );
     expect(retried).toEqual({ fileId: failedId, scheduled: true });
@@ -531,7 +531,7 @@ describe("filesGateway/admin moderation queue", () => {
       await c.db.delete("fileRecords", pendingId);
     });
     await expect(
-      staff.t.mutation(api.filesGateway.admin.retryFileModeration, {
+      staff.t.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId: orgA,
         fileId: pendingId,
       }),

@@ -4,18 +4,16 @@ import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import type { Id } from "../convex/_generated/dataModel";
 import {
+  applyFileModeration,
   listFileClaimsForEntity,
   listFileClaimsForFile,
   listFileClaimsForOrganization,
+  listFileRecordsByStorageId,
   releaseFileClaimsForEntity,
   releaseGatewayFileClaimsByStorageIds,
   resolveFileRefForStorageId,
-} from "../convex/filesGateway/claims";
-import {
-  applyFileModeration,
-  listFileRecordsByStorageId,
   trackUpload,
-} from "../convex/filesGateway/service/files";
+} from "../convex/filesGateway/helpers";
 import { assertBoundedRows } from "../convex/lib/boundedRows";
 
 type Row = Record<string, unknown>;
@@ -177,15 +175,13 @@ describe("assertBoundedRows shared helper", () => {
 });
 
 describe("filesGateway bounded query static guardrails", () => {
-  test("claims.ts and files.ts contain no unbounded .collect() call sites", () => {
-    for (const rel of [
-      "convex/filesGateway/service/claims.ts",
-      "convex/filesGateway/service/files.ts",
-    ]) {
-      expect(
-        readFileSync(path.resolve(process.cwd(), rel), "utf8"),
-      ).not.toContain(".collect(");
-    }
+  test("filesGateway helpers contain no unbounded .collect() call sites", () => {
+    expect(
+      readFileSync(
+        path.resolve(process.cwd(), "convex/filesGateway/helpers.ts"),
+        "utf8",
+      ),
+    ).not.toContain(".collect(");
   });
 });
 

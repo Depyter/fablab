@@ -9,7 +9,7 @@ import { getOccurrenceById } from "../../events/service";
 import {
   claimGatewayFileIds,
   releaseGatewayFileClaimsByStorageIds,
-} from "../../filesGateway/service";
+} from "../../filesGateway/helpers";
 import { getOrganizationById } from "../../identity/helpers";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";

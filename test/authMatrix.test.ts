@@ -886,31 +886,31 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.filesGateway.admin.listModeratableFiles",
+    ref: "api.filesGateway.queries.listModeratableFiles",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.filesGateway.admin.listModeratableFiles, orgArg(fx)),
+      a.query(api.filesGateway.queries.listModeratableFiles, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {
-    ref: "api.filesGateway.files.generateUploadUrl",
+    ref: "api.filesGateway.mutations.generateUploadUrl",
     access: "authenticated",
-    call: (a) => a.mutation(api.filesGateway.files.generateUploadUrl, {}),
+    call: (a) => a.mutation(api.filesGateway.mutations.generateUploadUrl, {}),
     assertAllowed: (r) => expect(typeof r).toBe("string"),
   },
   {
-    ref: "api.filesGateway.files.getFileUrl",
+    ref: "api.filesGateway.queries.getFileUrl",
     access: "authenticated",
     resourceScoped: true,
     call: (a, fx) =>
-      a.query(api.filesGateway.files.getFileUrl, { fileId: fx.memberFileId }),
+      a.query(api.filesGateway.queries.getFileUrl, { fileId: fx.memberFileId }),
     assertAllowed: (r) => expect(typeof r).toBe("string"),
   },
   {
-    ref: "api.filesGateway.files.trackUpload",
+    ref: "api.filesGateway.actions.trackUpload",
     access: "authenticated",
     call: async (a, fx) =>
-      a.action(api.filesGateway.files.trackUpload, {
+      a.action(api.filesGateway.actions.trackUpload, {
         originalName: `${fx.nextUnique("matrix-upload")}.png`,
         upload: await storeBlob(fx.ctx, "auth matrix upload", "image/png"),
         size: 18,

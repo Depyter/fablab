@@ -3,11 +3,11 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
+  canStaffSeeRecord,
   claimGatewayFileIds,
   resolveFileRef,
   resolveFileRefForStorageId,
-} from "../convex/filesGateway/claims";
-import { canStaffSeeRecord } from "../convex/filesGateway/service/admin";
+} from "../convex/filesGateway/helpers";
 import {
   addMember,
   captureError,
@@ -90,13 +90,13 @@ describe("final review: untagged upload adoption and visibility", () => {
     });
 
     const staffRows = await ctx.tMaker.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: victimOrg },
     );
     expect(staffRows.map((row) => row.fileId)).toContain(fileId);
 
     const adminRows = await ctx.tAera.query(
-      api.filesGateway.admin.listModeratableFiles,
+      api.filesGateway.queries.listModeratableFiles,
       { organizationId: attackerOrg },
     );
     expect(adminRows.map((row) => row.fileId)).not.toContain(fileId);
@@ -123,7 +123,7 @@ describe("final review: untagged upload adoption and visibility", () => {
     expect(await claimsFor(ctx, fileId)).toEqual([]);
 
     await expect(
-      ctx.tAera.query(api.filesGateway.files.getFileUrl, {
+      ctx.tAera.query(api.filesGateway.queries.getFileUrl, {
         organizationId: attackerOrg,
         fileId,
       }),
@@ -455,7 +455,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     expect(bookingBefore.resolvedFiles).toEqual([]);
 
     const checkStatus = (fileId: Id<"fileRecords">) =>
-      ctx.tHarley.query(api.filesGateway.files.getFileStatuses, {
+      ctx.tHarley.query(api.filesGateway.queries.getFileStatuses, {
         organizationId: org,
         fileIds: [fileId],
       });
@@ -657,7 +657,7 @@ describe("final review: getFileStatuses input bounds", () => {
     });
 
     const duplicated = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
+      api.filesGateway.queries.getFileStatuses,
       {
         organizationId: org,
         fileIds: Array.from({ length: 8192 }, () => fileId),
@@ -686,7 +686,7 @@ describe("final review: getFileStatuses input bounds", () => {
 
     expect(
       await errMsg(() =>
-        ctx.tHarley.query(api.filesGateway.files.getFileStatuses, {
+        ctx.tHarley.query(api.filesGateway.queries.getFileStatuses, {
           organizationId: org,
           fileIds: uniqueIds,
         }),
@@ -695,7 +695,7 @@ describe("final review: getFileStatuses input bounds", () => {
 
     const fiveHundred = uniqueIds.slice(0, 500);
     const deduped = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
+      api.filesGateway.queries.getFileStatuses,
       { organizationId: org, fileIds: [...fiveHundred, ...fiveHundred] },
     );
     expect(deduped).toHaveLength(500);

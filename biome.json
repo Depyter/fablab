@@ -31,7 +31,7 @@
       "path": "./biome-plugins/no-direct-storage.grit",
       "includes": [
         "convex/**/*.{ts,tsx}",
-        "!convex/filesGateway/service/**/*.{ts,tsx}",
+        "!convex/filesGateway/**/*.{ts,tsx}",
         "!convex/admin/dummyData.ts"
       ]
     },

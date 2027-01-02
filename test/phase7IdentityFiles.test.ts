@@ -375,12 +375,12 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     );
 
     const statusOf = (a: TestActor, fileId: Id<"fileRecords">) =>
-      a.query(api.filesGateway.files.getFileStatuses, {
+      a.query(api.filesGateway.queries.getFileStatuses, {
         organizationId: orgId,
         fileIds: [fileId],
       });
     const urlOf = (a: TestActor, fileId: Id<"fileRecords">) =>
-      a.query(api.filesGateway.files.getFileUrl, {
+      a.query(api.filesGateway.queries.getFileUrl, {
         organizationId: orgId,
         fileId,
       });
@@ -394,7 +394,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       type: "image/png",
     };
     const tracked = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       uploadArgs,
     );
     expect(tracked).toMatchObject({ fileId: expect.any(String) });
@@ -402,7 +402,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     expect(tracked).not.toHaveProperty("organizationId");
 
     const retry = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       uploadArgs,
     );
     expect(retry).toMatchObject({ fileId: tracked.fileId, deduplicated: true });
@@ -521,7 +521,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const flagged = await insertModFile(ctx.t, ctx.makerId, "flagged");
     const skippedStorage = await storeBlob(ctx.t, "skip", "image/png");
     const skipped = await ctx.tMaker.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       {
         organizationId: orgId,
         originalName: "skipped.png",
@@ -686,7 +686,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       try {
         expect(
           typeof (await ctx.tHarley.mutation(
-            api.filesGateway.files.generateUploadUrl,
+            api.filesGateway.mutations.generateUploadUrl,
             {},
           )),
         ).toBe("string");
@@ -701,7 +701,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
 
     const storageId = await storeBlob(ctx.t, "upload", "image/png");
     const tracked = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       {
         originalName: "upload.png",
         upload: storageId,

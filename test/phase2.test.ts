@@ -78,7 +78,7 @@ const trackPng = async (
   content: string,
 ) => {
   const storageId = await storeBlob(ctx.t, content, "image/png");
-  const tracked = await actor.action(api.filesGateway.files.trackUpload, {
+  const tracked = await actor.action(api.filesGateway.actions.trackUpload, {
     originalName,
     upload: storageId,
     size: content.length,
@@ -424,11 +424,11 @@ describe("Phase 2 files gateway", () => {
     expect(record?.status).toBe("pending");
     expect(["pending", "skipped"]).toContain(record?.moderationStatus);
 
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId,
       status: "clean",
     });
@@ -439,7 +439,7 @@ describe("Phase 2 files gateway", () => {
       claimedByType: "catalogResource" | "catalogMaterial" = "catalogResource",
       claimedById = "some-resource",
     ) =>
-      ctx.t.mutation(internal.filesGateway.files.claimFilesInternal, {
+      ctx.t.mutation(internal.filesGateway.mutations.claimFilesInternal, {
         storageIds: [storageId],
         claimedByType,
         claimedById,
@@ -453,22 +453,22 @@ describe("Phase 2 files gateway", () => {
       /already been claimed/,
     );
 
-    const url = await ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
+    const url = await ctx.tHarley.query(api.filesGateway.queries.getFileUrl, {
       fileId,
     });
     expect(typeof url).toBe("string");
 
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId,
       status: "flagged",
       categories: "violence",
     });
     await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, { fileId }),
+      ctx.tHarley.query(api.filesGateway.queries.getFileUrl, { fileId }),
     ).rejects.toThrow(/content policies/);
     await flushScheduledFunctions(ctx.t);
   });
@@ -477,16 +477,23 @@ describe("Phase 2 files gateway", () => {
     const ctx = await setupUsers();
     const { fileId } = await trackPng(ctx, ctx.tHarley, "junk.png", "junk");
     expect(
-      (await ctx.t.mutation(internal.filesGateway.files.purgeOrphanedFiles, {}))
-        .purged,
+      (
+        await ctx.t.mutation(
+          internal.filesGateway.mutations.purgeOrphanedFiles,
+          {},
+        )
+      ).purged,
     ).toBe(0);
 
     await new Promise((r) => setTimeout(r, 5));
     expect(
       (
-        await ctx.t.mutation(internal.filesGateway.files.purgeOrphanedFiles, {
-          graceMs: 0,
-        })
+        await ctx.t.mutation(
+          internal.filesGateway.mutations.purgeOrphanedFiles,
+          {
+            graceMs: 0,
+          },
+        )
       ).purged,
     ).toBe(1);
     expect(await getFile(ctx.t, fileId)).toBeNull();
@@ -674,16 +681,16 @@ describe("Phase 2 review regressions", () => {
       type: "image/png",
     };
     const first = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       upload,
     );
     const again = await ctx.tHarley.action(
-      api.filesGateway.files.trackUpload,
+      api.filesGateway.actions.trackUpload,
       upload,
     );
     expect(again.fileId).toBe(first.fileId);
     await expect(
-      ctx.tMaker.action(api.filesGateway.files.trackUpload, upload),
+      ctx.tMaker.action(api.filesGateway.actions.trackUpload, upload),
     ).rejects.toThrow(/already tracked/);
   });
 
@@ -691,7 +698,7 @@ describe("Phase 2 review regressions", () => {
     const ctx = await setupUsers();
     const { fileId } = await trackPng(ctx, ctx.tHarley, "y.png", "y");
     await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, { fileId }),
+      ctx.tHarley.query(api.filesGateway.queries.getFileUrl, { fileId }),
     ).rejects.toThrow(/moderation|not available|still being/);
   });
 });

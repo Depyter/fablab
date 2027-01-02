@@ -20,7 +20,7 @@ import {
 import {
   claimGatewayFileIds,
   resolveFileRefsForStorageIds,
-} from "../../filesGateway/service";
+} from "../../filesGateway/helpers";
 import { getOrganizationById } from "../../identity/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";

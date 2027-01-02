@@ -88,7 +88,7 @@ async function expectRejectedUpload(
   errorPattern: RegExp,
 ) {
   await expect(
-    ctx.tMaker.action(api.filesGateway.files.trackUpload, {
+    ctx.tMaker.action(api.filesGateway.actions.trackUpload, {
       ...args,
       upload: storageId,
     }),
@@ -166,7 +166,7 @@ describe("durable rejected-upload cleanup (two-phase trackUpload)", () => {
         );
         const storageId = await storeBlob(ctx, PNG_BYTES, "image/png");
         const tracked = await ctx.tMaker.action(
-          api.filesGateway.files.trackUpload,
+          api.filesGateway.actions.trackUpload,
           {
             originalName: "good.png",
             upload: storageId,
@@ -207,7 +207,7 @@ describe("durable rejected-upload cleanup (two-phase trackUpload)", () => {
     const ctx = await setupUsers();
     const storageId = await storeBlob(ctx, "abc", "image/png");
     const track = (actor: TestSetup["tMaker"], originalName: string) =>
-      actor.action(api.filesGateway.files.trackUpload, {
+      actor.action(api.filesGateway.actions.trackUpload, {
         originalName,
         upload: storageId,
         size: 3,
@@ -274,7 +274,7 @@ describe("stale pending upload-intent sweep in purgeOrphanedFiles", () => {
 
       expect(
         await ctx.t.mutation(
-          internal.filesGateway.files.purgeOrphanedFiles,
+          internal.filesGateway.mutations.purgeOrphanedFiles,
           {},
         ),
       ).toEqual({

@@ -278,7 +278,7 @@ export default defineConfig([
           selector:
             "VariableDeclarator[id.type='ObjectPattern'][init.name='ctx'] > ObjectPattern > Property[key.name='storage']",
           message:
-            "Direct ctx.storage access is forbidden outside convex/filesGateway/service/**; route through convex/filesGateway/service.ts.",
+            "Direct ctx.storage access is forbidden outside convex/filesGateway/**.",
         },
       ],
     },
@@ -292,12 +292,9 @@ export default defineConfig([
     },
   },
   {
-    // Storage access is allowed only inside filesGateway/service/** and the
+    // Storage access is allowed only inside convex/filesGateway/** and the
     // dev-only dummyData seeder.
-    files: [
-      "convex/filesGateway/service/**/*.{ts,tsx}",
-      "convex/admin/dummyData.ts",
-    ],
+    files: ["convex/filesGateway/**/*.{ts,tsx}", "convex/admin/dummyData.ts"],
     rules: {
       "no-restricted-syntax": "off",
     },

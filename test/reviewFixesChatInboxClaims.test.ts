@@ -6,10 +6,10 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import {
+  claimGatewayFiles,
   listFileClaimsForEntity,
   releaseFileClaimsForEntity,
-} from "../convex/filesGateway/claims";
-import { claimGatewayFiles } from "../convex/filesGateway/files";
+} from "../convex/filesGateway/helpers";
 import { createOrg, getFile, insertFile, storeBlob } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -172,7 +172,7 @@ describe("review fixes: file claims gateway routing and legacy release", () => {
       uploadedBy: ctx.makerId,
       organizationId,
     });
-    await ctx.t.mutation(internal.filesGateway.files.claimFilesInternal, {
+    await ctx.t.mutation(internal.filesGateway.mutations.claimFilesInternal, {
       storageIds: [internalStorage],
       claimedByType: "booking",
       claimedById: "gw-booking-1",

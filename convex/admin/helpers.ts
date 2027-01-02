@@ -15,7 +15,7 @@ import {
   listOccurrenceDocsByOrgWindow,
   listRegistrationDocsByOrgStatus,
 } from "../events/service";
-import { getStaffInboxFilesAttentionProjection } from "../filesGateway/service";
+import { getStaffInboxFilesAttentionProjection } from "../filesGateway/helpers";
 import { getProfileDisplayName } from "../identity/helpers";
 import { compareStrings, sliceLookaheadPage } from "../lib/invariants";
 import { listNotificationFailureProjectionForOrg } from "../notify/service";

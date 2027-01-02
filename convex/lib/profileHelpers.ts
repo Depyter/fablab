@@ -4,7 +4,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
   getEligibleStorageUrl,
   getFileRecordByStorageId,
-} from "../filesGateway/service";
+} from "../filesGateway/helpers";
 
 /** True when the profile is suspended and the ban has not expired. */
 export function isSuspendedProfile(

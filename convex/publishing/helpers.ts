@@ -17,7 +17,7 @@ import {
   listOccurrenceDocsByOrgWindow,
   listOccurrenceDocsByTypeWindow,
 } from "../events/service";
-import { resolveFileRefForStorageId } from "../filesGateway/service";
+import { resolveFileRefForStorageId } from "../filesGateway/helpers";
 import {
   getActiveOrganizationBySlug,
   getOldestActiveOrganization,

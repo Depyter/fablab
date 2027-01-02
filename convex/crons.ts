@@ -9,7 +9,7 @@ const MODERATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 crons.daily(
   "gateway purge orphaned files",
   { hourUTC: 3, minuteUTC: 5 },
-  internal.filesGateway.files.purgeOrphanedFiles,
+  internal.filesGateway.mutations.purgeOrphanedFiles,
   {},
 );
 

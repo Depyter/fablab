@@ -304,11 +304,11 @@ describe("Phase 7.2 payment gaps", () => {
     });
     await rejects(e.confirm(sub.paymentId), /not unverified/);
 
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: p2.fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: p2.fileId,
       status: "flagged",
       categories: "violence",

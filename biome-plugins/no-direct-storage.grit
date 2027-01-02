@@ -11,5 +11,5 @@ or {
   `$obj.storage.store($_)` as $expr where { not $obj <: `ctx` },
   `$obj.storage.getMetadata($_)` as $expr where { not $obj <: `ctx` }
 } where {
-  register_diagnostic(span=$expr, message="Direct ctx.storage access is forbidden outside convex/filesGateway/service/**; route through convex/filesGateway/service.ts.", severity="error")
+  register_diagnostic(span=$expr, message="Direct ctx.storage access is forbidden outside convex/filesGateway/**.", severity="error")
 }

@@ -3,7 +3,10 @@ import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import {
+  canStaffSeeRecord,
   claimGatewayFileIds,
+  getFileRecordByStorageId,
+  getStaffInboxFilesAttentionProjection,
   listFileClaimsForEntity,
   listFileClaimsForFile,
   listFileClaimsForOrganization,
@@ -11,15 +14,8 @@ import {
   releaseGatewayFileClaims,
   releaseGatewayFileClaimsByStorageIds,
   resolveFileRef,
-} from "../convex/filesGateway/claims";
-import {
-  canStaffSeeRecord,
-  getStaffInboxFilesAttentionProjection,
-} from "../convex/filesGateway/service/admin";
-import {
-  getFileRecordByStorageId,
   setFileModeration,
-} from "../convex/filesGateway/service/files";
+} from "../convex/filesGateway/helpers";
 import {
   getSafeProfilePicUrl,
   isStorageFlagged,
@@ -620,7 +616,7 @@ describe("filesGateway ref-counted fileClaims lifecycle", () => {
 
           const assertInvariants = async (where: string) => {
             const statuses = await ctx.tMaker.query(
-              api.filesGateway.files.getFileStatuses,
+              api.filesGateway.queries.getFileStatuses,
               { fileIds },
             );
             expect(statuses, `${where}: all status rows`).toHaveLength(

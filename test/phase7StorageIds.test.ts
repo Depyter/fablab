@@ -47,7 +47,7 @@ const track = (
   upload: Id<"_storage">,
   size: number,
 ) =>
-  ctx.tHarley.action(api.filesGateway.files.trackUpload, {
+  ctx.tHarley.action(api.filesGateway.actions.trackUpload, {
     organizationId,
     originalName,
     upload,
@@ -82,17 +82,17 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expect(pendingTracked).not.toHaveProperty("storageId");
     expectNoStorageLeak(pendingTracked, [uploadStorageId, pendingStorageId]);
 
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: tracked.fileId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+    await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
       fileId: tracked.fileId,
       status: "clean",
     });
 
     const statuses = await ctx.tHarley.query(
-      api.filesGateway.files.getFileStatuses,
+      api.filesGateway.queries.getFileStatuses,
       {
         organizationId: orgId,
         fileIds: [tracked.fileId, pendingTracked.fileId],
@@ -131,7 +131,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expect(pendingStatus).not.toHaveProperty("storageId");
 
     const cleanUrl = await ctx.tHarley.query(
-      api.filesGateway.files.getFileUrl,
+      api.filesGateway.queries.getFileUrl,
       { organizationId: orgId, fileId: tracked.fileId },
     );
     expect(cleanUrl).toEqual(expect.any(String));
@@ -139,7 +139,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expect(cleanUrl).toMatch(/^https?:\/\//);
 
     await expect(
-      ctx.tHarley.query(api.filesGateway.files.getFileUrl, {
+      ctx.tHarley.query(api.filesGateway.queries.getFileUrl, {
         organizationId: orgId,
         fileId: pendingTracked.fileId,
       }),
@@ -471,12 +471,12 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
         bookingId,
       });
     const flagFile = async (fileId: Id<"fileRecords">) => {
-      await ctx.t.mutation(internal.filesGateway.files.setFileModeration, {
+      await ctx.t.mutation(internal.filesGateway.mutations.setFileModeration, {
         fileId,
         status: "pending",
       });
       return await ctx.t.mutation(
-        internal.filesGateway.files.setFileModeration,
+        internal.filesGateway.mutations.setFileModeration,
         {
           fileId,
           status: "flagged",

@@ -207,14 +207,14 @@ describe("per-endpoint rate limit buckets", () => {
 
     for (let i = 0; i < 5; i++) {
       await expect(
-        ctx.tMaker.mutation(api.filesGateway.admin.retryFileModeration, {
+        ctx.tMaker.mutation(api.filesGateway.mutations.retryFileModeration, {
           organizationId,
           fileId,
         }),
       ).resolves.toEqual({ fileId, scheduled: true });
     }
     await expect(
-      ctx.tMaker.mutation(api.filesGateway.admin.retryFileModeration, {
+      ctx.tMaker.mutation(api.filesGateway.mutations.retryFileModeration, {
         organizationId,
         fileId,
       }),

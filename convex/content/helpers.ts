@@ -41,7 +41,7 @@ import {
   evaluateFileModerationTask,
   getFileRecordById,
   textModerationBypassEnabled,
-} from "../filesGateway/service";
+} from "../filesGateway/helpers";
 import { writeAudit } from "../lib/audit";
 import { resolveScanLimit } from "../lib/invariants";
 import type {

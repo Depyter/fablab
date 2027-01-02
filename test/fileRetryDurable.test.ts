@@ -47,7 +47,7 @@ const durableTest = (
     }),
   );
 const retry = (ctx: Ctx, org: OrgId, fileId: FileId) =>
-  ctx.tMaker.mutation(api.filesGateway.admin.retryFileModeration, {
+  ctx.tMaker.mutation(api.filesGateway.mutations.retryFileModeration, {
     organizationId: org,
     fileId,
   });
