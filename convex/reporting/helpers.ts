@@ -1,27 +1,27 @@
 // Org-scoped reporting read model: bounded analytics aggregates and
 // allowlisted, formula-safe CSV exports. No direct table access.
 import { ConvexError } from "convex/values";
-import { toCsv } from "../../../shared/csv";
-import { assertSafeMoney, safeAddMoney } from "../../../shared/money";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { QueryCtx } from "../../_generated/server";
+import { toCsv } from "../../shared/csv";
+import { assertSafeMoney, safeAddMoney } from "../../shared/money";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
 import {
   listBookingDocsByOrg,
   listPaymentDocsByOrg,
-} from "../../bookings/service";
+} from "../bookings/service";
 import {
   countScheduledFutureOccurrencesForOrg,
   isSeatHoldingStatus,
   listRegistrationDocsByOrgStatus,
   summarizeFeedbackForOrg,
-} from "../../events/service";
-import { getProfileDisplayName } from "../../identity/service";
+} from "../events/service";
+import { getProfileDisplayName } from "../identity/service";
 import {
   assertEpochMs,
   compareByCreationAsc,
   sliceLookaheadPage,
-} from "../../lib/invariants";
-import { getNotificationStatusCountsForOrg } from "../../notify/service";
+} from "../lib/invariants";
+import { getNotificationStatusCountsForOrg } from "../notify/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 

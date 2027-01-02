@@ -344,7 +344,7 @@ describe("read-model adversarial contracts", () => {
         }
       });
       await expect(
-        ctx.tMaker.query(api.reporting.exports.getOrgAnalyticsSummary, {
+        ctx.tMaker.query(api.reporting.queries.getOrgAnalyticsSummary, {
           organizationId: org,
         }),
       ).rejects.toThrow(/safe integer/);

@@ -49,8 +49,8 @@ export function ExportsCard() {
       async () => {
         const result =
           kind === "bookings"
-            ? await convex.query(api.reporting.exports.exportBookingsCsv, {})
-            : await convex.query(api.reporting.exports.exportPaymentsCsv, {});
+            ? await convex.query(api.reporting.queries.exportBookingsCsv, {})
+            : await convex.query(api.reporting.queries.exportPaymentsCsv, {});
         downloadText(result.filename, result.csv);
       },
       {

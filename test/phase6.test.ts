@@ -732,13 +732,13 @@ describe("Phase 6 reporting exports", () => {
     }
 
     const summary = (a: TestActor, o: OrgId) =>
-      a.query(api.reporting.exports.getOrgAnalyticsSummary, {
+      a.query(api.reporting.queries.getOrgAnalyticsSummary, {
         organizationId: o,
       });
     const bCsv = (a: TestActor, o: OrgId) =>
-      a.query(api.reporting.exports.exportBookingsCsv, { organizationId: o });
+      a.query(api.reporting.queries.exportBookingsCsv, { organizationId: o });
     const pCsv = (a: TestActor, o: OrgId) =>
-      a.query(api.reporting.exports.exportPaymentsCsv, { organizationId: o });
+      a.query(api.reporting.queries.exportPaymentsCsv, { organizationId: o });
     const zeros = {
       pending: 0,
       approved: 0,
@@ -1292,9 +1292,9 @@ describe("Phase 6 authz wrappers and guards", () => {
     const prefArg = { ...o, remindersOptOut: true, announcementsOptOut: false };
     const staffCalls = (a: Actor) => [
       () => a.mutation(api.notify.announcements.sendAnnouncement, annArg),
-      () => a.query(api.reporting.exports.getOrgAnalyticsSummary, o),
-      () => a.query(api.reporting.exports.exportBookingsCsv, o),
-      () => a.query(api.reporting.exports.exportPaymentsCsv, o),
+      () => a.query(api.reporting.queries.getOrgAnalyticsSummary, o),
+      () => a.query(api.reporting.queries.exportBookingsCsv, o),
+      () => a.query(api.reporting.queries.exportPaymentsCsv, o),
       () => a.mutation(api.webhooks.endpoints.createWebhookEndpoint, hookArg),
       () => a.query(api.webhooks.endpoints.listWebhookEndpoints, o),
       () => a.mutation(api.webhooks.endpoints.updateWebhookEndpoint, updArg),

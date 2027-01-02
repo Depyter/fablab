@@ -122,7 +122,7 @@ describe("export and iCal cap boundaries", () => {
     });
 
     const bookingsAtCap = await ctx.tMaker.query(
-      api.reporting.exports.exportBookingsCsv,
+      api.reporting.queries.exportBookingsCsv,
       { organizationId: org },
     );
     expect(bookingsAtCap.filename).toBe(`bookings-${org}.csv`);
@@ -137,7 +137,7 @@ describe("export and iCal cap boundaries", () => {
       }),
     );
     await expect(
-      ctx.tMaker.query(api.reporting.exports.exportBookingsCsv, {
+      ctx.tMaker.query(api.reporting.queries.exportBookingsCsv, {
         organizationId: org,
       }),
     ).rejects.toThrow(/Booking export exceeds the maximum of 5000 rows/);
@@ -161,7 +161,7 @@ describe("export and iCal cap boundaries", () => {
       }
     });
     const paymentsAtCap = await ctx.tMaker.query(
-      api.reporting.exports.exportPaymentsCsv,
+      api.reporting.queries.exportPaymentsCsv,
       { organizationId: org },
     );
     expect(paymentsAtCap.filename).toBe(`payments-${org}.csv`);
@@ -176,7 +176,7 @@ describe("export and iCal cap boundaries", () => {
       }),
     );
     await expect(
-      ctx.tMaker.query(api.reporting.exports.exportPaymentsCsv, {
+      ctx.tMaker.query(api.reporting.queries.exportPaymentsCsv, {
         organizationId: org,
       }),
     ).rejects.toThrow(/Payment export exceeds the maximum of 5000 rows/);

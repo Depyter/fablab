@@ -89,6 +89,43 @@ const KNOWN_DOMAIN_CONTEXTS = new Set([
   "webhooks",
   "content",
   "bookings",
+  "reporting",
+  "calendar",
+  "publishing",
+  "admin",
+]);
+
+// Flat per-domain helper modules allowed to replace the legacy service/
+// layout. Endpoint modules (queries/mutations/actions) are never valid
+// cross-context import targets and must contain no direct table access.
+const FLAT_HELPER_FILES = new Set([
+  "convex/reporting/helpers",
+  "convex/calendar/helpers",
+  "convex/publishing/helpers",
+  "convex/admin/helpers",
+  "convex/identity/helpers",
+  "convex/comms/helpers",
+  "convex/catalog/helpers",
+  "convex/webhooks/helpers",
+  "convex/content/helpers",
+  "convex/filesGateway/helpers",
+  "convex/filesGateway/moderationPolicy",
+  "convex/notify/helpers",
+  "convex/notify/templateData",
+  "convex/events/helpers",
+  "convex/events/effects",
+  "convex/bookings/helpers",
+  "convex/bookings/effects",
+  "convex/bookings/workflow",
+  "convex/bookings/paymentMath",
+  "convex/bookings/resourceCapacity",
+  "convex/bookings/paymentDto",
+  "convex/bookings/lifecycle",
+  "convex/bookings/bookingLines",
+  "convex/bookings/bookingPayments",
+  "convex/bookings/bookingsCreate",
+  "convex/bookings/bookingsManage",
+  "convex/bookings/bookingQueries",
 ]);
 
 const CROSS_CONTEXT_IMPORT_EXEMPTIONS = new Set([
@@ -108,10 +145,13 @@ const DEAD_TABLE_INDEX_EXEMPTIONS = new Set([
 // convex/lib/authz at all.
 const SERVICE_AUTHZ_HELPER_ALLOWLIST = new Set([
   "convex/bookings/service/lifecycle.ts",
+  "convex/bookings/lifecycle.ts",
   "convex/comms/service/access.ts",
   "convex/comms/service/chatCore.ts",
   "convex/comms/service/chatMessages.ts",
   "convex/comms/service/presence.ts",
+  "convex/comms/helpers.ts",
+  "convex/events/effects.ts",
 ]);
 
 // Strict allowlist of pure, non-DB-reading helpers/types permitted in the
@@ -214,15 +254,26 @@ function lineOf(sf: ts.SourceFile, node: ts.Node): number {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
-function isAnyServiceFile(file: string): boolean {
+function isLegacyServiceFile(file: string): boolean {
   return /^convex\/[^/]+\/service(?:\.ts|\/)/.test(file);
 }
 
-function isServiceFileForContext(file: string, context: string): boolean {
-  return (
+function isFlatHelperFile(file: string): boolean {
+  return FLAT_HELPER_FILES.has(file.replace(/\.ts$/, ""));
+}
+
+function isAnyHelperFile(file: string): boolean {
+  return isLegacyServiceFile(file) || isFlatHelperFile(file);
+}
+
+function isHelperFileForContext(file: string, context: string): boolean {
+  if (
     file === `convex/${context}/service.ts` ||
     file.startsWith(`convex/${context}/service/`)
-  );
+  ) {
+    return true;
+  }
+  return file.startsWith(`convex/${context}/`) && isFlatHelperFile(file);
 }
 
 function resolveRelativeTarget(file: string, specifier: string): string {
@@ -250,7 +301,7 @@ function collectServiceAuthzViolations(
   sf: ts.SourceFile,
 ): string[] {
   const violations: string[] = [];
-  if (!isAnyServiceFile(file)) return violations;
+  if (!isAnyHelperFile(file)) return violations;
   const visit = (node: ts.Node): void => {
     if (
       ts.isImportDeclaration(node) &&
@@ -1063,10 +1114,10 @@ function collectTableOwnershipViolations(
 ): string[] {
   const violations: string[] = [];
   for (const facts of factsList) {
-    if (!isAnyServiceFile(facts.file) && facts.file !== SHARED_AUDIT_WRITER) {
+    if (!isAnyHelperFile(facts.file) && facts.file !== SHARED_AUDIT_WRITER) {
       if (facts.dbUsages.length > 0) {
         violations.push(
-          `direct db access outside service: ${facts.dbUsages[0]}`,
+          `direct db access outside helpers: ${facts.dbUsages[0]}`,
         );
       }
     }
@@ -1092,7 +1143,7 @@ function collectTableOwnershipViolations(
       ) {
         continue;
       }
-      if (!isServiceFileForContext(facts.file, owner)) {
+      if (!isHelperFileForContext(facts.file, owner)) {
         violations.push(
           `${facts.file}:${access.line} touches "${access.table}" owned by ${owner}`,
         );
@@ -1147,10 +1198,11 @@ describe("context boundaries: imports & service/authz isolation", () => {
           return;
         }
         if (sourceContext === targetContext) return;
-        const barrel = `convex/${targetContext}/service`;
-        if (target !== barrel) {
+        const isLegacyBarrel = target === `convex/${targetContext}/service`;
+        const isAllowedHelper = isFlatHelperFile(target);
+        if (!isLegacyBarrel && !isAllowedHelper) {
           violations.push(
-            `${file}:${line} imports "${specifier}" (${target}); must target "${barrel}"`,
+            `${file}:${line} imports "${specifier}" (${target}); must target convex/${targetContext}/helpers or a flat helper sibling`,
           );
         }
       };
@@ -1219,7 +1271,7 @@ describe("context boundaries: imports & service/authz isolation", () => {
   });
 
   test("no service module (including service.ts barrels) imports or re-exports runtime lib/authz values", () => {
-    const violations = PRODUCTION_FILES.filter(isAnyServiceFile).flatMap(
+    const violations = PRODUCTION_FILES.filter(isAnyHelperFile).flatMap(
       (file) => {
         const sf = PARSED_FILES.get(file);
         return sf ? collectServiceAuthzViolations(file, sf) : [];
@@ -1486,7 +1538,7 @@ describe("context boundaries: AST analyzer self-tests", () => {
     );
     expect(crossContextFacts.unboundedRelationshipCalls).toHaveLength(1);
 
-    const ownedFile = "convex/identity/service/sample.ts";
+    const ownedFile = "convex/identity/helpers.ts";
     const ownedFacts = analyzeFile(
       ownedFile,
       parseSnippet(

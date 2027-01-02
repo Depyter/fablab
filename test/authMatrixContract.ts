@@ -1464,8 +1464,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "publicQuery; active org; public listing or explicit public/unlisted type filter; public occurrence fields only.",
   ],
   [
-    "api.reporting.exports.exportBookingsCsv",
-    "reporting.exports",
+    "api.reporting.queries.exportBookingsCsv",
+    "reporting.queries",
     "exportBookingsCsv",
     "authzQuery",
     "staff",
@@ -1474,8 +1474,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "session.manage + requireStaffTier (platform.admin allowed); org-scoped formula-safe CSV.",
   ],
   [
-    "api.reporting.exports.exportPaymentsCsv",
-    "reporting.exports",
+    "api.reporting.queries.exportPaymentsCsv",
+    "reporting.queries",
     "exportPaymentsCsv",
     "authzQuery",
     "staff",
@@ -1484,8 +1484,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "session.manage + requireStaffTier (platform.admin allowed); org-scoped formula-safe CSV.",
   ],
   [
-    "api.reporting.exports.getOrgAnalyticsSummary",
-    "reporting.exports",
+    "api.reporting.queries.getOrgAnalyticsSummary",
+    "reporting.queries",
     "getOrgAnalyticsSummary",
     "authzQuery",
     "staff",

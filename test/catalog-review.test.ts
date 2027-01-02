@@ -1595,13 +1595,13 @@ describe("Catalog review: reporting staff tiers", () => {
       actor: Pick<Ctx["t"], "query">,
       orgId: Id<"organizations">,
     ) => [
-      actor.query(api.reporting.exports.getOrgAnalyticsSummary, {
+      actor.query(api.reporting.queries.getOrgAnalyticsSummary, {
         organizationId: orgId,
       }),
-      actor.query(api.reporting.exports.exportBookingsCsv, {
+      actor.query(api.reporting.queries.exportBookingsCsv, {
         organizationId: orgId,
       }),
-      actor.query(api.reporting.exports.exportPaymentsCsv, {
+      actor.query(api.reporting.queries.exportPaymentsCsv, {
         organizationId: orgId,
       }),
     ];

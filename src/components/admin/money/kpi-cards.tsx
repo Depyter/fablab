@@ -66,7 +66,7 @@ function Breakdown({ title, items }: BreakdownProps) {
 }
 export function KpiCards() {
   const summaryQuery = useQuery(
-    convexQuery(api.reporting.exports.getOrgAnalyticsSummary, {}),
+    convexQuery(api.reporting.queries.getOrgAnalyticsSummary, {}),
   );
   if (summaryQuery.isPending) {
     return (

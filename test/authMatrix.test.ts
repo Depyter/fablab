@@ -1203,10 +1203,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.reporting.exports.exportBookingsCsv",
+    ref: "api.reporting.queries.exportBookingsCsv",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.reporting.exports.exportBookingsCsv, orgArg(fx)),
+      a.query(api.reporting.queries.exportBookingsCsv, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         filename: expect.any(String),
@@ -1214,10 +1214,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.reporting.exports.getOrgAnalyticsSummary",
+    ref: "api.reporting.queries.getOrgAnalyticsSummary",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.reporting.exports.getOrgAnalyticsSummary, orgArg(fx)),
+      a.query(api.reporting.queries.getOrgAnalyticsSummary, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         totalBookings: expect.any(Number),
