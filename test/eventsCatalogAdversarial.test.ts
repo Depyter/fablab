@@ -266,13 +266,13 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Price Cap Lab");
     const createBook = (name: string) =>
-      ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
+      ctx.tMaker.mutation(api.catalog.mutations.createPriceBook, {
         organizationId,
         name,
         currency: "PHP",
       });
     const addFlat = (priceBookId: Id<"priceBooks">, itemId: string) =>
-      ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+      ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
         organizationId,
         priceBookId,
         itemId,
@@ -291,7 +291,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     for (const badItemId of ["", "   ", "x".repeat(201)])
       await expect(addFlat(priceBookId, badItemId)).rejects.toThrow(/itemId/);
     await expect(
-      ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBookWithItem, {
+      ctx.tMaker.mutation(api.catalog.mutations.createPriceBookWithItem, {
         organizationId,
         name: "Bad Item Book",
         currency: "PHP",
@@ -299,7 +299,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       }),
     ).rejects.toThrow(/itemId/);
     expect(
-      await ctx.tMaker.query(api.catalog.priceBooks.listPriceBooks, {
+      await ctx.tMaker.query(api.catalog.queries.listPriceBooks, {
         organizationId,
       }),
     ).toHaveLength(1);
@@ -403,7 +403,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       slug: "link-cap-workshop",
     });
     const { resourceId: baselineResourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
+      api.catalog.mutations.createResource,
       {
         organizationId,
         name: "Baseline Room",
@@ -414,7 +414,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       },
     );
     const { materialId: baselineMaterialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId,
         name: "Baseline Material",
@@ -503,7 +503,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const ctx = await setupUsers();
     const organizationId = await setupOrg(ctx, "Material Delete Booking Lab");
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBookWithItem,
+      api.catalog.mutations.createPriceBookWithItem,
       {
         organizationId,
         name: "Material Delete Book",
@@ -527,7 +527,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
     const start = nextMonday9am();
     const bookWithMaterial = async (name: string) => {
       const { materialId } = await ctx.tMaker.mutation(
-        api.catalog.materials.createMaterial,
+        api.catalog.mutations.createMaterial,
         {
           organizationId,
           name,
@@ -560,7 +560,7 @@ describe("events/catalog adversarial bounded-scan regressions", () => {
       };
     };
     const deleteMat = (materialId: Id<"catalogMaterials">) =>
-      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+      ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
         organizationId,
         materialId,
       });

@@ -6,9 +6,9 @@ export const Route = createFileRoute("/admin/catalogue")({
   loader: async ({ context }) => {
     await Promise.allSettled([
       prefetchStatic(context, api.events.eventTypes.listEventTypes, {}),
-      prefetchStatic(context, api.catalog.priceBooks.listPriceBooks, {}),
-      prefetchStatic(context, api.catalog.resources.listResources, {}),
-      prefetchStatic(context, api.catalog.materials.listMaterials, {}),
+      prefetchStatic(context, api.catalog.queries.listPriceBooks, {}),
+      prefetchStatic(context, api.catalog.queries.listResources, {}),
+      prefetchStatic(context, api.catalog.queries.listMaterials, {}),
       prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {
         limit: 100,
       }),

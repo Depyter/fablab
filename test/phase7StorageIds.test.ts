@@ -185,7 +185,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     const rawIds = files.map((f) => f.storageId);
 
     const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
+      api.catalog.mutations.createResource,
       {
         organizationId: orgId,
         name: "Laser Cutter",
@@ -211,7 +211,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     );
 
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId: orgId,
         name: "PLA",
@@ -248,12 +248,12 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     );
 
     const getRes = (id: Id<"catalogResources">) =>
-      ctx.tHarley.query(api.catalog.resources.getResource, {
+      ctx.tHarley.query(api.catalog.queries.getResource, {
         organizationId: orgId,
         resourceId: id,
       });
     const getMat = (id: Id<"catalogMaterials">) =>
-      ctx.tHarley.query(api.catalog.materials.getMaterial, {
+      ctx.tHarley.query(api.catalog.queries.getMaterial, {
         organizationId: orgId,
         materialId: id,
       });
@@ -266,7 +266,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expectNoStorageLeak(resource, rawIds);
 
     const resourceList = await ctx.tHarley.query(
-      api.catalog.resources.listResources,
+      api.catalog.queries.listResources,
       { organizationId: orgId },
     );
     expectNoStorageLeak(resourceList, rawIds);
@@ -291,7 +291,7 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     expectNoStorageLeak(material, rawIds);
 
     const materialList = await ctx.tHarley.query(
-      api.catalog.materials.listMaterials,
+      api.catalog.queries.listMaterials,
       { organizationId: orgId },
     );
     expectNoStorageLeak(materialList, rawIds);
@@ -418,10 +418,10 @@ describe("Phase 7 storage ID stripping across cross-entity DTOs", () => {
     ].map((f) => f.storageId);
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: orgId, name: "Storage Book", currency: "PHP" },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId,
       itemId: "ticket",

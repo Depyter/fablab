@@ -68,11 +68,11 @@ async function createBookingEnv(name: string) {
   await addMember(ctx, orgId, eve.id);
 
   const { priceBookId: fabPriceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: orgId, name: "Fab Book", currency: "PHP" },
   );
   for (const variantName of [undefined, "UP"] as const) {
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId: fabPriceBookId,
       itemId: "fab",
@@ -84,11 +84,11 @@ async function createBookingEnv(name: string) {
     });
   }
   const { priceBookId: flatPriceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: orgId, name: "Flat Book", currency: "PHP" },
   );
   for (const variantName of [undefined, "Student"] as const) {
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId: flatPriceBookId,
       itemId: "ticket",
@@ -98,7 +98,7 @@ async function createBookingEnv(name: string) {
     });
   }
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId: orgId,
       name: "PLA Blue",
@@ -110,7 +110,7 @@ async function createBookingEnv(name: string) {
     },
   );
   const { resourceId } = await ctx.tMaker.mutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
     {
       organizationId: orgId,
       name: "Room R",
@@ -415,7 +415,7 @@ async function createBookingEnv(name: string) {
         ...(materialsUsed ? { materialsUsed } : {}),
       }),
     matStock: (matId = materialId) =>
-      ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId: orgId,
         materialId: matId,
       }),
@@ -480,7 +480,7 @@ async function createBookingEnv(name: string) {
       type = "space",
       description = "Qty 1",
     ) =>
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.createResource, {
         organizationId: orgId,
         name: resName,
         category,
@@ -616,7 +616,7 @@ describe("Phase 7.2 booking creation + service pricing", () => {
 
     const otherOrg = await createOrg(ctx, "Other Material Org");
     const { materialId: otherMat } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId: otherOrg,
         name: "Other PLA",
@@ -1534,7 +1534,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       },
     );
     const { materialId: cleanMatId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId: orgId,
         name: "Clean Material",
@@ -2219,7 +2219,7 @@ describe("Phase 7.2 bookings review regression fixes", () => {
       resourceId: maintRes,
     });
     await b.go(shop.dana.t, b3.bookingId, "cancelled");
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
       organizationId: orgId,
       resourceId: maintRes,
       status: "maintenance",

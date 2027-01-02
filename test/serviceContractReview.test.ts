@@ -1,12 +1,12 @@
 import { describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { getMaterialById } from "../convex/catalog/service/materials";
 import {
+  getMaterialById,
   getPriceBookById,
+  getResourceById,
   listPriceBookRows,
-} from "../convex/catalog/service/priceBooks";
-import { getResourceById } from "../convex/catalog/service/resources";
+} from "../convex/catalog/helpers";
 import { summarizeFeedbackForOrg } from "../convex/events/service/feedback";
 import {
   getMembershipForOrgUser,
@@ -467,16 +467,16 @@ describe("service contract review (P3)", () => {
     );
 
     const listRes = (actor: TestActor) =>
-      actor.query(api.catalog.resources.listResources, { organizationId: org });
+      actor.query(api.catalog.queries.listResources, { organizationId: org });
     const getRes = (actor: TestActor, resourceId: Id<"catalogResources">) =>
-      actor.query(api.catalog.resources.getResource, {
+      actor.query(api.catalog.queries.getResource, {
         organizationId: org,
         resourceId,
       });
     const listMat = (actor: TestActor) =>
-      actor.query(api.catalog.materials.listMaterials, { organizationId: org });
+      actor.query(api.catalog.queries.listMaterials, { organizationId: org });
     const getMat = (actor: TestActor, materialId: Id<"catalogMaterials">) =>
-      actor.query(api.catalog.materials.getMaterial, {
+      actor.query(api.catalog.queries.getMaterial, {
         organizationId: org,
         materialId,
       });

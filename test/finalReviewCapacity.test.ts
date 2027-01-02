@@ -51,7 +51,7 @@ async function mkBook(
   kind: "time" | "flat",
 ): Promise<Id<"priceBooks">> {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId, name, currency: "PHP" },
   );
   const item =
@@ -64,7 +64,7 @@ async function mkBook(
           unitName: "hour",
         } as const)
       : ({ itemId: "ticket", kind: "flat", amountCents: 1000 } as const);
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     ...item,
@@ -87,7 +87,7 @@ async function res(
   quantityTotal: number,
 ): Promise<Id<"catalogResources">> {
   const { resourceId } = await ctx.tMaker.mutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
     {
       organizationId,
       name,

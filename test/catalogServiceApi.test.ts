@@ -11,7 +11,7 @@ import {
   getResourceById,
   listPriceBookDocsByOrg,
   listStockMovementDocsByMaterial,
-} from "../convex/catalog/service";
+} from "../convex/catalog/helpers";
 import {
   createOrg,
   insertModerationTask,
@@ -335,7 +335,7 @@ describe("catalog service API", () => {
     const orgA = await createOrg(ctx, "Deleted Material Ledger Org A");
     const orgB = await createOrg(ctx, "Deleted Material Ledger Org B");
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId: orgA,
         name: "Transient Filament",
@@ -344,17 +344,17 @@ describe("catalog service API", () => {
         initialStockMilli: 5000,
       },
     );
-    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
       organizationId: orgA,
       materialId,
     });
     const deletedLedger = await ctx.tMaker.query(
-      api.catalog.materials.listStockMovements,
+      api.catalog.queries.listStockMovements,
       { organizationId: orgA, materialId },
     );
     expect(deletedLedger).toHaveLength(1);
     await expect(
-      ctx.tMaker.query(api.catalog.materials.listStockMovements, {
+      ctx.tMaker.query(api.catalog.queries.listStockMovements, {
         organizationId: orgB,
         materialId,
       }),

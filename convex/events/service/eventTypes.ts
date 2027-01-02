@@ -7,7 +7,7 @@ import {
   getPriceBookById,
   getResourceById,
   listPriceBookRows,
-} from "../../catalog/service";
+} from "../../catalog/helpers";
 import {
   assertMaxLength,
   enqueueTargetModeration,

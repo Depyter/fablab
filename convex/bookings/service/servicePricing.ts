@@ -15,7 +15,7 @@ import {
   getPriceBookById,
   listPriceBookRows,
   toKernelBook,
-} from "../../catalog/service";
+} from "../../catalog/helpers";
 import { compareStrings } from "../../lib/invariants";
 import { safeMoneyCall } from "./moneyGuards";
 

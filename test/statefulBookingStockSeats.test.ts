@@ -865,7 +865,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
         const { organizationId } = org;
 
         const { materialId } = await owner.mutation(
-          api.catalog.materials.createMaterial,
+          api.catalog.mutations.createMaterial,
           {
             organizationId,
             name: `Stateful Resin ${runId}`,
@@ -877,14 +877,14 @@ describe("stateful booking stock and seats (fast-check)", () => {
           },
         );
         const { priceBookId } = await owner.mutation(
-          api.catalog.priceBooks.createPriceBook,
+          api.catalog.mutations.createPriceBook,
           {
             organizationId,
             name: `Stateful Service Book ${runId}`,
             currency: "PHP",
           },
         );
-        await owner.mutation(api.catalog.priceBooks.addPriceItem, {
+        await owner.mutation(api.catalog.mutations.addPriceItem, {
           organizationId,
           priceBookId,
           itemId: "job",
@@ -1353,7 +1353,7 @@ describe("stateful booking stock and seats (fast-check)", () => {
           } else {
             const nextStock =
               (s.material?.currentStockMilli ?? 0) + op.deltaMilli;
-            const call = owner.mutation(api.catalog.materials.adjustStock, {
+            const call = owner.mutation(api.catalog.mutations.adjustStock, {
               organizationId,
               materialId,
               deltaMilli: op.deltaMilli,
@@ -1420,14 +1420,14 @@ describe("stateful booking stock and seats (fast-check)", () => {
           participants.find((p) => p.profileId === profileId)?.actor ?? owner;
 
         const { priceBookId } = await owner.mutation(
-          api.catalog.priceBooks.createPriceBook,
+          api.catalog.mutations.createPriceBook,
           {
             organizationId,
             name: `Stateful Seat Book ${runId}`,
             currency: "PHP",
           },
         );
-        await owner.mutation(api.catalog.priceBooks.addPriceItem, {
+        await owner.mutation(api.catalog.mutations.addPriceItem, {
           organizationId,
           priceBookId,
           itemId: "ticket",

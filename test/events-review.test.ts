@@ -43,10 +43,10 @@ async function createFlatBook(
   name: string,
 ): Promise<Id<"priceBooks">> {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId, name, currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "ticket",
@@ -63,7 +63,7 @@ async function createResource(
   quantityTotal = 1,
 ): Promise<Id<"catalogResources">> {
   const { resourceId } = await ctx.tMaker.mutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
     {
       organizationId,
       name,
@@ -1072,7 +1072,7 @@ describe("events review regressions", () => {
       2,
     );
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId,
         name: "Secret Clay",
@@ -1292,7 +1292,7 @@ describe("events review regressions", () => {
     const resourceA = await createResource(ctx, organizationId, "Dedupe A");
     const resourceB = await createResource(ctx, organizationId, "Dedupe B");
     const { materialId: materialA } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId,
         name: "Dedupe Material",

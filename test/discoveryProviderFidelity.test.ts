@@ -3,7 +3,7 @@ import { api } from "../convex/_generated/api";
 import {
   listPriceBookRows,
   listPriceBookRowsPage,
-} from "../convex/catalog/service";
+} from "../convex/catalog/helpers";
 import { listEventTypeDocsByOrgStatusVisibility } from "../convex/events/service";
 import { insertEventType, insertOrg, insertPriceBook } from "./fixtures";
 import { setupUsers } from "./helper";

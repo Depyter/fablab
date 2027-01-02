@@ -50,8 +50,8 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
 
   const quoteQuery = useQuery(
     quoteArgs
-      ? convexQuery(api.catalog.priceBooks.quote, quoteArgs)
-      : convexQuery(api.catalog.priceBooks.quote, "skip"),
+      ? convexQuery(api.catalog.queries.quote, quoteArgs)
+      : convexQuery(api.catalog.queries.quote, "skip"),
   );
 
   function handleBookChange(value: string) {
@@ -198,9 +198,7 @@ function QuoteTester({ books }: { books: PriceBookRow[] }) {
 }
 
 export function PriceBooksSection() {
-  const query = useQuery(
-    convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
-  );
+  const query = useQuery(convexQuery(api.catalog.queries.listPriceBooks, {}));
   const books = query.data ?? [];
 
   return (

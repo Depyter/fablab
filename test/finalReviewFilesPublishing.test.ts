@@ -745,10 +745,10 @@ describe("final review: booking attachment precheck oracle", () => {
     await addMember(ctx, organizationId, ctx.harleyId, "member");
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: "Mime Oracle Book", currency: "PHP" },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId,
       priceBookId,
       itemId: "fab",

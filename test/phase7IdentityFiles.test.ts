@@ -486,7 +486,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
     const otherOrg = await createOrg(ctx, "Claims Other Org");
     const harleyId = await profileIdBySubject(ctx.t, "1");
     const createRes = (name: string, fileId: Id<"fileRecords">) =>
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.createResource, {
         organizationId: orgId,
         name,
         category: "room",
@@ -504,7 +504,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
       claimedById: resourceId,
       organizationId: orgId,
     });
-    await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
+    await ctx.tMaker.mutation(api.catalog.mutations.setResourceImages, {
       organizationId: orgId,
       resourceId,
       imageFileIds: [ownerFile.fileId],
@@ -554,7 +554,7 @@ describe("Phase 7.2 files gateway + moderation policy coverage", () => {
 
     const matFile = await insertCleanFile(ctx.t, ctx.makerId, "mat.png");
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId: orgId,
         name: "Filament",

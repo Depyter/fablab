@@ -29,7 +29,7 @@ import { ListCard, ListState, ListToolbar } from "./shared";
 function ResourceInventoryPanel() {
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const query = useQuery(convexQuery(api.catalog.resources.listResources, {}));
+  const query = useQuery(convexQuery(api.catalog.queries.listResources, {}));
   const resources = query.data ?? [];
   const selectedResource =
     resources.find((row) => row._id === selectedId) ?? null;
@@ -117,7 +117,7 @@ function MaterialInventoryPanel() {
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [adjusting, setAdjusting] = useState<AdjustStockMaterial | null>(null);
-  const query = useQuery(convexQuery(api.catalog.materials.listMaterials, {}));
+  const query = useQuery(convexQuery(api.catalog.queries.listMaterials, {}));
   const materials = query.data ?? [];
   const selectedMaterial =
     materials.find((row) => row._id === selectedId) ?? null;

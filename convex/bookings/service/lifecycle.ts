@@ -17,7 +17,7 @@ import {
   applyStockDelta,
   getMaterialById,
   listStockMovementDocsByMaterial,
-} from "../../catalog/service";
+} from "../../catalog/helpers";
 import {
   getOccurrenceById,
   listRegistrationsForOccurrenceParticipant,

@@ -81,11 +81,11 @@ async function setupShop(ctx: Ctx, name = "Review Lab") {
     >,
   ) => {
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: bookName, currency: "PHP" },
     );
     for (const item of items) {
-      await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+      await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
         organizationId,
         priceBookId,
         ...item,
@@ -121,7 +121,7 @@ async function setupShop(ctx: Ctx, name = "Review Lab") {
     },
   ]);
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId,
       name: "Review PLA",
@@ -321,7 +321,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const start = nextMonday9am();
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: orgId, name: "Unit Book", currency: "PHP" },
     );
     for (const item of [
@@ -332,7 +332,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
         unitName: "minute" as const,
       },
     ]) {
-      await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+      await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
         organizationId: orgId,
         priceBookId,
         itemId: "job",
@@ -383,10 +383,10 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     });
 
     const { priceBookId: unsafeBookId } = await e.m.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: orgId, name: "Unsafe Book", currency: "PHP" },
     );
-    await e.m.mutation(api.catalog.priceBooks.addPriceItem, {
+    await e.m.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId: unsafeBookId,
       itemId: "huge",
@@ -915,10 +915,10 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const start = nextMonday9am();
 
     const { priceBookId } = await e.m.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: orgId, name: "Frozen Kind Book", currency: "PHP" },
     );
-    await e.m.mutation(api.catalog.priceBooks.addPriceItem, {
+    await e.m.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId,
       itemId: "frozen",
@@ -949,7 +949,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       )
     ).find((r) => r.itemId === "frozen");
     if (!priceItem) throw new Error("price item missing");
-    await e.m.mutation(api.catalog.priceBooks.updatePriceItem, {
+    await e.m.mutation(api.catalog.mutations.updatePriceItem, {
       organizationId: orgId,
       priceItemId: priceItem._id,
       kind: "flat",

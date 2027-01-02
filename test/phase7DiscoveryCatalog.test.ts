@@ -27,7 +27,7 @@ const createBook = async (
   name: string,
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createPriceBook, {
       organizationId,
       name,
       currency: "PHP",
@@ -48,7 +48,7 @@ const addPriceItem = (
     unitName?: "minute" | "hour" | "day";
   },
 ) =>
-  ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     ...item,
@@ -67,7 +67,7 @@ const updatePriceItem = (
     unitName?: "minute" | "hour" | "day";
   },
 ) =>
-  actor.mutation(api.catalog.priceBooks.updatePriceItem, {
+  actor.mutation(api.catalog.mutations.updatePriceItem, {
     organizationId,
     priceItemId,
     ...patch,
@@ -86,7 +86,7 @@ const createResource = async (
   }> = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createResource, {
       organizationId,
       name,
       category: "room",
@@ -111,7 +111,7 @@ const createMaterial = async (
   }> = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createMaterial, {
       organizationId,
       name,
       category: "Filament",
@@ -728,7 +728,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     });
 
     const del = (actor: TestActor, priceItemId: Id<"priceItems">) =>
-      actor.mutation(api.catalog.priceBooks.deletePriceItem, {
+      actor.mutation(api.catalog.mutations.deletePriceItem, {
         organizationId,
         priceItemId,
       });
@@ -778,7 +778,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       organizationId,
     });
     const resourceDto = await ctx.tHarley.query(
-      api.catalog.resources.getResource,
+      api.catalog.queries.getResource,
       { organizationId, resourceId },
     );
     expect(resourceDto).toMatchObject({
@@ -796,13 +796,13 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     expect(typeof resourceDto.images[0]?.url).toBe("string");
     expect(resourceDto.imageUrls).toEqual([resourceDto.images[0]?.url]);
 
-    await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
+    await ctx.tMaker.mutation(api.catalog.mutations.setResourceImages, {
       organizationId,
       resourceId,
       imageFileIds: [r2.fileId],
     });
     const afterReplace = await ctx.tMaker.query(
-      api.catalog.resources.getResource,
+      api.catalog.queries.getResource,
       { organizationId, resourceId },
     );
     expect(afterReplace.images).toHaveLength(1);
@@ -817,7 +817,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       categories: "violence",
     });
     expect(
-      await ctx.tHarley.query(api.catalog.resources.getResource, {
+      await ctx.tHarley.query(api.catalog.queries.getResource, {
         organizationId,
         resourceId,
       }),
@@ -837,7 +837,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       organizationId,
     });
     const memberMaterial = await ctx.tHarley.query(
-      api.catalog.materials.getMaterial,
+      api.catalog.queries.getMaterial,
       { organizationId, materialId },
     );
     expect(memberMaterial).toMatchObject({
@@ -848,20 +848,20 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     expect(memberMaterial).not.toHaveProperty("costPerUnitCents");
     expect(memberMaterial).not.toHaveProperty("currentStockMilli");
     expect(
-      await ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      await ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId,
         materialId,
       }),
     ).toMatchObject({ currentStockMilli: 4000, costPerUnitCents: 100 });
 
-    await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateMaterial, {
       organizationId,
       materialId,
       imageFileId: m2.fileId,
     });
     expect(
       (
-        await ctx.tMaker.query(api.catalog.materials.getMaterial, {
+        await ctx.tMaker.query(api.catalog.queries.getMaterial, {
           organizationId,
           materialId,
         })
@@ -876,7 +876,7 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       status: "flagged",
     });
     expect(
-      await ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      await ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId,
         materialId,
       }),
@@ -915,20 +915,20 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
       { initialStockMilli: 1000 },
     );
     for (const p of [
-      ctx.tMaker.query(api.catalog.resources.getResource, {
+      ctx.tMaker.query(api.catalog.queries.getResource, {
         organizationId,
         resourceId: otherResourceId,
       }),
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
         organizationId,
         resourceId: otherResourceId,
         name: "Hijacked",
       }),
-      ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId,
         materialId: otherMaterialId,
       }),
-      ctx.tMaker.query(api.catalog.materials.listStockMovements, {
+      ctx.tMaker.query(api.catalog.queries.listStockMovements, {
         organizationId,
         materialId: otherMaterialId,
       }),
@@ -937,20 +937,20 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     }
     expect(
       (
-        await ctx.tMaker.query(api.catalog.resources.listResources, {
+        await ctx.tMaker.query(api.catalog.queries.listResources, {
           organizationId,
         })
       ).map((r) => r._id),
     ).toEqual([resourceId]);
     expect(
       (
-        await ctx.tMaker.query(api.catalog.materials.listMaterials, {
+        await ctx.tMaker.query(api.catalog.queries.listMaterials, {
           organizationId,
         })
       ).map((r) => r._id),
     ).toEqual([materialId]);
     await expect(
-      ctx.tHarley.query(api.catalog.materials.listMaterials, {
+      ctx.tHarley.query(api.catalog.queries.listMaterials, {
         organizationId: otherOrg,
       }),
     ).rejects.toThrow(/Not a member/);
@@ -1077,12 +1077,12 @@ describe("Phase 7.2 catalog price item + resource/material coverage", () => {
     });
 
     const delRes = (resourceId: Id<"catalogResources">) =>
-      ctx.tMaker.mutation(api.catalog.resources.deleteResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.deleteResource, {
         organizationId,
         resourceId,
       });
     const delMat = (materialId: Id<"catalogMaterials">) =>
-      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+      ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
         organizationId,
         materialId,
       });

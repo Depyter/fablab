@@ -92,7 +92,7 @@ describe("Phase 2 events: types, series, occurrences", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Phase 2 Lab");
     const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
+      api.catalog.mutations.createResource,
       {
         organizationId,
         name: "Room A",
@@ -288,7 +288,7 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
     const organizationId = await setupOrg(ctx, "Phase 2 Lab");
 
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId,
         name: "PLA Filament",
@@ -302,7 +302,7 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
     );
 
     expect(
-      await ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      await ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId,
         materialId,
       }),
@@ -313,7 +313,7 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
     });
 
     const memberView = await ctx.tHarley.query(
-      api.catalog.materials.getMaterial,
+      api.catalog.queries.getMaterial,
       { organizationId, materialId },
     );
     expect(memberView.status).toBe("IN_STOCK");
@@ -321,7 +321,7 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
     expect("currentStockMilli" in memberView).toBe(false);
 
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+      ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli: -6000,
@@ -329,21 +329,21 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
       }),
     ).rejects.toThrow(/Insufficient stock/);
 
-    await ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+    await ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
       organizationId,
       materialId,
       deltaMilli: -4500,
       reason: "usage",
     });
     expect(
-      await ctx.tMaker.query(api.catalog.materials.getMaterial, {
+      await ctx.tMaker.query(api.catalog.queries.getMaterial, {
         organizationId,
         materialId,
       }),
     ).toMatchObject({ currentStockMilli: 500, status: "LOW_STOCK" });
 
     const movements = await ctx.tMaker.query(
-      api.catalog.materials.listStockMovements,
+      api.catalog.queries.listStockMovements,
       { organizationId, materialId },
     );
     expect(movements).toHaveLength(2);
@@ -354,7 +354,7 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
     const organizationId = await setupOrg(ctx, "Phase 2 Lab");
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: "Main", currency: "PHP" },
     );
     for (const item of [
@@ -375,14 +375,14 @@ describe("Phase 2 catalog: resources, materials, pricing", () => {
         unitName: "hour" as const,
       },
     ]) {
-      await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+      await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
         organizationId,
         priceBookId,
         ...item,
       });
     }
 
-    const quote = await ctx.tMaker.query(api.catalog.priceBooks.quote, {
+    const quote = await ctx.tMaker.query(api.catalog.queries.quote, {
       organizationId,
       priceBookId,
       selections: [
@@ -627,7 +627,7 @@ describe("Phase 2 review regressions", () => {
     const organizationId = await setupOrg(ctx, "Phase 2 Lab");
 
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+      ctx.tMaker.mutation(api.catalog.mutations.createMaterial, {
         organizationId,
         name: "Bad Price",
         category: "x",
@@ -638,10 +638,10 @@ describe("Phase 2 review regressions", () => {
     ).rejects.toThrow(/unitPriceCents/);
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: "Terms", currency: "PHP" },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId,
       priceBookId,
       itemId: "ticket",
@@ -649,14 +649,14 @@ describe("Phase 2 review regressions", () => {
       amountCents: 10_000,
     });
     await expect(
-      ctx.tHarley.query(api.catalog.priceBooks.quote, {
+      ctx.tHarley.query(api.catalog.queries.quote, {
         organizationId,
         priceBookId,
         selections: [{ itemId: "ticket" }],
         discountBp: 10_000,
       }),
     ).rejects.toThrow(/staff/);
-    const memberQuote = await ctx.tHarley.query(api.catalog.priceBooks.quote, {
+    const memberQuote = await ctx.tHarley.query(api.catalog.queries.quote, {
       organizationId,
       priceBookId,
       selections: [{ itemId: "ticket" }],

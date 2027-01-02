@@ -1,8 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { applyStockDelta } from "../convex/catalog/materials";
-import { toKernelBook } from "../convex/catalog/priceBooks";
+import { applyStockDelta, toKernelBook } from "../convex/catalog/helpers";
 import {
   addMember,
   auditActions,
@@ -38,7 +37,7 @@ async function makePriceBook(
   items: PriceBookItemInput[],
 ) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBookWithItem,
+    api.catalog.mutations.createPriceBookWithItem,
     { organizationId, name, currency: "PHP", items },
   );
   return priceBookId;
@@ -74,7 +73,7 @@ async function makeMaterial(
   } = {},
 ) {
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId,
       name,
@@ -97,7 +96,7 @@ async function makeResource(
   } = {},
 ) {
   const { resourceId } = await ctx.tMaker.mutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
     {
       organizationId,
       name,
@@ -135,7 +134,7 @@ describe("Catalog review: price books", () => {
       },
     ]);
 
-    const variantQuote = await ctx.tMaker.query(api.catalog.priceBooks.quote, {
+    const variantQuote = await ctx.tMaker.query(api.catalog.queries.quote, {
       organizationId,
       priceBookId,
       selections: [{ itemId: "fab", variant: "Minute", durationMinutes: 120 }],
@@ -149,7 +148,7 @@ describe("Catalog review: price books", () => {
     });
     expect(variantQuote.totalCents).toBe(12_500);
 
-    const baseQuote = await ctx.tMaker.query(api.catalog.priceBooks.quote, {
+    const baseQuote = await ctx.tMaker.query(api.catalog.queries.quote, {
       organizationId,
       priceBookId,
       selections: [{ itemId: "fab", durationMinutes: 120 }],
@@ -277,7 +276,7 @@ describe("Catalog review: price books", () => {
     }
 
     const corruptBookId = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: "Corrupt", currency: "PHP" },
     );
     await ctx.t.run((c) =>
@@ -288,7 +287,7 @@ describe("Catalog review: price books", () => {
       }),
     );
     await expect(
-      ctx.tMaker.query(api.catalog.priceBooks.quote, {
+      ctx.tMaker.query(api.catalog.queries.quote, {
         organizationId,
         priceBookId: corruptBookId.priceBookId,
         selections: [{ itemId: "missing-amount" }],
@@ -302,10 +301,10 @@ describe("Catalog review: price books", () => {
     await addMember(ctx, organizationId, ctx.harleyId, "member");
 
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId, name: "Multi Base", currency: "PHP" },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId,
       priceBookId,
       itemId: "zeta",
@@ -313,7 +312,7 @@ describe("Catalog review: price books", () => {
       amountCents: 12_000,
     });
     await new Promise((resolve) => setTimeout(resolve, 5));
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId,
       priceBookId,
       itemId: "alpha",
@@ -340,7 +339,7 @@ describe("Catalog review: price books", () => {
       "zeta",
     ]);
 
-    const quote = await ctx.tMaker.query(api.catalog.priceBooks.quote, {
+    const quote = await ctx.tMaker.query(api.catalog.queries.quote, {
       organizationId,
       priceBookId,
       selections: [{ itemId: "zeta" }],
@@ -396,7 +395,7 @@ describe("Catalog review: price books", () => {
       priceBookId: referencedBookId,
     });
     const archive = (priceBookId: Id<"priceBooks">) =>
-      ctx.tMaker.mutation(api.catalog.priceBooks.archivePriceBook, {
+      ctx.tMaker.mutation(api.catalog.mutations.archivePriceBook, {
         organizationId,
         priceBookId,
       });
@@ -417,7 +416,7 @@ describe("Catalog review: price books", () => {
     );
     await archive(referencedBookId);
     await expect(
-      ctx.tMaker.query(api.catalog.priceBooks.quote, {
+      ctx.tMaker.query(api.catalog.queries.quote, {
         organizationId,
         priceBookId: referencedBookId,
         selections: [{ itemId: "ticket" }],
@@ -480,7 +479,7 @@ describe("Catalog review: price books", () => {
 
     expect(
       (
-        await ctx.tAera.query(api.catalog.priceBooks.quote, {
+        await ctx.tAera.query(api.catalog.queries.quote, {
           organizationId,
           priceBookId,
           selections: [
@@ -497,7 +496,7 @@ describe("Catalog review: price books", () => {
     ).toBe(10_395);
     expect(
       (
-        await staff.t.query(api.catalog.priceBooks.quote, {
+        await staff.t.query(api.catalog.queries.quote, {
           organizationId,
           priceBookId,
           selections: [{ itemId: "ticket" }],
@@ -506,7 +505,7 @@ describe("Catalog review: price books", () => {
       ).totalCents,
     ).toBe(9_000);
     await expect(
-      ctx.tHarley.query(api.catalog.priceBooks.quote, {
+      ctx.tHarley.query(api.catalog.queries.quote, {
         organizationId,
         priceBookId,
         selections: [{ itemId: "ticket" }],
@@ -515,7 +514,7 @@ describe("Catalog review: price books", () => {
     ).rejects.toThrow(/staff/);
     expect(
       (
-        await ctx.tHarley.query(api.catalog.priceBooks.quote, {
+        await ctx.tHarley.query(api.catalog.queries.quote, {
           organizationId,
           priceBookId,
           selections: [{ itemId: "ticket" }],
@@ -523,7 +522,7 @@ describe("Catalog review: price books", () => {
       ).totalCents,
     ).toBe(10_000);
     await expect(
-      ctx.tAera.query(api.catalog.priceBooks.quote, {
+      ctx.tAera.query(api.catalog.queries.quote, {
         organizationId: otherOrg,
         priceBookId,
         selections: [{ itemId: "ticket" }],
@@ -593,7 +592,7 @@ describe("Catalog review: resources and materials", () => {
       quantityTotal?: number;
       status?: "available" | "maintenance" | "unavailable";
     }) =>
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
         organizationId,
         resourceId,
         ...patch,
@@ -647,14 +646,14 @@ describe("Catalog review: resources and materials", () => {
       { endsAt: now + 30 * 60_000, resourceIds: [resourceId] },
     );
     await expect(
-      ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
         organizationId,
         resourceId,
         status: "unavailable",
       }),
     ).rejects.toThrow(/committed usage/);
     await expect(
-      ctx.tMaker.mutation(api.catalog.resources.deleteResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.deleteResource, {
         organizationId,
         resourceId,
       }),
@@ -664,12 +663,12 @@ describe("Catalog review: resources and materials", () => {
       organizationId,
       occurrenceId,
     });
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
       organizationId,
       resourceId,
       status: "unavailable",
     });
-    await ctx.tMaker.mutation(api.catalog.resources.deleteResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.deleteResource, {
       organizationId,
       resourceId,
     });
@@ -697,7 +696,7 @@ describe("Catalog review: resources and materials", () => {
       }),
     ).rejects.toThrow(/image/);
     expect(
-      await ctx.tMaker.query(api.catalog.resources.listResources, {
+      await ctx.tMaker.query(api.catalog.queries.listResources, {
         organizationId,
       }),
     ).toEqual([]);
@@ -711,7 +710,7 @@ describe("Catalog review: resources and materials", () => {
       }),
     ).rejects.toThrow(/image/);
     expect(
-      await ctx.tMaker.query(api.catalog.materials.listMaterials, {
+      await ctx.tMaker.query(api.catalog.queries.listMaterials, {
         organizationId,
       }),
     ).toEqual([]);
@@ -721,7 +720,7 @@ describe("Catalog review: resources and materials", () => {
       imageFileIds: [r1.fileId],
     });
     await expect(
-      ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
+      ctx.tMaker.mutation(api.catalog.mutations.setResourceImages, {
         organizationId,
         resourceId: resource1,
         imageFileIds: [pdf.fileId],
@@ -731,7 +730,7 @@ describe("Catalog review: resources and materials", () => {
       status: "claimed",
       claimedById: resource1,
     });
-    await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
+    await ctx.tMaker.mutation(api.catalog.mutations.setResourceImages, {
       organizationId,
       resourceId: resource1,
       imageFileIds: [r2.fileId],
@@ -753,7 +752,7 @@ describe("Catalog review: resources and materials", () => {
       claimedById: resource2,
     });
 
-    await ctx.tMaker.mutation(api.catalog.resources.setResourceImages, {
+    await ctx.tMaker.mutation(api.catalog.mutations.setResourceImages, {
       organizationId,
       resourceId: resource1,
       imageFileIds: [],
@@ -765,7 +764,7 @@ describe("Catalog review: resources and materials", () => {
       }),
     ).toBeTruthy();
 
-    await ctx.tMaker.mutation(api.catalog.resources.deleteResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.deleteResource, {
       organizationId,
       resourceId: resource2,
     });
@@ -791,7 +790,7 @@ describe("Catalog review: resources and materials", () => {
       claimedById: material1,
     });
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
+      ctx.tMaker.mutation(api.catalog.mutations.updateMaterial, {
         organizationId,
         materialId: material1,
         imageFileId: pdf.fileId,
@@ -801,7 +800,7 @@ describe("Catalog review: resources and materials", () => {
       status: "claimed",
       claimedById: material1,
     });
-    await ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateMaterial, {
       organizationId,
       materialId: material1,
       imageFileId: m2.fileId,
@@ -811,7 +810,7 @@ describe("Catalog review: resources and materials", () => {
       status: "claimed",
       claimedById: material1,
     });
-    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
       organizationId,
       materialId: material1,
     });
@@ -871,7 +870,7 @@ describe("Catalog review: resources and materials", () => {
     );
     expect(zeroRows).toHaveLength(1);
     expect(zeroRows[0]?.quantityMilli).toBe(0);
-    await ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
       organizationId,
       materialId: zeroMaterial,
     });
@@ -912,7 +911,7 @@ describe("Catalog review: resources and materials", () => {
       ],
     });
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.deleteMaterial, {
+      ctx.tMaker.mutation(api.catalog.mutations.deleteMaterial, {
         organizationId,
         materialId: positiveMaterial,
       }),
@@ -928,7 +927,7 @@ describe("Catalog review: resources and materials", () => {
       (await ctx.t.run((c) => c.db.get("catalogMaterials", id)))
         ?.currentStockMilli;
     const reconcile = (materialId: Id<"catalogMaterials">) =>
-      ctx.t.mutation(internal.catalog.materials.reconcileMaterialStock, {
+      ctx.t.mutation(internal.catalog.mutations.reconcileMaterialStock, {
         materialId,
       });
 
@@ -1088,7 +1087,7 @@ describe("Catalog review: resources and materials", () => {
     ).rejects.toThrow(/Duplicate stock reference/);
 
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+      ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli: 1.5,
@@ -1098,7 +1097,7 @@ describe("Catalog review: resources and materials", () => {
       /Stock adjustment amount must be a non-zero whole number/,
     );
     await expect(
-      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+      ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli: 10,
@@ -1123,7 +1122,7 @@ describe("Catalog review: resources and materials", () => {
     let limited = 0;
     for (let i = 0; i < 25; i++) {
       try {
-        await ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+        await ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
           organizationId,
           materialId,
           deltaMilli: 1,
@@ -1147,7 +1146,7 @@ describe("Catalog review: resources and materials", () => {
       { itemId: "ticket", kind: "flat", amountCents: 1000 },
     ]);
     const book = (
-      await ctx.tMaker.query(api.catalog.priceBooks.listPriceBooks, {
+      await ctx.tMaker.query(api.catalog.queries.listPriceBooks, {
         organizationId,
       })
     ).find((row) => row._id === bookId);
@@ -1181,7 +1180,7 @@ describe("Catalog review: resources and materials", () => {
       }
     });
     expect(
-      await ctx.tMaker.query(api.catalog.resources.listResources, {
+      await ctx.tMaker.query(api.catalog.queries.listResources, {
         organizationId,
       }),
     ).toHaveLength(500);

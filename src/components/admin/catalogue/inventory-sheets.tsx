@@ -49,10 +49,10 @@ export function DeleteInventoryButton({
   onDeleted?: () => void;
 }) {
   const deleteResource = useConvexMutation(
-    api.catalog.resources.deleteResource,
+    api.catalog.mutations.deleteResource,
   );
   const deleteMaterial = useConvexMutation(
-    api.catalog.materials.deleteMaterial,
+    api.catalog.mutations.deleteMaterial,
   );
   const label = target.kind === "resource" ? "resource" : "material";
   const labelTitle = target.kind === "resource" ? "Resource" : "Material";
@@ -98,7 +98,7 @@ export function ResourceSheet({
 }) {
   const [editing, setEditing] = useState(false);
   const updateResource = useConvexMutation(
-    api.catalog.resources.updateResource,
+    api.catalog.mutations.updateResource,
   );
   const { pending, run } = useAdminAction();
   const finishEditing = () => setEditing(false);
@@ -195,7 +195,7 @@ export function MaterialSheet({
 }) {
   const [editing, setEditing] = useState(false);
   const updateMaterial = useConvexMutation(
-    api.catalog.materials.updateMaterial,
+    api.catalog.mutations.updateMaterial,
   );
   const { pending, run } = useAdminAction();
   const finishEditing = () => setEditing(false);

@@ -1,8 +1,10 @@
 import { describe, expect, test } from "vitest";
 import type { Id } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { listMaterialsForViewer } from "../convex/catalog/service/materials";
-import { listResources } from "../convex/catalog/service/resources";
+import {
+  listMaterialsForViewer,
+  listResources,
+} from "../convex/catalog/helpers";
 import { listEventTypesForViewer } from "../convex/events/service/eventTypes";
 import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";

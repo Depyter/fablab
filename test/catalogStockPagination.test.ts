@@ -3,7 +3,7 @@ import { api } from "../convex/_generated/api";
 import {
   applyStockDelta,
   MAX_STOCK_MOVEMENT_SCAN,
-} from "../convex/catalog/service/materials";
+} from "../convex/catalog/helpers";
 import { addMember, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -55,7 +55,7 @@ describe("catalog stock movement indexed idempotency and error messages (UX-19)"
       MAX_STOCK_MOVEMENT_SCAN + 5,
     );
     const adjust = (deltaMilli: number, referenceId: string) =>
-      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+      ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli,
@@ -86,7 +86,7 @@ describe("catalog stock movement indexed idempotency and error messages (UX-19)"
       },
     );
     const zeroError = await ctx.tMaker
-      .mutation(api.catalog.materials.adjustStock, {
+      .mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli: 0,

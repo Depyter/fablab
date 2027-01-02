@@ -47,7 +47,7 @@ const createRes = async (
   extra: { category?: string; type?: string; quantityTotal?: number } = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createResource, {
       organizationId: orgId,
       name,
       category: extra.category ?? "room",
@@ -65,7 +65,7 @@ const createMat = async (
   extra: { category?: string; unit?: string; costPerUnitCents?: number } = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createMaterial, {
       organizationId: orgId,
       name,
       category: extra.category ?? "Filament",
@@ -92,10 +92,10 @@ const setupPriceBook = async (
       },
 ) => {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: orgId, name, currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId: orgId,
     priceBookId,
     ...item,
@@ -379,7 +379,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
     );
 
     await cancelOcc(ctx, orgId, override.occurrenceId);
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
       organizationId: orgId,
       resourceId: r2,
       status: "maintenance",

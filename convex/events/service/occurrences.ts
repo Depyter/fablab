@@ -16,7 +16,7 @@ import {
   moveBookingLinesForOccurrenceReschedule,
   sumRecordedPaymentsByBooking,
 } from "../../bookings/service";
-import { getMaterialById, getResourceById } from "../../catalog/service";
+import { getMaterialById, getResourceById } from "../../catalog/helpers";
 import { writeAudit } from "../../lib/audit";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import {

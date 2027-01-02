@@ -55,10 +55,10 @@ const throws = (p: Promise<unknown>, rx: RegExp) =>
 
 async function setupPriceBook(ctx: TestSetup, org: OrgId) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: org, name: "Shop", currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId: org,
     priceBookId,
     itemId: "ticket",

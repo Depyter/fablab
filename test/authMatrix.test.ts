@@ -196,7 +196,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
   );
 
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBookWithItem,
+    api.catalog.mutations.createPriceBookWithItem,
     {
       organizationId,
       name: "Auth Matrix Pricing",
@@ -310,7 +310,7 @@ async function setupMatrix(): Promise<MatrixFixture> {
   if (!memberBookingLine) throw new Error("Missing member booking line");
 
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId,
       name: "Auth Matrix PLA",
@@ -677,10 +677,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     },
   },
   {
-    ref: "api.catalog.materials.adjustStock",
+    ref: "api.catalog.mutations.adjustStock",
     access: "staff",
     call: (a, fx) =>
-      a.mutation(api.catalog.materials.adjustStock, {
+      a.mutation(api.catalog.mutations.adjustStock, {
         ...orgArg(fx),
         materialId: fx.materialId,
         deltaMilli: 100,
@@ -690,15 +690,15 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toMatchObject({ currentStockMilli: expect.any(Number) }),
   },
   {
-    ref: "api.catalog.materials.listMaterials",
+    ref: "api.catalog.queries.listMaterials",
     access: "member",
-    call: (a, fx) => a.query(api.catalog.materials.listMaterials, orgArg(fx)),
+    call: (a, fx) => a.query(api.catalog.queries.listMaterials, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {
-    ref: "api.catalog.priceBooks.listPriceBooks",
+    ref: "api.catalog.queries.listPriceBooks",
     access: "member",
-    call: (a, fx) => a.query(api.catalog.priceBooks.listPriceBooks, orgArg(fx)),
+    call: (a, fx) => a.query(api.catalog.queries.listPriceBooks, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toEqual(
         expect.arrayContaining([
@@ -707,10 +707,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       ),
   },
   {
-    ref: "api.catalog.resources.createResource",
+    ref: "api.catalog.mutations.createResource",
     access: "staff",
     call: (a, fx) =>
-      a.mutation(api.catalog.resources.createResource, {
+      a.mutation(api.catalog.mutations.createResource, {
         ...orgArg(fx),
         name: "Auth Matrix Resource",
         category: "machine",
@@ -721,9 +721,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectId("resourceId"),
   },
   {
-    ref: "api.catalog.resources.listResources",
+    ref: "api.catalog.queries.listResources",
     access: "member",
-    call: (a, fx) => a.query(api.catalog.resources.listResources, orgArg(fx)),
+    call: (a, fx) => a.query(api.catalog.queries.listResources, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {

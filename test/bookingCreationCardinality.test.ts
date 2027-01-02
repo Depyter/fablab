@@ -39,10 +39,10 @@ async function setupFabShop(ctx: TestSetup, name: string): Promise<FabShop> {
   const harleyId = await profileIdBySubject(ctx.t, "1");
   await addMember(ctx, organizationId, harleyId);
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId, name: "Fab Book", currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "fab",
@@ -52,7 +52,7 @@ async function setupFabShop(ctx: TestSetup, name: string): Promise<FabShop> {
     unitName: "hour",
   });
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId,
       name: "PLA Blue",

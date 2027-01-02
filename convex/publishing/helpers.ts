@@ -7,7 +7,7 @@ import {
   getPriceBookById,
   getResourceById,
   listPriceBookRowsPage,
-} from "../catalog/service";
+} from "../catalog/helpers";
 import {
   getEventTypeById,
   getEventTypeBySlugRaw,

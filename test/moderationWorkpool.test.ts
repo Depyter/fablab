@@ -38,7 +38,7 @@ describe("moderation Workpool integration", () => {
       vi.useFakeTimers();
 
       const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
+        api.catalog.mutations.createResource,
         {
           organizationId: org,
           name: "Workpool Resource",
@@ -77,7 +77,7 @@ describe("moderation Workpool integration", () => {
       vi.useFakeTimers();
 
       const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
+        api.catalog.mutations.createResource,
         {
           organizationId: org,
           name: "Workpool Retry Resource",
@@ -121,7 +121,7 @@ describe("moderation Workpool integration", () => {
       vi.useFakeTimers();
 
       const { resourceId } = await ctx.tMaker.mutation(
-        api.catalog.resources.createResource,
+        api.catalog.mutations.createResource,
         {
           organizationId: org,
           name: "Workpool Permanent Resource",

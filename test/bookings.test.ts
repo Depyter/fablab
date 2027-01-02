@@ -19,10 +19,10 @@ type BookingStatus =
 
 async function seedShop(ctx: Ctx, organizationId: Id<"organizations">) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId, name: "Shop", currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "fab",
@@ -31,7 +31,7 @@ async function seedShop(ctx: Ctx, organizationId: Id<"organizations">) {
     timeRateCents: 30_000,
     unitName: "hour",
   });
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "ticket",
@@ -39,7 +39,7 @@ async function seedShop(ctx: Ctx, organizationId: Id<"organizations">) {
     amountCents: 10_000,
   });
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId,
       name: "PLA",
@@ -89,7 +89,7 @@ const getMaterial = (
   orgId: Id<"organizations">,
   materialId: Id<"catalogMaterials">,
 ) =>
-  ctx.tMaker.query(api.catalog.materials.getMaterial, {
+  ctx.tMaker.query(api.catalog.queries.getMaterial, {
     organizationId: orgId,
     materialId,
   });
@@ -346,7 +346,7 @@ describe("Phase 3 bookings core", () => {
     const orgId = await setupOrg(ctx, "Booking Lab");
     const { eventTypeId } = await seedShop(ctx, orgId);
     const { resourceId } = await ctx.tMaker.mutation(
-      api.catalog.resources.createResource,
+      api.catalog.mutations.createResource,
       {
         organizationId: orgId,
         name: "Printer",
@@ -371,7 +371,7 @@ describe("Phase 3 bookings core", () => {
     await expect(book("Blocked", start, start + HOUR_MS)).rejects.toThrow(
       /maintenance/,
     );
-    await ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
       organizationId: orgId,
       resourceId,
       status: "available",

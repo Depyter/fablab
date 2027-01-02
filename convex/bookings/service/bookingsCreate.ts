@@ -16,7 +16,7 @@ import {
   getResourceById,
   listPriceBookRows,
   toKernelBook,
-} from "../../catalog/service";
+} from "../../catalog/helpers";
 import { FILE_CATEGORIES } from "../../constants";
 import {
   bookingModerationTexts,

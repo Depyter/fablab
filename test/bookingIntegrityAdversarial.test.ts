@@ -58,14 +58,14 @@ async function setupShop(ctx: TestSetup): Promise<Shop> {
     await addMember(ctx, organizationId, s.id, "staff");
 
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     {
       organizationId,
       name: "Adv Flat Book",
       currency: "PHP",
     },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "ticket",

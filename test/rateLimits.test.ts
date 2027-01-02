@@ -225,7 +225,7 @@ describe("per-endpoint rate limit buckets", () => {
     const ctx = await setupUsers();
     const organizationId = await createOrg(ctx, "Catalog Rate Org");
     const { materialId } = await ctx.tMaker.mutation(
-      api.catalog.materials.createMaterial,
+      api.catalog.mutations.createMaterial,
       {
         organizationId,
         name: "Rate Material",
@@ -236,7 +236,7 @@ describe("per-endpoint rate limit buckets", () => {
     );
 
     await burst((i) =>
-      ctx.tMaker.mutation(api.catalog.resources.createResource, {
+      ctx.tMaker.mutation(api.catalog.mutations.createResource, {
         organizationId,
         name: `Rate Resource ${i}`,
         category: "room",
@@ -246,7 +246,7 @@ describe("per-endpoint rate limit buckets", () => {
       }),
     );
     await burst((i) =>
-      ctx.tMaker.mutation(api.catalog.materials.adjustStock, {
+      ctx.tMaker.mutation(api.catalog.mutations.adjustStock, {
         organizationId,
         materialId,
         deltaMilli: 1,
@@ -262,7 +262,7 @@ describe("per-endpoint rate limit buckets", () => {
     const organizationId = await createOrg(ctx, "PriceBook Rate Org");
 
     await burst((i) =>
-      ctx.tMaker.mutation(api.catalog.priceBooks.createPriceBook, {
+      ctx.tMaker.mutation(api.catalog.mutations.createPriceBook, {
         organizationId,
         name: `Rate Book ${i}`,
         currency: "PHP",

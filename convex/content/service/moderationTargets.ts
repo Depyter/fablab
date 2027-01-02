@@ -15,7 +15,7 @@ import {
   clearResourceModerationTaskReference,
   getMaterialById,
   getResourceById,
-} from "../../catalog/service";
+} from "../../catalog/helpers";
 import {
   applyMessageModerationState,
   clearMessageModerationTaskReference,

@@ -40,10 +40,10 @@ const doc = <T extends TableNames>(ctx: TestSetup, table: T, id: Id<T>) =>
 
 async function mkShop(ctx: TestSetup, orgId: Id<"organizations">) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: orgId, name: "Shop", currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId: orgId,
     priceBookId,
     itemId: "fab",
@@ -52,7 +52,7 @@ async function mkShop(ctx: TestSetup, orgId: Id<"organizations">) {
     timeRateCents: 30_000,
     unitName: "hour",
   });
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId: orgId,
     priceBookId,
     itemId: "ticket",

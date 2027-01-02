@@ -82,7 +82,7 @@ const mkResAndMat = async (
   matName: string,
 ) => {
   const { resourceId } = await ctx.tMaker.mutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
     {
       organizationId: org,
       name: resName,
@@ -93,7 +93,7 @@ const mkResAndMat = async (
     },
   );
   const { materialId } = await ctx.tMaker.mutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
     {
       organizationId: org,
       name: matName,
@@ -164,10 +164,10 @@ describe("strict moderation gate parity", () => {
     const org = await createOrg(ctx, "Strict Service Gate Lab");
     await addMember(ctx, org, ctx.harleyId);
     const { priceBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: org, name: "Service Gate Book", currency: "PHP" },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: org,
       priceBookId,
       itemId: "fab",

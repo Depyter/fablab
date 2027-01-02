@@ -61,10 +61,10 @@ async function setupFlatEvent(
   slug = "flat-event",
 ) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId: orgId, name: `${name} Book`, currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId: orgId,
     priceBookId,
     itemId: "ticket",
@@ -673,10 +673,10 @@ describe("Phase 7.2 booking archival gap", () => {
     expect((await e.getB(bookingId))?.archivalDeadline).toBeUndefined();
 
     const { priceBookId: freeBookId } = await e.m.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       { organizationId: orgId, name: "Free Fab Book", currency: "PHP" },
     );
-    await e.m.mutation(api.catalog.priceBooks.addPriceItem, {
+    await e.m.mutation(api.catalog.mutations.addPriceItem, {
       organizationId: orgId,
       priceBookId: freeBookId,
       itemId: "free-fab",
@@ -1015,7 +1015,7 @@ describe("Phase 7.2 payments review regression fixes", () => {
       "printer-slot-refund",
     );
     const { resourceId } = await e.m.mutation(
-      api.catalog.resources.createResource,
+      api.catalog.mutations.createResource,
       {
         organizationId: orgId,
         name: "Single Printer",

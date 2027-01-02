@@ -47,10 +47,10 @@ async function createPriceBookWithTicket(
   name: string,
 ) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBook,
+    api.catalog.mutations.createPriceBook,
     { organizationId, name, currency: "PHP" },
   );
-  await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+  await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
     organizationId,
     priceBookId,
     itemId: "ticket",
@@ -73,7 +73,7 @@ const addResource = async (
   }> = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createResource, {
       organizationId,
       name,
       category: extra.category ?? "room",
@@ -127,14 +127,14 @@ describe("Phase 7.2 calendar read model", () => {
       "Cal Flat",
     );
     const { priceBookId: timeBookId } = await ctx.tMaker.mutation(
-      api.catalog.priceBooks.createPriceBook,
+      api.catalog.mutations.createPriceBook,
       {
         organizationId,
         name: "Cal Time",
         currency: "PHP",
       },
     );
-    await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+    await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
       organizationId,
       priceBookId: timeBookId,
       itemId: "fab",

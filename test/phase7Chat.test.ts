@@ -29,7 +29,7 @@ async function createBookingForChat(
   bookingTitle: string,
 ) {
   const { priceBookId } = await ctx.tMaker.mutation(
-    api.catalog.priceBooks.createPriceBookWithItem,
+    api.catalog.mutations.createPriceBookWithItem,
     {
       organizationId,
       name: bookName,

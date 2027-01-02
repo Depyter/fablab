@@ -3,7 +3,7 @@ import { ConvexError } from "convex/values";
 import { mulDivRoundHalfUp } from "../../../shared/money";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { applyStockDelta, getMaterialById } from "../../catalog/service";
+import { applyStockDelta, getMaterialById } from "../../catalog/helpers";
 import {
   getEventTypeById,
   getOccurrenceById,

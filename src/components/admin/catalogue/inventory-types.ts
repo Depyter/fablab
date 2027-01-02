@@ -2,11 +2,11 @@ import type { api } from "@convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
 export type ResourceRow = FunctionReturnType<
-  typeof api.catalog.resources.listResources
+  typeof api.catalog.queries.listResources
 >[number];
 
 export type MaterialRow = FunctionReturnType<
-  typeof api.catalog.materials.listMaterials
+  typeof api.catalog.queries.listMaterials
 >[number];
 
 export type ResourceStatus = ResourceRow["status"];

@@ -20,7 +20,7 @@ import {
 import { DetailSheet, SelectField, TextAreaField, TextField } from "./shared";
 
 export type PriceBookRow = FunctionReturnType<
-  typeof api.catalog.priceBooks.listPriceBooks
+  typeof api.catalog.queries.listPriceBooks
 >[number];
 
 export type PriceItemRow = PriceBookRow["items"][number];
@@ -173,7 +173,7 @@ function ServiceForm({
     ? orgTimeZone.trim()
     : FALLBACK_SERVICE_TIME_ZONE;
   const createPriceBookWithItem = useConvexMutation(
-    api.catalog.priceBooks.createPriceBookWithItem,
+    api.catalog.mutations.createPriceBookWithItem,
   );
   const createEventType = useConvexMutation(
     api.events.eventTypes.createEventType,

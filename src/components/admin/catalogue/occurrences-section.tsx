@@ -143,7 +143,7 @@ export function OccurrencesSection() {
     convexQuery(api.events.eventTypes.listEventTypes, {}),
   );
   const priceBooksQuery = useQuery(
-    convexQuery(api.catalog.priceBooks.listPriceBooks, {}),
+    convexQuery(api.catalog.queries.listPriceBooks, {}),
   );
   const organizationQuery = useQuery(
     convexQuery(api.identity.queries.getOrganization, {}),

@@ -7,7 +7,7 @@ import {
 import { MAX_WINDOW_DURATION_MS, MS_PER_DAY } from "../../../shared/primitives";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
-import { getResourceById } from "../../catalog/service";
+import { getResourceById } from "../../catalog/helpers";
 import { listOccurrenceDocsByOrgWindow } from "../../events/service";
 
 type DbCtx = Pick<QueryCtx, "db"> | Pick<MutationCtx, "db">;

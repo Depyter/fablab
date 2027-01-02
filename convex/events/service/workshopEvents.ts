@@ -3,7 +3,7 @@ import { zonedDayBounds } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import { listBookingDocsByOccurrence } from "../../bookings/service";
-import { getMaterialById, getResourceById } from "../../catalog/service";
+import { getMaterialById, getResourceById } from "../../catalog/helpers";
 import { getConversationLocatorForEntity } from "../../comms/helpers";
 import { getProfileById } from "../../identity/helpers";
 import {

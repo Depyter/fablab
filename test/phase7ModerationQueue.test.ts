@@ -125,7 +125,7 @@ const makeRes = async (
   }> = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.resources.createResource, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createResource, {
       organizationId: org,
       name: ov.name ?? "Moderated Resource",
       category: ov.category ?? "machine",
@@ -146,7 +146,7 @@ const makeMat = async (
   }> = {},
 ) =>
   (
-    await ctx.tMaker.mutation(api.catalog.materials.createMaterial, {
+    await ctx.tMaker.mutation(api.catalog.mutations.createMaterial, {
       organizationId: org,
       name: ov.name ?? "Moderated Material",
       category: ov.category ?? "Filament",
@@ -173,7 +173,7 @@ const updRes = (
   id: ResId,
   p: { name?: string; description?: string; status?: "maintenance" },
 ) =>
-  ctx.tMaker.mutation(api.catalog.resources.updateResource, {
+  ctx.tMaker.mutation(api.catalog.mutations.updateResource, {
     organizationId: org,
     resourceId: id,
     ...p,
@@ -184,7 +184,7 @@ const updMat = (
   id: MatId,
   p: { name?: string; color?: string; unitPriceCents?: number },
 ) =>
-  ctx.tMaker.mutation(api.catalog.materials.updateMaterial, {
+  ctx.tMaker.mutation(api.catalog.mutations.updateMaterial, {
     organizationId: org,
     materialId: id,
     ...p,
@@ -198,19 +198,19 @@ const getEv = (a: TestActor, org: OrgId, id: EventId) =>
 const listEv = (a: TestActor, org: OrgId) =>
   a.query(api.events.eventTypes.listEventTypes, { organizationId: org });
 const getRes = (a: TestActor, org: OrgId, id: ResId) =>
-  a.query(api.catalog.resources.getResource, {
+  a.query(api.catalog.queries.getResource, {
     organizationId: org,
     resourceId: id,
   });
 const listRes = (a: TestActor, org: OrgId) =>
-  a.query(api.catalog.resources.listResources, { organizationId: org });
+  a.query(api.catalog.queries.listResources, { organizationId: org });
 const getMat = (a: TestActor, org: OrgId, id: MatId) =>
-  a.query(api.catalog.materials.getMaterial, {
+  a.query(api.catalog.queries.getMaterial, {
     organizationId: org,
     materialId: id,
   });
 const listMat = (a: TestActor, org: OrgId) =>
-  a.query(api.catalog.materials.listMaterials, { organizationId: org });
+  a.query(api.catalog.queries.listMaterials, { organizationId: org });
 const retryMod = (a: TestActor, org: OrgId, type: TargetType, id: string) =>
   a.mutation(api.content.moderationQueue.retryTargetModeration, {
     organizationId: org,
@@ -1327,10 +1327,10 @@ describe("Phase 7 queued server-side text moderation", () => {
       const start = nextMonday9am();
       const end = start + HOUR_MS;
       const { priceBookId } = await ctx.tMaker.mutation(
-        api.catalog.priceBooks.createPriceBook,
+        api.catalog.mutations.createPriceBook,
         { organizationId: org, name: "Enforcement Flat", currency: "PHP" },
       );
-      await ctx.tMaker.mutation(api.catalog.priceBooks.addPriceItem, {
+      await ctx.tMaker.mutation(api.catalog.mutations.addPriceItem, {
         organizationId: org,
         priceBookId,
         itemId: "ticket",

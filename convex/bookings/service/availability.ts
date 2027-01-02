@@ -4,7 +4,7 @@ import { MAX_WINDOW_DURATION_MS } from "../../../shared/primitives";
 import { zonedDayBounds } from "../../../shared/zonedTime";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
-import { getResourceById } from "../../catalog/service";
+import { getResourceById } from "../../catalog/helpers";
 import {
   getEventTypeById,
   listOccurrenceDocsByTypeWindow,

@@ -39,7 +39,7 @@ export function CreateResourceDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const createResource = useConvexMutation(
-    api.catalog.resources.createResource,
+    api.catalog.mutations.createResource,
   );
   const { pending, run } = useAdminAction();
 
@@ -81,7 +81,7 @@ export function CreateMaterialDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const createMaterial = useConvexMutation(
-    api.catalog.materials.createMaterial,
+    api.catalog.mutations.createMaterial,
   );
   const { pending, run } = useAdminAction();
 
@@ -132,7 +132,7 @@ function AdjustStockDialogBody({
   material: AdjustStockMaterial;
   onOpenChange: (open: boolean) => void;
 }) {
-  const adjustStock = useConvexMutation(api.catalog.materials.adjustStock);
+  const adjustStock = useConvexMutation(api.catalog.mutations.adjustStock);
   const { pending, run } = useAdminAction();
   const [delta, setDelta] = useState("");
   const [reason, setReason] = useState<StockReason>("adjustment");
