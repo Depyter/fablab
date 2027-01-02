@@ -84,7 +84,7 @@ const NAV_ITEMS: Array<NavItem> = [
 ];
 const BADGE_CAP = 75;
 const myProfileQuery = api.identity.profiles.getMyProfile;
-const staffInboxQuery = api.admin.inbox.getStaffInbox;
+const staffInboxQuery = api.admin.queries.getStaffInbox;
 const chatConversationsQuery = api.comms.chat.listConversations;
 function isNavActive(item: NavItem, pathname: string): boolean {
   if (item.to === "/admin/today") {

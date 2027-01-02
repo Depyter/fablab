@@ -527,9 +527,9 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.admin.inbox.getStaffInbox",
+    ref: "api.admin.queries.getStaffInbox",
     access: "staff",
-    call: (a, fx) => a.query(api.admin.inbox.getStaffInbox, orgArg(fx)),
+    call: (a, fx) => a.query(api.admin.queries.getStaffInbox, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         decisions: expect.any(Array),

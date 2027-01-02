@@ -59,7 +59,7 @@ describe("review fixes: admin inbox truncation flags", () => {
       }
     });
 
-    const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    const inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId,
     });
     expect(inbox.deliveryFailures.countsCapped).toBe(false);
@@ -90,7 +90,7 @@ describe("review fixes: admin inbox truncation flags", () => {
       }
     });
 
-    const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    const inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId,
     });
     expect(inbox.filesAttention.countsCapped).toBe(false);

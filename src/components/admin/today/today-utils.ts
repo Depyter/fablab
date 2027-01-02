@@ -4,7 +4,7 @@ import type { FunctionReturnType } from "convex/server";
 import { cachedFormatter, formatPHP } from "@/components/admin/shared/format";
 
 const HOUR_MS = 3_600_000;
-type InboxData = FunctionReturnType<typeof api.admin.inbox.getStaffInbox>;
+type InboxData = FunctionReturnType<typeof api.admin.queries.getStaffInbox>;
 export type TodayScheduleItem = InboxData["todaySchedule"]["items"][number];
 type PendingApprovalRowLike = InboxData["pendingApprovals"][number];
 export function scheduleNextStep(row: TodayScheduleItem) {

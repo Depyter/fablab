@@ -149,7 +149,7 @@ describe("final review: admin inbox today schedule bounds", () => {
       startsAt,
       endsAt,
     );
-    const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    const inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId: orgId,
     });
     expect(
@@ -200,7 +200,7 @@ describe("final review: admin inbox today schedule bounds", () => {
     );
     await ctx.t.run((c) => c.db.delete("bookings", deletedId));
 
-    let inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    let inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId: orgId,
     });
     expect(inbox.todaySchedule.items).toHaveLength(25);
@@ -214,7 +214,7 @@ describe("final review: admin inbox today schedule bounds", () => {
       base + 3_000,
       base + HOUR_MS + 3_000,
     );
-    inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId: orgId,
     });
     expect(inbox.todaySchedule.items).toHaveLength(25);
@@ -248,7 +248,7 @@ describe("final review: admin inbox today schedule bounds", () => {
       todayStart,
       todayStart + HOUR_MS,
     );
-    const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+    const inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
       organizationId: orgId,
     });
     expect(inbox.todaySchedule.items.some((r) => r.bookingId === todayId)).toBe(

@@ -22,7 +22,7 @@ import {
 import { setupUsers } from "./helper";
 
 const getInbox = (caller: TestActor, organizationId: Id<"organizations">) =>
-  caller.query(api.admin.inbox.getStaffInbox, { organizationId });
+  caller.query(api.admin.queries.getStaffInbox, { organizationId });
 
 async function addUserMember(
   ctx: TestSetup,
@@ -255,7 +255,7 @@ describe("admin inbox (getStaffInbox)", () => {
       /Forbidden|insufficient-role/,
     );
     await expect(
-      ctx.t.query(api.admin.inbox.getStaffInbox, {
+      ctx.t.query(api.admin.queries.getStaffInbox, {
         organizationId: org.organizationId,
       }),
     ).rejects.toThrow(/Unauthenticated/);

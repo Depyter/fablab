@@ -26,7 +26,7 @@ type RowProps = {
   action?: ReactNode;
   link?: { actionLabel: string; onClick: () => void };
 };
-type InboxData = FunctionReturnType<typeof api.admin.inbox.getStaffInbox>;
+type InboxData = FunctionReturnType<typeof api.admin.queries.getStaffInbox>;
 type DecisionRowData = InboxData["decisions"][number];
 type MoneyToVerifyRowData = InboxData["moneyToVerify"][number];
 type PendingApprovalRowData = InboxData["pendingApprovals"][number];

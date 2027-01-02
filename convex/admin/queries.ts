@@ -1,11 +1,10 @@
-// Bounded, org-scoped staff inbox aggregate endpoint (thin authz wrapper).
 import {
   authzQuery,
   requireOrganization,
   requirePolicy,
   requireStaffTier,
 } from "../lib/authz";
-import { getStaffInbox as getStaffInboxService } from "./service/inbox";
+import { getStaffInbox as getStaffInboxService } from "./helpers";
 
 export const getStaffInbox = authzQuery({
   args: {},

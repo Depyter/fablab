@@ -172,7 +172,7 @@ describe("L8 span-over-midnight today classification", () => {
         await makeLine(tomorrowLineBookingId, futureStart, futureEnd);
       });
       // --- Admin inbox todaySchedule (24h lookback + overlap filter) ---
-      const inbox = await ctx.tMaker.query(api.admin.inbox.getStaffInbox, {
+      const inbox = await ctx.tMaker.query(api.admin.queries.getStaffInbox, {
         organizationId: org,
       });
       const todayIds = inbox.todaySchedule.items.map((row) => row.bookingId);

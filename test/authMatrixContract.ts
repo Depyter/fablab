@@ -94,8 +94,8 @@ const CONTRACT_ROWS: ReadonlyArray<ContractRow> = [
     "Dev-only full dummy seeder gated by VITE_ENV=development, ENABLE_DUMMY_SEEDER=true, non-prod deployment; owner or platform.admin only.",
   ],
   [
-    "api.admin.inbox.getStaffInbox",
-    "admin.inbox",
+    "api.admin.queries.getStaffInbox",
+    "admin.queries",
     "getStaffInbox",
     "authzQuery",
     "staff",

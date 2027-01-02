@@ -1,41 +1,48 @@
-// Staff inbox read model: composes bounded, org-scoped provider service reads
-// into the admin inbox aggregate. No direct table access.
 import { asyncMap, pruneNull } from "convex-helpers";
-import { zonedDayBounds } from "../../../shared/zonedTime";
-import type { Doc, Id } from "../../_generated/dataModel";
-import type { QueryCtx } from "../../_generated/server";
+import { zonedDayBounds } from "../../shared/zonedTime";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
 import {
   getBookingById,
   listBookingDocsByOccurrence,
   listBookingDocsByOrg,
   listBookingLineDocsByOrgWindow,
   listUnverifiedPaymentDocsForOrg,
-} from "../../bookings/service";
+} from "../bookings/service";
 import {
   getEventTypeById,
   getOccurrenceById,
   listOccurrenceDocsByOrgWindow,
   listRegistrationDocsByOrgStatus,
-} from "../../events/service";
-import { getStaffInboxFilesAttentionProjection } from "../../filesGateway/service";
-import { getProfileDisplayName } from "../../identity/service";
-import { compareStrings, sliceLookaheadPage } from "../../lib/invariants";
-import { listNotificationFailureProjectionForOrg } from "../../notify/service";
-import { getWebhookDeliveryFailureProjection } from "../../webhooks/service";
+} from "../events/service";
+import { getStaffInboxFilesAttentionProjection } from "../filesGateway/service";
+import { getProfileDisplayName } from "../identity/service";
+import { compareStrings, sliceLookaheadPage } from "../lib/invariants";
+import { listNotificationFailureProjectionForOrg } from "../notify/service";
+import { getWebhookDeliveryFailureProjection } from "../webhooks/service";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 
 const SECTION_LIMIT = 25;
+
 const SCAN_LIMIT = 200;
+
 const NOTIFICATION_SCAN_LIMIT = 100;
+
 // Booking lines and occurrences can span 31 days; scan that far back so
 // today-spanning rows are not missed.
 const TODAY_SPAN_LOOKBACK_MS = 31 * 24 * 60 * 60 * 1000;
+
 const TODAY_LINE_SCAN_LIMIT = 200;
+
 const TODAY_OCCURRENCE_SCAN_LIMIT = 50;
+
 const TODAY_OCCURRENCE_BOOKINGS_LIMIT = 25;
+
 const FLAGGED_RECENT_LIMIT = 10;
+
 const WEBHOOK_RECENT_LIMIT = 10;
+
 const NOTIFICATION_RECENT_LIMIT = 5;
 
 interface ScheduleWindow {

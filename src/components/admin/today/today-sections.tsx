@@ -49,7 +49,7 @@ function setStoredDismissedSignature(signature: string) {
   for (const listener of dismissalListeners) listener();
 }
 type DeliveryFailures = FunctionReturnType<
-  typeof api.admin.inbox.getStaffInbox
+  typeof api.admin.queries.getStaffInbox
 >["deliveryFailures"];
 export function DeliveryIssuesSection({
   failures,

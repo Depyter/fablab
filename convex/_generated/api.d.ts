@@ -9,8 +9,8 @@
  */
 
 import type * as admin_dummyData from "../admin/dummyData.js";
-import type * as admin_inbox from "../admin/inbox.js";
-import type * as admin_service_inbox from "../admin/service/inbox.js";
+import type * as admin_helpers from "../admin/helpers.js";
+import type * as admin_queries from "../admin/queries.js";
 import type * as auth from "../auth.js";
 import type * as bookings_availability from "../bookings/availability.js";
 import type * as bookings_bookings from "../bookings/bookings.js";
@@ -144,8 +144,8 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   "admin/dummyData": typeof admin_dummyData;
-  "admin/inbox": typeof admin_inbox;
-  "admin/service/inbox": typeof admin_service_inbox;
+  "admin/helpers": typeof admin_helpers;
+  "admin/queries": typeof admin_queries;
   auth: typeof auth;
   "bookings/availability": typeof bookings_availability;
   "bookings/bookings": typeof bookings_bookings;
