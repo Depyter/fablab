@@ -57,7 +57,6 @@ export const continueCancelNotificationsForAggregate = internalMutation({
     aggregateType: v.string(),
     aggregateId: v.string(),
     reason: v.string(),
-    cursor: v.string(),
   },
   handler: async (ctx, args) =>
     await continueCancelNotificationsForAggregateService(ctx, args),

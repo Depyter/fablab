@@ -595,6 +595,27 @@ describe("notify tenant adversarial fixes", () => {
     expect(await aud(ctx)).toHaveLength(0);
   });
 
+  test("pending notification aggregate cancellation bounds non-matching pending scans with template filters", async () => {
+    const ctx = await setupUsers();
+    const orgA = await insertOrg(ctx, "Cancel Filter Org", "cancel-filter-org");
+    await nBatch(ctx, orgA, "agg-filtered", "pending", "filtered-pending", 501);
+    await expect(
+      ctx.t.run((c) =>
+        cancelPendingNotificationsForAggregate(c, {
+          organizationId: orgA,
+          aggregateType: "booking",
+          aggregateId: "agg-filtered",
+          templateKeys: ["booking.created"],
+          reason: "filtered overflow",
+        }),
+      ),
+    ).rejects.toThrow(/Too many notifications for aggregate cancellation/);
+    const rows = await nAgg(ctx, orgA, "agg-filtered");
+    expect(rows).toHaveLength(501);
+    expect(rows.every((r) => r.status === "pending")).toBe(true);
+    expect(await aud(ctx)).toHaveLength(0);
+  });
+
   test("notification failure sanitizer redacts configured Resend secrets", async () => {
     const apiKey = "re_custom_resend_key_marker_123456";
     const webhookSecret = "resend_webhook_secret_marker_abcdef";

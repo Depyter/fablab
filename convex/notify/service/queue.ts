@@ -48,8 +48,7 @@ const DEFAULT_NOTIFICATION_FAILURE_RECENT_LIMIT = 5;
 const MAX_NOTIFICATION_STATUS_SCAN_ROWS = 2000;
 const DEFAULT_NOTIFICATION_STATUS_SCAN_LIMIT = 2000;
 const MAX_PENDING_AGGREGATE_CANCEL_LIMIT = 500;
-const AGGREGATE_CANCEL_PAGE_SIZE = 200;
-const AGGREGATE_CANCEL_MAX_SCAN_PAGES = 5;
+const AGGREGATE_CANCEL_BATCH_SIZE = 200;
 const MAX_CANCEL_REASON_LENGTH = 500;
 
 type PayloadValue = string | number | boolean;
@@ -672,78 +671,49 @@ async function cancelNotificationRows(
   return rows.length;
 }
 
-async function processNotificationCancelPage(
+async function cancelNotificationBatch(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
-  args: AggregateArg & { reason: string; cursor: string | null },
-): Promise<{ cancelled: number; nextCursor: string | null }> {
-  let cursor = args.cursor;
-  for (
-    let pageIndex = 0;
-    pageIndex < AGGREGATE_CANCEL_MAX_SCAN_PAGES;
-    pageIndex += 1
-  ) {
-    const page = await ctx.db
-      .query("notifications")
-      .withIndex("by_org_aggregate", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("aggregateType", args.aggregateType)
-          .eq("aggregateId", args.aggregateId),
-      )
-      .paginate({ numItems: AGGREGATE_CANCEL_PAGE_SIZE, cursor });
-    const cancellable = page.page.filter((row) => row.status === "pending");
-    if (cancellable.length > 0) {
-      const cancelled = await cancelNotificationRows(
-        ctx,
-        cancellable,
-        args.reason,
-        args.organizationId,
-        args.aggregateId,
-      );
-      return {
-        cancelled,
-        nextCursor: page.isDone ? null : page.continueCursor,
-      };
-    }
-    if (page.isDone) return { cancelled: 0, nextCursor: null };
-    cursor = page.continueCursor;
-  }
-  return { cancelled: 0, nextCursor: cursor };
-}
-
-async function scheduleNotificationCancelContinuation(
-  ctx: Pick<MutationCtx, "scheduler">,
-  args: AggregateArg & { reason: string; cursor: string },
-): Promise<void> {
-  await ctx.scheduler.runAfter(
-    0,
-    internal.notify.queue.continueCancelNotificationsForAggregate,
-    args,
+  args: AggregateArg & { reason: string },
+): Promise<number> {
+  const rows = await ctx.db
+    .query("notifications")
+    .withIndex("by_org_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId)
+        .eq("status", "pending"),
+    )
+    .take(AGGREGATE_CANCEL_BATCH_SIZE + 1);
+  const hasMore = rows.length > AGGREGATE_CANCEL_BATCH_SIZE;
+  const batch = hasMore ? rows.slice(0, AGGREGATE_CANCEL_BATCH_SIZE) : rows;
+  const cancelled = await cancelNotificationRows(
+    ctx,
+    batch,
+    args.reason,
+    args.organizationId,
+    args.aggregateId,
   );
+  if (hasMore) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.notify.queue.continueCancelNotificationsForAggregate,
+      args,
+    );
+  }
+  return cancelled;
 }
 
 export async function continueCancelNotificationsForAggregate(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
-  args: AggregateArg & { reason: string; cursor: string },
+  args: AggregateArg & { reason: string },
 ): Promise<number> {
-  const reason = assertCancelReason(args.reason);
-  const result = await processNotificationCancelPage(ctx, {
+  return await cancelNotificationBatch(ctx, {
     organizationId: args.organizationId,
     aggregateType: args.aggregateType,
     aggregateId: args.aggregateId,
-    reason,
-    cursor: args.cursor,
+    reason: assertCancelReason(args.reason),
   });
-  if (result.nextCursor !== null) {
-    await scheduleNotificationCancelContinuation(ctx, {
-      organizationId: args.organizationId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
-      reason,
-      cursor: result.nextCursor,
-    });
-  }
-  return result.cancelled;
 }
 
 export async function cancelNotificationsForAggregate(
@@ -751,26 +721,14 @@ export async function cancelNotificationsForAggregate(
   args: AggregateArg & { reason?: string },
   options?: { reason?: string },
 ): Promise<number> {
-  const reason = assertCancelReason(
-    options?.reason ?? args.reason ?? "Aggregate cancelled",
-  );
-  const result = await processNotificationCancelPage(ctx, {
+  return await cancelNotificationBatch(ctx, {
     organizationId: args.organizationId,
     aggregateType: args.aggregateType,
     aggregateId: args.aggregateId,
-    reason,
-    cursor: null,
+    reason: assertCancelReason(
+      options?.reason ?? args.reason ?? "Aggregate cancelled",
+    ),
   });
-  if (result.nextCursor !== null) {
-    await scheduleNotificationCancelContinuation(ctx, {
-      organizationId: args.organizationId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
-      reason,
-      cursor: result.nextCursor,
-    });
-  }
-  return result.cancelled;
 }
 
 function normalizeTemplateFilter(
@@ -805,28 +763,25 @@ export async function cancelPendingNotificationsForAggregate(
   );
   const reason = assertCancelReason(args.reason);
   const templateFilter = normalizeTemplateFilter(args.templateKeys);
-  const cancellable: Array<Doc<"notifications">> = [];
-  for await (const row of ctx.db
+  const rows = await ctx.db
     .query("notifications")
     .withIndex("by_org_aggregate", (q) =>
       q
         .eq("organizationId", args.organizationId)
         .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )) {
-    if (
-      row.status !== "pending" ||
-      (templateFilter !== null && !templateFilter.has(row.templateKey))
-    ) {
-      continue;
-    }
-    cancellable.push(row);
-    if (cancellable.length > limit) {
-      throw new ConvexError(
-        `Too many notifications for aggregate cancellation (max ${limit})`,
-      );
-    }
+        .eq("aggregateId", args.aggregateId)
+        .eq("status", "pending"),
+    )
+    .take(limit + 1);
+  if (rows.length > limit) {
+    throw new ConvexError(
+      `Too many notifications for aggregate cancellation (max ${limit})`,
+    );
   }
+  const cancellable =
+    templateFilter === null
+      ? rows
+      : rows.filter((row) => templateFilter.has(row.templateKey));
   return await cancelNotificationRows(
     ctx,
     cancellable,

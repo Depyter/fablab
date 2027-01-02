@@ -46,8 +46,7 @@ const MAX_REMINDER_ATTEMPTS = 5;
 const MAX_REMINDER_ERROR_LENGTH = 500;
 const DEFAULT_SCHEDULED_CANCEL_LIMIT = 500;
 const MAX_SCHEDULED_CANCEL_LIMIT = 500;
-const AGGREGATE_REMINDER_CANCEL_PAGE_SIZE = 200;
-const AGGREGATE_REMINDER_CANCEL_MAX_SCAN_PAGES = 5;
+const AGGREGATE_REMINDER_CANCEL_BATCH_SIZE = 200;
 const TERMINAL_BOOKING_STATUSES = new Set([
   "cancelled",
   "rejected",
@@ -546,78 +545,51 @@ async function cancelReminderRows(
   return rows.length;
 }
 
-async function processReminderCancelPage(
+async function cancelReminderBatch(
   ctx: ReminderWriteCtx,
-  args: AggregateArg & { reason: string; cursor: string | null },
-): Promise<{ cancelled: number; nextCursor: string | null }> {
-  let cursor = args.cursor;
-  for (
-    let pageIndex = 0;
-    pageIndex < AGGREGATE_REMINDER_CANCEL_MAX_SCAN_PAGES;
-    pageIndex += 1
-  ) {
-    const page = await ctx.db
-      .query("reminders")
-      .withIndex("by_aggregate", (q) =>
-        q
-          .eq("organizationId", args.organizationId)
-          .eq("aggregateType", args.aggregateType)
-          .eq("aggregateId", args.aggregateId),
-      )
-      .paginate({ numItems: AGGREGATE_REMINDER_CANCEL_PAGE_SIZE, cursor });
-    const cancellable = page.page.filter((row) => row.status === "scheduled");
-    if (cancellable.length > 0) {
-      const cancelled = await cancelReminderRows(
-        ctx,
-        cancellable,
-        args.reason,
-        args.organizationId,
-        args.aggregateId,
-      );
-      return {
-        cancelled,
-        nextCursor: page.isDone ? null : page.continueCursor,
-      };
-    }
-    if (page.isDone) return { cancelled: 0, nextCursor: null };
-    cursor = page.continueCursor;
-  }
-  return { cancelled: 0, nextCursor: cursor };
-}
-
-async function scheduleReminderCancelContinuation(
-  ctx: Pick<MutationCtx, "scheduler">,
-  args: AggregateArg & { reason: string; cursor: string },
-): Promise<void> {
-  await ctx.scheduler.runAfter(
-    0,
-    internal.notify.reminders.continueCancelRemindersForAggregate,
-    args,
+  args: AggregateArg & { reason: string },
+): Promise<number> {
+  const rows = await ctx.db
+    .query("reminders")
+    .withIndex("by_aggregate", (q) =>
+      q
+        .eq("organizationId", args.organizationId)
+        .eq("aggregateType", args.aggregateType)
+        .eq("aggregateId", args.aggregateId)
+        .eq("status", "scheduled"),
+    )
+    .take(AGGREGATE_REMINDER_CANCEL_BATCH_SIZE + 1);
+  const hasMore = rows.length > AGGREGATE_REMINDER_CANCEL_BATCH_SIZE;
+  const batch = hasMore
+    ? rows.slice(0, AGGREGATE_REMINDER_CANCEL_BATCH_SIZE)
+    : rows;
+  const cancelled = await cancelReminderRows(
+    ctx,
+    batch,
+    args.reason,
+    args.organizationId,
+    args.aggregateId,
   );
+  if (hasMore) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.notify.reminders.continueCancelRemindersForAggregate,
+      args,
+    );
+  }
+  return cancelled;
 }
 
 export async function continueCancelRemindersForAggregate(
   ctx: ReminderWriteCtx,
-  args: AggregateArg & { reason: string; cursor: string },
+  args: AggregateArg & { reason: string },
 ): Promise<number> {
-  const reason = assertCancelReason(args.reason);
-  const result = await processReminderCancelPage(ctx, {
+  return await cancelReminderBatch(ctx, {
     organizationId: args.organizationId,
     aggregateType: args.aggregateType,
     aggregateId: args.aggregateId,
-    reason,
-    cursor: args.cursor,
+    reason: assertCancelReason(args.reason),
   });
-  if (result.nextCursor !== null) {
-    await scheduleReminderCancelContinuation(ctx, {
-      organizationId: args.organizationId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
-      reason,
-      cursor: result.nextCursor,
-    });
-  }
-  return result.cancelled;
 }
 
 export async function cancelRemindersForAggregate(
@@ -628,22 +600,12 @@ export async function cancelRemindersForAggregate(
   const reason = assertCancelReason(
     options?.reason ?? args.reason ?? "Aggregate cancelled",
   );
-  const result = await processReminderCancelPage(ctx, {
+  const cancelled = await cancelReminderBatch(ctx, {
     organizationId: args.organizationId,
     aggregateType: args.aggregateType,
     aggregateId: args.aggregateId,
     reason,
-    cursor: null,
   });
-  if (result.nextCursor !== null) {
-    await scheduleReminderCancelContinuation(ctx, {
-      organizationId: args.organizationId,
-      aggregateType: args.aggregateType,
-      aggregateId: args.aggregateId,
-      reason,
-      cursor: result.nextCursor,
-    });
-  }
   await cancelNotificationsForAggregate(
     ctx,
     {
@@ -654,7 +616,7 @@ export async function cancelRemindersForAggregate(
     },
     { reason },
   );
-  return result.cancelled;
+  return cancelled;
 }
 
 /** Cap-bounded (500) scheduled-only cancel; throws before writes. */
@@ -666,26 +628,24 @@ export async function cancelScheduledRemindersForAggregate(
     defaultLimit: DEFAULT_SCHEDULED_CANCEL_LIMIT,
   });
   const reason = assertCancelReason(args.reason);
-  const cancellable: Array<Doc<"reminders">> = [];
-  for await (const row of ctx.db
+  const rows = await ctx.db
     .query("reminders")
     .withIndex("by_aggregate", (q) =>
       q
         .eq("organizationId", args.organizationId)
         .eq("aggregateType", args.aggregateType)
-        .eq("aggregateId", args.aggregateId),
-    )) {
-    if (row.status !== "scheduled") continue;
-    cancellable.push(row);
-    if (cancellable.length > limit) {
-      throw new ConvexError(
-        `Too many reminders for aggregate cancellation (max ${limit})`,
-      );
-    }
+        .eq("aggregateId", args.aggregateId)
+        .eq("status", "scheduled"),
+    )
+    .take(limit + 1);
+  if (rows.length > limit) {
+    throw new ConvexError(
+      `Too many reminders for aggregate cancellation (max ${limit})`,
+    );
   }
   return await cancelReminderRows(
     ctx,
-    cancellable,
+    rows,
     reason,
     args.organizationId,
     args.aggregateId,

@@ -764,6 +764,7 @@ export default defineSchema({
       "organizationId",
       "aggregateType",
       "aggregateId",
+      "status",
     ])
     .index("by_org_recipient", ["organizationId", "recipientProfileId"]),
 
@@ -810,7 +811,12 @@ export default defineSchema({
     // Needed for org-wide newest-first reminder listing.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("by_org_created", ["organizationId"])
-    .index("by_aggregate", ["organizationId", "aggregateType", "aggregateId"]),
+    .index("by_aggregate", [
+      "organizationId",
+      "aggregateType",
+      "aggregateId",
+      "status",
+    ]),
 
   // --------------------------------------------------------
   // Comms product, webhooks, moderation, and payments
