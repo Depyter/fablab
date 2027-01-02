@@ -454,21 +454,9 @@ async function commitBookingTransition(
       bookingId: booking._id,
       from,
       to,
-      kind: booking.kind,
       token,
     },
   );
-  if (to === "cancelled") {
-    await ctx.scheduler.runAfter(
-      0,
-      internal.bookings.effects.onBookingCancelled,
-      {
-        bookingId: booking._id,
-        from,
-        token: `${token}:cancelled`,
-      },
-    );
-  }
 }
 async function maybeAutoAdvancePrepaid(
   ctx: Pick<MutationCtx, "db" | "scheduler">,

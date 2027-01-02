@@ -578,8 +578,6 @@ async function applyRecordedPaymentLedgerEffects(
   await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRecorded, {
     bookingId: booking._id,
     paymentId,
-    amountCents: input.amountCents,
-    reference,
     verified: input.status === "recorded",
     token: String(auditId),
   });
@@ -725,8 +723,6 @@ export async function confirmPayment(
   await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRecorded, {
     bookingId: booking._id,
     paymentId: payment._id,
-    amountCents: payment.amountCents,
-    reference: payment.reference,
     verified: true,
     token: String(auditId),
   });
@@ -1274,7 +1270,6 @@ export async function refundPayment(
   await ctx.scheduler.runAfter(0, internal.bookings.effects.onPaymentRefunded, {
     bookingId: booking._id,
     refundId,
-    amountCents,
     token: String(auditId),
   });
   return { refundId, totalPaidCents, deduplicated: false };

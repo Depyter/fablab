@@ -1126,10 +1126,9 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       const contents = msgs
         .filter((m) => m.conversationId === conv?._id)
         .map((m) => m.content);
-      expect(contents.some((m) => m.includes("Booking status changed:"))).toBe(
-        true,
-      );
-      expect(contents.some((m) => m.includes("Booking cancelled"))).toBe(true);
+      expect(
+        contents.filter((m) => m.includes("Booking cancelled")),
+      ).toHaveLength(1);
     }
 
     await e.go(e.m, bA.bookingId, "pending");
@@ -1580,7 +1579,6 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       bookingId,
       from: "approved",
       to: "cancelled",
-      kind: "service_job",
       token: "flagged-cancel-archive",
     });
     const scheduled = await ctx.t.run(

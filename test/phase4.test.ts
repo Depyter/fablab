@@ -841,7 +841,6 @@ describe("Phase 4 comms + notify", () => {
       /Booking status changed: pending -> approved/,
       /Payment recorded: 5000/,
       /Refund issued: 2000/,
-      /Booking status changed: approved -> cancelled/,
       /Booking cancelled/,
     ]) {
       expect(contents).toMatch(pat);

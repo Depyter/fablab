@@ -242,8 +242,6 @@ describe("booking-derived moderation gating (outbox effects)", () => {
     await ctx.t.mutation(internal.bookings.effects.onPaymentRecorded, {
       bookingId,
       paymentId,
-      amountCents: 500,
-      reference,
       verified: true,
       token: "moderation-payment-test",
     });

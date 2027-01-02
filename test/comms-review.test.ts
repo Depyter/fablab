@@ -1179,9 +1179,10 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
         });
       }
     });
-    await ctx.t.mutation(internal.bookings.effects.onBookingCancelled, {
+    await ctx.t.mutation(internal.bookings.effects.onBookingStatusChanged, {
       bookingId: bId,
       from: "approved",
+      to: "cancelled",
       token: "review-drain-cancel",
     });
     for (let attempt = 0; attempt < 20; attempt += 1) {
