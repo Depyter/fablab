@@ -1388,7 +1388,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       moderationStatus: "pending",
     });
     const { endpointId } = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: orgId,
         url: "https://example.org/pending-booking-effect",
@@ -1486,7 +1486,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
     const orgId = shop.organizationId;
     const e = env(ctx, orgId, shop.flatTypeId);
     const { endpointId } = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: orgId,
         url: "https://example.org/void-payment-hook",
@@ -1529,7 +1529,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       },
     );
     const { endpointId } = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: orgId,
         url: "https://example.org/deferred-booking-created-hook",
@@ -1608,7 +1608,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       },
     );
     const { endpointId } = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: orgId,
         url: "https://example.org/booking-created-hook",
@@ -1657,7 +1657,7 @@ describe("WS-F bookings/payments/lifecycle/outbox review regressions", () => {
       },
     );
     const { endpointId } = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: orgId,
         url: "https://example.org/occurrence-state-hook",

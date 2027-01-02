@@ -25,7 +25,7 @@ export async function runWebhookAttempt(
 ) {
   try {
     const returnValue = await ctx.t.action(
-      internal.webhooks.delivery.runWebhookDelivery,
+      internal.webhooks.actions.runWebhookDelivery,
       { deliveryId },
     );
     return { kind: "success" as const, returnValue };
@@ -41,22 +41,28 @@ export async function runWebhookJob(
 ) {
   try {
     const returnValue = await ctx.t.action(
-      internal.webhooks.delivery.runWebhookDelivery,
+      internal.webhooks.actions.runWebhookDelivery,
       { deliveryId },
     );
-    await ctx.t.mutation(internal.webhooks.delivery.onWebhookDeliveryComplete, {
-      workId: "test-work" as never,
-      context: { deliveryId },
-      result: { kind: "success", returnValue },
-    });
+    await ctx.t.mutation(
+      internal.webhooks.mutations.onWebhookDeliveryComplete,
+      {
+        workId: "test-work" as never,
+        context: { deliveryId },
+        result: { kind: "success", returnValue },
+      },
+    );
     return { kind: "success" as const, returnValue };
   } catch (error) {
     const message = failureMessage(error);
-    await ctx.t.mutation(internal.webhooks.delivery.onWebhookDeliveryComplete, {
-      workId: "test-work" as never,
-      context: { deliveryId },
-      result: { kind: "failed", error: message },
-    });
+    await ctx.t.mutation(
+      internal.webhooks.mutations.onWebhookDeliveryComplete,
+      {
+        workId: "test-work" as never,
+        context: { deliveryId },
+        result: { kind: "failed", error: message },
+      },
+    );
     return { kind: "failed" as const, error: message };
   }
 }

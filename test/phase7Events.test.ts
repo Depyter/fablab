@@ -779,7 +779,7 @@ describe("Phase 7.2 occurrences + workshop schedule gaps", () => {
       }),
     }));
 
-    await ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+    await ctx.tMaker.mutation(api.webhooks.mutations.createWebhookEndpoint, {
       organizationId: orgId,
       url: "https://example.org/cancel-hook",
       events: ["occurrence.cancelled"],

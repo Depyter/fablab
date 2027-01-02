@@ -8,7 +8,7 @@ import { components } from "../convex/_generated/api";
 import betterAuthSchema from "../convex/betterAuth/schema";
 import { moderationWorkpool } from "../convex/content/service/moderationWorkpool";
 import schema from "../convex/schema";
-import { webhookWorkpool } from "../convex/webhooks/service/webhookWorkpool";
+import { webhookWorkpool } from "../convex/webhooks/helpers";
 import { installDeterministicTestEnvDefaults } from "./testEnv";
 
 export { withFakeClock } from "./clockHelper";

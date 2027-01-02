@@ -6,7 +6,7 @@ import {
   isFailedWebhookDelivery,
   listActiveWebhookEndpointsForOrg,
   sanitizeWebhookEventPayload,
-} from "../convex/webhooks/service";
+} from "../convex/webhooks/helpers";
 import { insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

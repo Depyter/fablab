@@ -1231,10 +1231,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.webhooks.endpoints.createWebhookEndpoint",
+    ref: "api.webhooks.mutations.createWebhookEndpoint",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+      a.mutation(api.webhooks.mutations.createWebhookEndpoint, {
         ...orgArg(fx),
         url: `https://example.org/auth-matrix-${fx.nextUnique("hook")}`,
         secret: "auth-matrix-secret-0123456789abcdefghijkl",
@@ -1246,10 +1246,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.webhooks.endpoints.listWebhookEndpoints",
+    ref: "api.webhooks.queries.listWebhookEndpoints",
     access: "admin",
     call: (a, fx) =>
-      a.query(api.webhooks.endpoints.listWebhookEndpoints, orgArg(fx)),
+      a.query(api.webhooks.queries.listWebhookEndpoints, orgArg(fx)),
     assertAllowed: expectArr,
   },
 ];

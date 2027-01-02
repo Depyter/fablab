@@ -114,13 +114,10 @@ import type * as publishing_queries from "../publishing/queries.js";
 import type * as ratelimit from "../ratelimit.js";
 import type * as reporting_helpers from "../reporting/helpers.js";
 import type * as reporting_queries from "../reporting/queries.js";
-import type * as webhooks_delivery from "../webhooks/delivery.js";
-import type * as webhooks_endpoints from "../webhooks/endpoints.js";
-import type * as webhooks_service from "../webhooks/service.js";
-import type * as webhooks_service_delivery from "../webhooks/service/delivery.js";
-import type * as webhooks_service_endpoints from "../webhooks/service/endpoints.js";
-import type * as webhooks_service_signing from "../webhooks/service/signing.js";
-import type * as webhooks_service_webhookWorkpool from "../webhooks/service/webhookWorkpool.js";
+import type * as webhooks_actions from "../webhooks/actions.js";
+import type * as webhooks_helpers from "../webhooks/helpers.js";
+import type * as webhooks_mutations from "../webhooks/mutations.js";
+import type * as webhooks_queries from "../webhooks/queries.js";
 
 import type {
   ApiFromModules,
@@ -235,13 +232,10 @@ declare const fullApi: ApiFromModules<{
   ratelimit: typeof ratelimit;
   "reporting/helpers": typeof reporting_helpers;
   "reporting/queries": typeof reporting_queries;
-  "webhooks/delivery": typeof webhooks_delivery;
-  "webhooks/endpoints": typeof webhooks_endpoints;
-  "webhooks/service": typeof webhooks_service;
-  "webhooks/service/delivery": typeof webhooks_service_delivery;
-  "webhooks/service/endpoints": typeof webhooks_service_endpoints;
-  "webhooks/service/signing": typeof webhooks_service_signing;
-  "webhooks/service/webhookWorkpool": typeof webhooks_service_webhookWorkpool;
+  "webhooks/actions": typeof webhooks_actions;
+  "webhooks/helpers": typeof webhooks_helpers;
+  "webhooks/mutations": typeof webhooks_mutations;
+  "webhooks/queries": typeof webhooks_queries;
 }>;
 
 /**

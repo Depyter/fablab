@@ -39,7 +39,8 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 
-const ep = api.webhooks.endpoints;
+const epQueries = api.webhooks.queries;
+const epMutations = api.webhooks.mutations;
 const NO_DELIVERIES = "No deliveries yet for this endpoint.";
 const CREATE_DESC =
   "Deliveries are POSTed with a signature header. Use the shared secret to verify them.";
@@ -52,8 +53,12 @@ const WEBHOOKS_DESC =
   "Signed event deliveries to external systems. Secrets are shown once — on creation and on rotation — and never again.";
 const NO_ACCESS =
   "Only owners and admins can view or manage webhook endpoints.";
-type Endpoint = FunctionReturnType<typeof ep.listWebhookEndpoints>[number];
-type Delivery = FunctionReturnType<typeof ep.listWebhookDeliveries>[number];
+type Endpoint = FunctionReturnType<
+  typeof epQueries.listWebhookEndpoints
+>[number];
+type Delivery = FunctionReturnType<
+  typeof epQueries.listWebhookDeliveries
+>[number];
 type EndpointId = Endpoint["_id"];
 type PillVariant = "outline" | "destructive" | "secondary";
 type PillMeta = { label: string; variant: PillVariant };
@@ -81,7 +86,7 @@ function DeliveryStatusPill({ status }: { status: string }) {
 type DeliveriesListProps = { id: EndpointId; label: string };
 function DeliveriesList({ id, label }: DeliveriesListProps) {
   const deliveriesQuery = useQuery(
-    convexQuery(ep.listWebhookDeliveries, {
+    convexQuery(epQueries.listWebhookDeliveries, {
       endpointId: id,
       limit: 50,
     }),
@@ -237,7 +242,7 @@ function EndpointRow({
 }
 type CreateDialogProps = { close: () => void; created: (s: string) => void };
 function CreateEndpointDialog({ close, created }: CreateDialogProps) {
-  const createEndpoint = useMutation(ep.createWebhookEndpoint);
+  const createEndpoint = useMutation(epMutations.createWebhookEndpoint);
   const { pending, run } = useAdminAction();
   const [url, setUrl] = useState("");
   const [description, setDescription] = useState("");
@@ -394,12 +399,12 @@ export function WebhooksSection() {
   );
   const canManage = viewerHasRole(profileQuery.data, ["owner", "admin"]);
   const endpointsQuery = useQuery({
-    ...convexQuery(ep.listWebhookEndpoints, {}),
+    ...convexQuery(epQueries.listWebhookEndpoints, {}),
     enabled: canManage,
   });
-  const updateEndpoint = useMutation(ep.updateWebhookEndpoint);
-  const rotateSecret = useMutation(ep.rotateWebhookSecret);
-  const deleteEndpoint = useMutation(ep.deleteWebhookEndpoint);
+  const updateEndpoint = useMutation(epMutations.updateWebhookEndpoint);
+  const rotateSecret = useMutation(epMutations.rotateWebhookSecret);
+  const deleteEndpoint = useMutation(epMutations.deleteWebhookEndpoint);
   const { run } = useAdminAction();
   const [createOpen, setCreateOpen] = useState(false);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());

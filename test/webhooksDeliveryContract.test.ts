@@ -4,8 +4,8 @@ import type { Id } from "../convex/_generated/dataModel";
 import {
   setWebhookDeliveryFetchForTests,
   setWebhookDeliveryTimeoutForTests,
-} from "../convex/webhooks/service/delivery";
-import { verifyWebhookSignature } from "../convex/webhooks/service/signing";
+  verifyWebhookSignature,
+} from "../convex/webhooks/helpers";
 import {
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
@@ -25,7 +25,7 @@ const URL = "https://example.org/w1ab-hook";
 const setup = async (ctx: Ctx, name: string, url = URL) => {
   const org = await createOrg(ctx, name);
   const { endpointId: ep } = await ctx.tMaker.mutation(
-    api.webhooks.endpoints.createWebhookEndpoint,
+    api.webhooks.mutations.createWebhookEndpoint,
     { organizationId: org, url, events: ["booking.created"], secret: SECRET },
   );
   return { org, ep };
@@ -451,11 +451,14 @@ describe("webhooks delivery service contract", () => {
     const id = await seed(ctx, org, ep, "canceled-completion-evt", now, {
       revision: 0,
     });
-    await ctx.t.mutation(internal.webhooks.delivery.onWebhookDeliveryComplete, {
-      workId: "test-work" as never,
-      context: { deliveryId: id },
-      result: { kind: "canceled" },
-    });
+    await ctx.t.mutation(
+      internal.webhooks.mutations.onWebhookDeliveryComplete,
+      {
+        workId: "test-work" as never,
+        context: { deliveryId: id },
+        result: { kind: "canceled" },
+      },
+    );
     expect(await getRow(ctx, id)).toMatchObject({
       status: "deadLetter",
       attempts: 1,

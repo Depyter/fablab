@@ -110,7 +110,7 @@ describe("webhook endpoint cleanup bounds", () => {
       ]);
       return { endpointId, otherEndpointId };
     });
-    await ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
+    await ctx.tMaker.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
       organizationId: org,
       endpointId: fixture.endpointId,
       url: "https://example.org/bounds-v2",
@@ -182,7 +182,7 @@ describe("webhook endpoint cleanup bounds", () => {
       return id;
     });
     const update = (patch: { active?: boolean; events?: string[] }) =>
-      ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
+      ctx.tMaker.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
         organizationId: org,
         endpointId,
         ...patch,

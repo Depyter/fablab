@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import {
+  enqueueWebhookDeliveriesForEvent,
   setWebhookDeliveryFetchForTests,
   setWebhookDeliveryTimeoutForTests,
-} from "../convex/webhooks/service/delivery";
-import { enqueueWebhookDeliveriesForEvent } from "../convex/webhooks/service/endpoints";
-import { webhookWorkpool } from "../convex/webhooks/service/webhookWorkpool";
+  webhookWorkpool,
+} from "../convex/webhooks/helpers";
 import { createOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -24,7 +24,7 @@ async function setupEnqueuedDelivery(orgName: string) {
   const ctx = await setupUsers();
   const org = await createOrg(ctx, orgName);
   const { endpointId } = await ctx.tMaker.mutation(
-    api.webhooks.endpoints.createWebhookEndpoint,
+    api.webhooks.mutations.createWebhookEndpoint,
     {
       organizationId: org,
       url: URL,

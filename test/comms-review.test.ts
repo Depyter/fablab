@@ -5,7 +5,7 @@ import {
   idempotencyKey,
   retryBackoffSeconds,
 } from "../convex/lib/notifications";
-import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
+import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/helpers";
 import {
   addMember,
   auditActions,
@@ -122,7 +122,7 @@ const mkHook = async (
   secret: string,
 ) =>
   (
-    await ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+    await ctx.tMaker.mutation(api.webhooks.mutations.createWebhookEndpoint, {
       organizationId: org,
       url,
       events: ["*"],
@@ -811,7 +811,7 @@ describe("comms-review webhook delivery/lifecycle/clock", () => {
         nextAttemptAt: now,
       }),
     }));
-    await ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
+    await ctx.tMaker.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
       organizationId: org,
       endpointId: epId,
       url: "https://example.org/new?token=othersecret",

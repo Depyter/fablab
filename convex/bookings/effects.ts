@@ -20,7 +20,7 @@ import {
   enqueueNotification,
   scheduleReminders,
 } from "../notify/service";
-import { enqueueWebhookDeliveriesForEvent } from "../webhooks/service";
+import { enqueueWebhookDeliveriesForEvent } from "../webhooks/helpers";
 import {
   getBookingById,
   getPaymentById,

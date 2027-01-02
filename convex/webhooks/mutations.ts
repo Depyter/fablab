@@ -1,10 +1,8 @@
-// Webhook endpoint registry endpoints (thin wrappers over service). Secrets
-// are returned once on create/rotate and never listed or audited.
+import { vOnCompleteArgs } from "@convex-dev/workpool";
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import {
   authzMutation,
-  authzQuery,
   requireOrganization,
   requirePolicy,
 } from "../lib/authz";
@@ -12,11 +10,28 @@ import {
   createWebhookEndpointForOrg,
   deleteWebhookEndpointDeliveriesBatch as deleteWebhookEndpointDeliveriesBatchService,
   deleteWebhookEndpointForOrg,
-  listWebhookDeliveriesForOrg,
-  listWebhookEndpointsForOrg,
+  onWebhookDeliveryComplete as onWebhookDeliveryCompleteService,
+  recordWebhookDeliveryAttemptFailure as recordWebhookDeliveryAttemptFailureService,
   rotateWebhookSecretForOrg,
   updateWebhookEndpointForOrg,
-} from "./service/endpoints";
+  webhookDeliveryContextValidator,
+} from "./helpers";
+
+export const recordWebhookDeliveryAttemptFailure = internalMutation({
+  args: {
+    deliveryId: v.id("webhookDeliveries"),
+    error: v.string(),
+    statusCode: v.optional(v.number()),
+  },
+  handler: async (ctx, args) =>
+    await recordWebhookDeliveryAttemptFailureService(ctx, args),
+});
+
+export const onWebhookDeliveryComplete = internalMutation({
+  args: vOnCompleteArgs(webhookDeliveryContextValidator),
+  handler: async (ctx, args) =>
+    await onWebhookDeliveryCompleteService(ctx, args),
+});
 
 export const createWebhookEndpoint = authzMutation({
   rateLimit: "webhookEndpointWrite",
@@ -33,17 +48,6 @@ export const createWebhookEndpoint = authzMutation({
       organizationId: org._id,
       actorProfileId: ctx.actor.profile._id,
       ...args,
-    });
-  },
-});
-
-export const listWebhookEndpoints = authzQuery({
-  args: {},
-  handler: async (ctx) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "webhooks.manage");
-    return await listWebhookEndpointsForOrg(ctx, {
-      organizationId: org._id,
     });
   },
 });
@@ -104,20 +108,4 @@ export const deleteWebhookEndpointDeliveriesBatch = internalMutation({
   },
   handler: async (ctx, args) =>
     await deleteWebhookEndpointDeliveriesBatchService(ctx, args),
-});
-
-export const listWebhookDeliveries = authzQuery({
-  args: {
-    endpointId: v.optional(v.id("webhookEndpoints")),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => {
-    const org = requireOrganization(ctx.actor);
-    requirePolicy(ctx.actor, "webhooks.manage");
-    return await listWebhookDeliveriesForOrg(ctx, {
-      organizationId: org._id,
-      endpointId: args.endpointId,
-      limit: args.limit,
-    });
-  },
 });

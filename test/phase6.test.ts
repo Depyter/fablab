@@ -5,11 +5,9 @@ import { enqueueNotification } from "../convex/notify/service";
 import {
   setWebhookDeliveryFetchForTests,
   setWebhookDeliveryTimeoutForTests,
-} from "../convex/webhooks/service/delivery";
-import {
   signWebhookPayload,
   verifyWebhookSignature,
-} from "../convex/webhooks/service/signing";
+} from "../convex/webhooks/helpers";
 import { wallPartsAt } from "../shared/zonedTime";
 import {
   addMember,
@@ -143,7 +141,7 @@ const mkHook = (
   secret: string,
   events: string[] = ["*"],
 ) =>
-  a.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+  a.mutation(api.webhooks.mutations.createWebhookEndpoint, {
     organizationId: org,
     url,
     events,
@@ -161,7 +159,7 @@ const updHook = (
     events?: string[];
   },
 ) =>
-  a.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
+  a.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
     organizationId: org,
     endpointId,
     ...patch,
@@ -172,13 +170,13 @@ const delHook = (
   org: OrgId,
   endpointId: Id<"webhookEndpoints">,
 ) =>
-  a.mutation(api.webhooks.endpoints.deleteWebhookEndpoint, {
+  a.mutation(api.webhooks.mutations.deleteWebhookEndpoint, {
     organizationId: org,
     endpointId,
   });
 
 const listHooks = (a: TestActor, org: OrgId) =>
-  a.query(api.webhooks.endpoints.listWebhookEndpoints, { organizationId: org });
+  a.query(api.webhooks.queries.listWebhookEndpoints, { organizationId: org });
 
 const mkDelivery = (
   c: MutCtx,
@@ -848,7 +846,7 @@ describe("Phase 6 webhooks", () => {
     const secret = "phase6-webhook-secret-0123456789";
 
     const created = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       {
         organizationId: org,
         url: " https://Webhook.Example.COM/hook?b=2&a=1 ",
@@ -873,7 +871,7 @@ describe("Phase 6 webhooks", () => {
     expect(typeof listed[0]?.createdAt).toBe("number");
 
     const generated = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.createWebhookEndpoint,
+      api.webhooks.mutations.createWebhookEndpoint,
       { organizationId: org, url: "https://example.org/hook?token=secret123" },
     );
     const id2 = generated.endpointId;
@@ -905,7 +903,7 @@ describe("Phase 6 webhooks", () => {
       events?: string[];
       secret?: string;
     }) =>
-      ctx.tMaker.mutation(api.webhooks.endpoints.createWebhookEndpoint, {
+      ctx.tMaker.mutation(api.webhooks.mutations.createWebhookEndpoint, {
         organizationId: org,
         ...args,
       });
@@ -985,7 +983,7 @@ describe("Phase 6 webhooks", () => {
     );
 
     const rotated = await ctx.tMaker.mutation(
-      api.webhooks.endpoints.rotateWebhookSecret,
+      api.webhooks.mutations.rotateWebhookSecret,
       { organizationId: org, endpointId: id1 },
     );
     expect(rotated.endpointId).toBe(id1);
@@ -1127,7 +1125,7 @@ describe("Phase 6 webhooks", () => {
       a: TestActor,
       extra?: { endpointId?: Id<"webhookEndpoints">; limit?: number },
     ) =>
-      a.query(api.webhooks.endpoints.listWebhookDeliveries, {
+      a.query(api.webhooks.queries.listWebhookDeliveries, {
         organizationId: org,
         ...extra,
       });
@@ -1295,12 +1293,12 @@ describe("Phase 6 authz wrappers and guards", () => {
       () => a.query(api.reporting.queries.getOrgAnalyticsSummary, o),
       () => a.query(api.reporting.queries.exportBookingsCsv, o),
       () => a.query(api.reporting.queries.exportPaymentsCsv, o),
-      () => a.mutation(api.webhooks.endpoints.createWebhookEndpoint, hookArg),
-      () => a.query(api.webhooks.endpoints.listWebhookEndpoints, o),
-      () => a.mutation(api.webhooks.endpoints.updateWebhookEndpoint, updArg),
-      () => a.mutation(api.webhooks.endpoints.rotateWebhookSecret, epArg),
-      () => a.mutation(api.webhooks.endpoints.deleteWebhookEndpoint, epArg),
-      () => a.query(api.webhooks.endpoints.listWebhookDeliveries, o),
+      () => a.mutation(api.webhooks.mutations.createWebhookEndpoint, hookArg),
+      () => a.query(api.webhooks.queries.listWebhookEndpoints, o),
+      () => a.mutation(api.webhooks.mutations.updateWebhookEndpoint, updArg),
+      () => a.mutation(api.webhooks.mutations.rotateWebhookSecret, epArg),
+      () => a.mutation(api.webhooks.mutations.deleteWebhookEndpoint, epArg),
+      () => a.query(api.webhooks.queries.listWebhookDeliveries, o),
     ];
     const memberCalls = (a: Actor) => [
       () => a.query(api.notify.preferences.getMyNotificationPreferences, o),
@@ -1365,8 +1363,8 @@ describe("Phase 6 authz wrappers and guards", () => {
           "staffer-secret-0123456789abcdefghijklm",
         ),
       () => updHook(staff.t, org, ep.endpointId, { active: false }),
-      () => staff.t.mutation(api.webhooks.endpoints.rotateWebhookSecret, epArg),
-      () => staff.t.query(api.webhooks.endpoints.listWebhookDeliveries, o),
+      () => staff.t.mutation(api.webhooks.mutations.rotateWebhookSecret, epArg),
+      () => staff.t.query(api.webhooks.queries.listWebhookDeliveries, o),
       () => delHook(staff.t, org, ep.endpointId),
     ]) {
       await throws(c(), /insufficient-role/);
@@ -1375,7 +1373,7 @@ describe("Phase 6 authz wrappers and guards", () => {
       ep.endpointId,
     ]);
     const adminRotated = await admin.t.mutation(
-      api.webhooks.endpoints.rotateWebhookSecret,
+      api.webhooks.mutations.rotateWebhookSecret,
       epArg,
     );
     expect(adminRotated.secret.length).toBeGreaterThanOrEqual(32);

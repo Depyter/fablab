@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { setWebhookDeliveryFetchForTests } from "../convex/webhooks/service/delivery";
-import { enqueueWebhookDeliveriesForEvent } from "../convex/webhooks/service/endpoints";
-import { verifyWebhookSignature } from "../convex/webhooks/service/signing";
+import {
+  enqueueWebhookDeliveriesForEvent,
+  setWebhookDeliveryFetchForTests,
+  verifyWebhookSignature,
+} from "../convex/webhooks/helpers";
 import { WEBHOOK_SIGNATURE_HEADER } from "../shared/webhook";
 import { addMember, auditActions, insertOrg } from "./fixtures";
 import { flushScheduledFunctions, setupUsers } from "./helper";
@@ -54,7 +56,7 @@ async function setupRev(
   const org = await insertOrg(ctx, name);
   await addMember(ctx, org, ctx.makerId, "owner");
   const { endpointId: ep } = await ctx.tMaker.mutation(
-    api.webhooks.endpoints.createWebhookEndpoint,
+    api.webhooks.mutations.createWebhookEndpoint,
     {
       organizationId: org,
       url: URL_V1,
@@ -80,7 +82,7 @@ const updateEndpoint = (
   ep: Id<"webhookEndpoints">,
   patch: { url?: string; active?: boolean },
 ) =>
-  ctx.tMaker.mutation(api.webhooks.endpoints.updateWebhookEndpoint, {
+  ctx.tMaker.mutation(api.webhooks.mutations.updateWebhookEndpoint, {
     organizationId: org,
     endpointId: ep,
     ...patch,

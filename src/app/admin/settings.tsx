@@ -41,7 +41,7 @@ export const Route = createFileRoute("/admin/settings")({
       requests.push(
         prefetchStatic(
           context,
-          api.webhooks.endpoints.listWebhookEndpoints,
+          api.webhooks.queries.listWebhookEndpoints,
           {},
         ).catch(() => null),
       );

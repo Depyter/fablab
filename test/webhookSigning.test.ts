@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   signWebhookPayload,
   verifyWebhookSignature,
-} from "../convex/webhooks/service/signing";
+} from "../convex/webhooks/helpers";
 
 describe("webhook signing", () => {
   it("signs and verifies payloads with Web Crypto HMAC-SHA-256", async () => {
