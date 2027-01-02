@@ -26,9 +26,7 @@ export function AnnouncementsSection() {
   const organizationQuery = useQuery(
     convexQuery(api.identity.queries.getOrganization, {}),
   );
-  const sendAnnouncement = useMutation(
-    api.notify.announcements.sendAnnouncement,
-  );
+  const sendAnnouncement = useMutation(api.notify.mutations.sendAnnouncement);
   const [occurrenceId, setOccurrenceId] = useState("");
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");

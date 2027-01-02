@@ -88,7 +88,7 @@ const sendEv = (
   type: string,
   extra?: Record<string, unknown>,
 ) =>
-  ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+  ctx.t.mutation(internal.notify.mutations.handleEmailEvent, {
     id: id as EmailId,
     event: makeEvent(type, extra),
   });
@@ -528,10 +528,13 @@ describe("Phase 7 Resend delivery-event webhook", () => {
 
     await resetPending(ctx, notifId);
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: notifId,
-        now: Date.now(),
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: notifId,
+          now: Date.now(),
+        },
+      ),
     ).toEqual({ status: "sent" });
     const sent = await getNotif(ctx, notifId);
     const msgId = sent?.providerMessageId;
@@ -616,10 +619,13 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     await resetPending(ctx, notifId);
     const now = Date.now();
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: notifId,
-        now,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: notifId,
+          now,
+        },
+      ),
     ).toEqual({ status: "sent" });
     const secondId = await insertNotification(ctx, {
       organizationId: orgId,
@@ -638,10 +644,13 @@ describe("Phase 7 Resend delivery-event webhook", () => {
       attempts: 0,
     });
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: secondId,
-        now: now + 1,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: secondId,
+          now: now + 1,
+        },
+      ),
     ).toEqual({ status: "sent" });
 
     const providerIds = (

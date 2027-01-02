@@ -981,13 +981,16 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     );
     await patchDoc(ctx, "organizations", org, { status: "archived" });
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: notifId,
-        now,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: notifId,
+          now,
+        },
+      ),
     ).toEqual({ status: "cancelled" });
     expect(
-      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+      await ctx.t.mutation(internal.notify.mutations.fireReminder, {
         reminderId: remId,
         now,
       }),
@@ -1026,7 +1029,7 @@ describe("comms-review notifications/reminders/webhooks suppression and drain", 
     const now = Date.now() + 10_000_000;
     const ref = now + 3_600_000;
     const dispatch = (reminderId: Id<"reminders">, ts: number) =>
-      ctx.t.mutation(internal.notify.reminders.fireReminder, {
+      ctx.t.mutation(internal.notify.mutations.fireReminder, {
         reminderId,
         now: ts,
       });
@@ -1273,7 +1276,7 @@ describe("comms-review email event status rank", () => {
       ["email.bounced", 1, "bounced"],
     ] as const) {
       expect(
-        await ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+        await ctx.t.mutation(internal.notify.mutations.handleEmailEvent, {
           id: providerMessageId as never,
           event: makeEvent(type) as never,
         }),

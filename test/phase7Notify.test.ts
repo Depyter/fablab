@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
-import { enqueueNotification } from "../convex/notify/service";
+import { enqueueNotification } from "../convex/notify/helpers";
 import {
   buildNotificationEmailHtml,
   DEFAULT_NOTIFICATION_TEMPLATES,
@@ -65,7 +65,7 @@ const upsertTpl = (
     bodyTemplate: string;
   }> = {},
 ) =>
-  actor.mutation(api.notify.templates.upsertNotificationTemplate, {
+  actor.mutation(api.notify.mutations.upsertNotificationTemplate, {
     organizationId,
     key: "booking.rescheduled",
     channel: "email",
@@ -168,7 +168,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     const harleyId = await profileIdBySubject(ctx.t, "1");
 
     const setQuiet = (quietHoursEnabled: boolean) =>
-      ctx.tMaker.mutation(api.notify.settings.upsertNotificationSettings, {
+      ctx.tMaker.mutation(api.notify.mutations.upsertNotificationSettings, {
         organizationId,
         quietHoursEnabled,
         quietHoursStartMinute: 22 * 60,
@@ -209,10 +209,13 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       scheduledFunctionId: expect.anything(),
     });
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: queued.notificationId,
-        now: expectedFireAt,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: queued.notificationId,
+          now: expectedFireAt,
+        },
+      ),
     ).toEqual({ status: "sent" });
     const sentQueued = await getNotif(ctx, queued.notificationId);
     expect(sentQueued).toMatchObject({ status: "sent", attempts: 1 });
@@ -220,7 +223,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
 
     await setQuiet(false);
     await ctx.tHarley.mutation(
-      api.notify.preferences.setMyNotificationPreferences,
+      api.notify.mutations.setMyNotificationPreferences,
       { organizationId, remindersOptOut: true, announcementsOptOut: true },
     );
     const optOutAt = expectedFireAt + 1000;
@@ -330,7 +333,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
       bodyTemplate: "From {{startsAt}} to {{endsAt}}",
     });
     const list = await ctx.tMaker.query(
-      api.notify.templates.listNotificationTemplates,
+      api.notify.queries.listNotificationTemplates,
       { organizationId },
     );
     expect(list).toHaveLength(1);
@@ -401,7 +404,7 @@ describe("Phase 7.2 notify resend + template gaps", () => {
     }
 
     await ctx.tMaker.mutation(
-      api.notify.templates.archiveNotificationTemplate,
+      api.notify.mutations.archiveNotificationTemplate,
       { organizationId, templateId },
     );
     const archived: Doc<"notificationTemplates"> | null = await ctx.t.run((c) =>

@@ -2,14 +2,14 @@ import { ConvexError } from "convex/values";
 import { describe, expect, test } from "vitest";
 import type { Doc, Id } from "../convex/_generated/dataModel";
 import { assertBoundedRows } from "../convex/lib/boundedRows";
-import * as notifyService from "../convex/notify/service";
+import * as notifyService from "../convex/notify/helpers";
 import {
   cancelPendingNotificationsForAggregate,
   cancelScheduledRemindersForAggregate,
   getNotificationStatusCountsForOrg,
   listNotificationFailureProjectionForOrg,
-} from "../convex/notify/service";
-import { processEmailEvent } from "../convex/notify/service/emailEvents";
+  processEmailEvent,
+} from "../convex/notify/helpers";
 import { insertNotification, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

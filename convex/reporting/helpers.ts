@@ -21,7 +21,7 @@ import {
   compareByCreationAsc,
   sliceLookaheadPage,
 } from "../lib/invariants";
-import { getNotificationStatusCountsForOrg } from "../notify/service";
+import { getNotificationStatusCountsForOrg } from "../notify/helpers";
 
 type ReadCtx = Pick<QueryCtx, "db">;
 

@@ -17,12 +17,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { SettingsQueryCard, useCanManageSettings } from "./settings-card";
 
-const notifyApi = api.notify;
+const notifyQueries = api.notify.queries;
+const notifyMutations = api.notify.mutations;
 type NotificationSettingsData = FunctionReturnType<
-  typeof notifyApi.settings.getNotificationSettings
+  typeof notifyQueries.getNotificationSettings
 >;
 type NotificationPreferencesData = FunctionReturnType<
-  typeof notifyApi.preferences.getMyNotificationPreferences
+  typeof notifyQueries.getMyNotificationPreferences
 >;
 type CheckboxFieldProps = {
   id: string;
@@ -89,7 +90,7 @@ function NotificationSettingsFields({
   canManage: boolean;
 }) {
   const upsertSettings = useMutation(
-    notifyApi.settings.upsertNotificationSettings,
+    notifyMutations.upsertNotificationSettings,
   );
   const { pending, run } = useAdminAction();
   const [enabled, setEnabled] = useState(settings.quietHoursEnabled);
@@ -197,7 +198,7 @@ function NotificationSettingsFields({
 }
 export function NotificationSettingsForm() {
   const query = useQuery(
-    convexQuery(notifyApi.settings.getNotificationSettings, {}),
+    convexQuery(notifyQueries.getNotificationSettings, {}),
   );
   const canManage = useCanManageSettings();
   return (
@@ -222,9 +223,7 @@ function MyNotificationPreferencesFields({
 }: {
   preferences: NotificationPreferencesData;
 }) {
-  const setPrefs = useMutation(
-    notifyApi.preferences.setMyNotificationPreferences,
-  );
+  const setPrefs = useMutation(notifyMutations.setMyNotificationPreferences);
   const { pending, run } = useAdminAction();
   const [remindersOptOut, setRemindersOptOut] = useState(
     preferences.remindersOptOut,
@@ -272,7 +271,7 @@ function MyNotificationPreferencesFields({
 }
 export function MyNotificationPreferences() {
   const query = useQuery(
-    convexQuery(notifyApi.preferences.getMyNotificationPreferences, {}),
+    convexQuery(notifyQueries.getMyNotificationPreferences, {}),
   );
   return (
     <SettingsQueryCard

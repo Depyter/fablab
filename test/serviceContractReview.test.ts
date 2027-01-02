@@ -15,7 +15,7 @@ import {
   isOrganizationActive,
   listOrgMemberProfileIds,
 } from "../convex/identity/helpers";
-import { resolveTemplate } from "../convex/notify/service/templates";
+import { resolveTemplate } from "../convex/notify/helpers";
 import { DEFAULT_NOTIFICATION_TEMPLATES } from "../convex/notify/templateData";
 import {
   addMember,

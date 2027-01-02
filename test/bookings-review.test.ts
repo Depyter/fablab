@@ -258,7 +258,7 @@ function env(
         ...patch,
       }),
     setReminders: () =>
-      m.mutation(api.notify.settings.upsertNotificationSettings, {
+      m.mutation(api.notify.mutations.upsertNotificationSettings, {
         organizationId: orgId,
         quietHoursEnabled: false,
         quietHoursStartMinute: 22 * 60,

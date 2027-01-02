@@ -172,7 +172,7 @@ describe("per-endpoint rate limit buckets", () => {
     );
 
     for (let i = 0; i < 20; i++) {
-      await ctx.tMaker.mutation(api.notify.announcements.sendAnnouncement, {
+      await ctx.tMaker.mutation(api.notify.mutations.sendAnnouncement, {
         organizationId,
         occurrenceId,
         title: `Burst ${i}`,
@@ -180,7 +180,7 @@ describe("per-endpoint rate limit buckets", () => {
       });
     }
     await expect(
-      ctx.tMaker.mutation(api.notify.announcements.sendAnnouncement, {
+      ctx.tMaker.mutation(api.notify.mutations.sendAnnouncement, {
         organizationId,
         occurrenceId,
         title: "Overflow",

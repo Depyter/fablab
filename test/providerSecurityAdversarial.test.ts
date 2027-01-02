@@ -3,7 +3,7 @@ import { ConvexError } from "convex/values";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sanitizeProviderErrorMessage } from "../convex/lib/providers/errors";
 import { moderateInputs } from "../convex/lib/providers/openai";
-import { processEmailEvent } from "../convex/notify/service/emailEvents";
+import { processEmailEvent } from "../convex/notify/helpers";
 import { validateWebhookUrl } from "../shared/webhook";
 import { captureError } from "./fixtures";
 

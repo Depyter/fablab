@@ -15,7 +15,7 @@ import {
   scheduleReminders,
   sendAnnouncementForOrg,
   sendScheduledNotification,
-} from "../convex/notify/service";
+} from "../convex/notify/helpers";
 import {
   applyQuietHoursZoned,
   wallPartsAt,
@@ -299,7 +299,7 @@ describe("notify tenant adversarial fixes", () => {
       type: string,
       extra?: Record<string, unknown>,
     ) =>
-      ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+      ctx.t.mutation(internal.notify.mutations.handleEmailEvent, {
         id: id as EmailId,
         event: mkEvent(type, extra),
       });

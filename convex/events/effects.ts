@@ -19,7 +19,7 @@ import {
   cancelRemindersForAggregate,
   enqueueNotification,
   scheduleReminders,
-} from "../notify/service";
+} from "../notify/helpers";
 import { enqueueWebhookDeliveriesForEvent } from "../webhooks/helpers";
 import {
   getEventTypeById,

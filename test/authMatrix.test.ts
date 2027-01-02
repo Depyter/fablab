@@ -1024,10 +1024,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectNull,
   },
   {
-    ref: "api.notify.announcements.sendAnnouncement",
+    ref: "api.notify.mutations.sendAnnouncement",
     access: "staff",
     call: (a, fx) =>
-      a.mutation(api.notify.announcements.sendAnnouncement, {
+      a.mutation(api.notify.mutations.sendAnnouncement, {
         ...orgArg(fx),
         occurrenceId: fx.occurrenceId,
         title: `Auth Matrix Announcement ${fx.nextUnique("announcement")}`,
@@ -1040,10 +1040,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.notify.preferences.getMyNotificationPreferences",
+    ref: "api.notify.queries.getMyNotificationPreferences",
     access: "member",
     call: (a, fx) =>
-      a.query(api.notify.preferences.getMyNotificationPreferences, orgArg(fx)),
+      a.query(api.notify.queries.getMyNotificationPreferences, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toEqual({
         remindersOptOut: false,
@@ -1051,11 +1051,11 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.notify.preferences.setMyNotificationPreferences",
+    ref: "api.notify.mutations.setMyNotificationPreferences",
     access: "member",
     expiredBanAllowed: true,
     call: (a, fx) =>
-      a.mutation(api.notify.preferences.setMyNotificationPreferences, {
+      a.mutation(api.notify.mutations.setMyNotificationPreferences, {
         ...orgArg(fx),
         remindersOptOut: true,
         announcementsOptOut: false,
@@ -1064,10 +1064,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       expect(r).toEqual({ remindersOptOut: true, announcementsOptOut: false }),
   },
   {
-    ref: "api.notify.settings.getNotificationSettings",
+    ref: "api.notify.queries.getNotificationSettings",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.notify.settings.getNotificationSettings, orgArg(fx)),
+      a.query(api.notify.queries.getNotificationSettings, orgArg(fx)),
     assertAllowed: (r) =>
       expect(r).toMatchObject({
         quietHoursEnabled: expect.any(Boolean),
@@ -1075,10 +1075,10 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.notify.settings.upsertNotificationSettings",
+    ref: "api.notify.mutations.upsertNotificationSettings",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.notify.settings.upsertNotificationSettings, {
+      a.mutation(api.notify.mutations.upsertNotificationSettings, {
         ...orgArg(fx),
         quietHoursEnabled: false,
         quietHoursStartMinute: 1320,
@@ -1092,17 +1092,17 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.notify.templates.listNotificationTemplates",
+    ref: "api.notify.queries.listNotificationTemplates",
     access: "staff",
     call: (a, fx) =>
-      a.query(api.notify.templates.listNotificationTemplates, orgArg(fx)),
+      a.query(api.notify.queries.listNotificationTemplates, orgArg(fx)),
     assertAllowed: expectArr,
   },
   {
-    ref: "api.notify.templates.upsertNotificationTemplate",
+    ref: "api.notify.mutations.upsertNotificationTemplate",
     access: "admin",
     call: (a, fx) =>
-      a.mutation(api.notify.templates.upsertNotificationTemplate, {
+      a.mutation(api.notify.mutations.upsertNotificationTemplate, {
         ...orgArg(fx),
         key: "booking.created",
         channel: "email",

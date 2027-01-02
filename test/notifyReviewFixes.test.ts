@@ -6,7 +6,7 @@ import {
   enqueueNotification,
   listNotificationFailureProjectionForOrg,
   processEmailEvent,
-} from "../convex/notify/service";
+} from "../convex/notify/helpers";
 import {
   addMember,
   createExtraUser,
@@ -205,7 +205,7 @@ describe("Notify review fixes", () => {
     });
 
     const sendEvt = (id: EmailId, event: EmailEvent) =>
-      ctx.t.mutation(internal.notify.emailEvents.handleEmailEvent, {
+      ctx.t.mutation(internal.notify.mutations.handleEmailEvent, {
         id,
         event,
       });
@@ -283,7 +283,7 @@ describe("Notify review fixes", () => {
     });
 
     const result = await ctx.t.mutation(
-      internal.notify.reminders.fireReminder,
+      internal.notify.mutations.fireReminder,
       { reminderId, now },
     );
     expect(result).toMatchObject({

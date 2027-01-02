@@ -412,7 +412,7 @@ describe("events review regressions", () => {
     ).length;
     for (const reminder of remindersAfter) {
       expect(
-        await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+        await ctx.t.mutation(internal.notify.mutations.fireReminder, {
           reminderId: reminder._id,
           now: start - 30 * 60_000,
         }),

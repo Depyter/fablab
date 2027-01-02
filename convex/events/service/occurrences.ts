@@ -31,7 +31,7 @@ import { isModerationVisible } from "../../lib/moderationState";
 import {
   cancelNotificationsForAggregate,
   cancelRemindersForAggregate,
-} from "../../notify/service";
+} from "../../notify/helpers";
 import { loadEventType } from "./eventTypes";
 import {
   countSeatHolding,

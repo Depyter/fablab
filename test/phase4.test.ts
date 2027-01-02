@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id, TableNames } from "../convex/_generated/dataModel";
 import type { MutationCtx } from "../convex/_generated/server";
-import { enqueueNotification } from "../convex/notify/service";
+import { enqueueNotification } from "../convex/notify/helpers";
 import {
   DEFAULT_NOTIFICATION_TEMPLATES,
   renderTemplate,
@@ -191,7 +191,7 @@ const saveSet = (
   orgId: Id<"organizations">,
   args: { quietHoursEnabled: boolean; reminderOffsetsMinutes: number[] },
 ) =>
-  actor.mutation(api.notify.settings.upsertNotificationSettings, {
+  actor.mutation(api.notify.mutations.upsertNotificationSettings, {
     organizationId: orgId,
     quietHoursStartMinute: 22 * 60,
     quietHoursEndMinute: 7 * 60,
@@ -276,7 +276,7 @@ const outbox = async (ctx: TestSetup, _now?: number) => {
 };
 
 const fire = (ctx: TestSetup, reminderId: Id<"reminders">, now: number) =>
-  ctx.t.mutation(internal.notify.reminders.fireReminder, { reminderId, now });
+  ctx.t.mutation(internal.notify.mutations.fireReminder, { reminderId, now });
 
 const rows = (
   ctx: TestSetup,
@@ -551,7 +551,7 @@ describe("Phase 4 comms + notify", () => {
     const harleyId = await profileIdBySubject(ctx.t, "1");
 
     expect(
-      await ctx.tMaker.query(api.notify.settings.getNotificationSettings, {
+      await ctx.tMaker.query(api.notify.queries.getNotificationSettings, {
         organizationId: orgId,
       }),
     ).toMatchObject({
@@ -566,7 +566,7 @@ describe("Phase 4 comms + notify", () => {
       /Forbidden/,
     );
     await fail(
-      ctx.tHarley.query(api.notify.templates.listNotificationTemplates, {
+      ctx.tHarley.query(api.notify.queries.listNotificationTemplates, {
         organizationId: orgId,
       }),
       /Forbidden/,
@@ -578,7 +578,7 @@ describe("Phase 4 comms + notify", () => {
     });
     expect(saved.reminderOffsetsMinutes).toEqual([30, 120]);
 
-    await ctx.tMaker.mutation(api.notify.templates.upsertNotificationTemplate, {
+    await ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
       organizationId: orgId,
       key: "booking.created",
       channel: "email",
@@ -586,7 +586,7 @@ describe("Phase 4 comms + notify", () => {
       bodyTemplate: "Hi {{participantName}}, your booking is in.",
     });
     const templates = await ctx.tMaker.query(
-      api.notify.templates.listNotificationTemplates,
+      api.notify.queries.listNotificationTemplates,
       { organizationId: orgId },
     );
     expect(templates).toHaveLength(1);
@@ -635,10 +635,13 @@ describe("Phase 4 comms + notify", () => {
       minute: 0,
     });
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: enqueued.notificationId,
-        now: expectedFireAt,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqueued.notificationId,
+          now: expectedFireAt,
+        },
+      ),
     ).toEqual({ status: "sent" });
     const sentQuiet = await doc(ctx, "notifications", enqueued.notificationId);
     expect(sentQuiet).toMatchObject({
@@ -911,7 +914,7 @@ describe("Phase 4 comms + notify", () => {
       ],
     ] as const) {
       await fail(
-        ctx.tMaker.mutation(api.notify.templates.upsertNotificationTemplate, {
+        ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
           organizationId: orgId,
           channel: "email",
           ...args,
@@ -1065,10 +1068,13 @@ describe("Phase 4 comms + notify", () => {
       nextAttemptAt: quietAt,
     });
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: enqId,
-        now: quietAt,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqId,
+          now: quietAt,
+        },
+      ),
     ).toEqual({ status: "deferred" });
     const deferredRow = await doc(ctx, "notifications", enqId);
     expect(deferredRow).toMatchObject({
@@ -1078,10 +1084,13 @@ describe("Phase 4 comms + notify", () => {
     });
     expect(deferredRow?.scheduledFunctionId).toBeTruthy();
     expect(
-      await ctx.t.mutation(internal.notify.queue.sendScheduledNotification, {
-        notificationId: enqId,
-        now: quietEnd,
-      }),
+      await ctx.t.mutation(
+        internal.notify.mutations.sendScheduledNotification,
+        {
+          notificationId: enqId,
+          now: quietEnd,
+        },
+      ),
     ).toEqual({ status: "sent" });
 
     const { profileId: blankProfileId } = await authProfile(

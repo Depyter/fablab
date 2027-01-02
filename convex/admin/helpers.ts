@@ -18,7 +18,7 @@ import {
 import { getStaffInboxFilesAttentionProjection } from "../filesGateway/helpers";
 import { getProfileDisplayName } from "../identity/helpers";
 import { compareStrings, sliceLookaheadPage } from "../lib/invariants";
-import { listNotificationFailureProjectionForOrg } from "../notify/service";
+import { listNotificationFailureProjectionForOrg } from "../notify/helpers";
 import { getWebhookDeliveryFailureProjection } from "../webhooks/helpers";
 
 type ReadCtx = Pick<QueryCtx, "db">;

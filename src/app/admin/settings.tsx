@@ -16,17 +16,17 @@ export const Route = createFileRoute("/admin/settings")({
       ),
       prefetchStatic(
         context,
-        api.notify.settings.getNotificationSettings,
+        api.notify.queries.getNotificationSettings,
         {},
       ).catch(() => null),
       prefetchStatic(
         context,
-        api.notify.templates.listNotificationTemplates,
+        api.notify.queries.listNotificationTemplates,
         {},
       ).catch(() => null),
       prefetchStatic(
         context,
-        api.notify.preferences.getMyNotificationPreferences,
+        api.notify.queries.getMyNotificationPreferences,
         {},
       ).catch(() => null),
       prefetchStatic(context, api.events.occurrences.listUpcomingOccurrences, {

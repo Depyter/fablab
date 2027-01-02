@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../convex/_generated/dataModel";
-import { enqueueNotification } from "../convex/notify/service";
+import { enqueueNotification } from "../convex/notify/helpers";
 import {
   setWebhookDeliveryFetchForTests,
   setWebhookDeliveryTimeoutForTests,
@@ -287,7 +287,7 @@ describe("Phase 6 announcements + notification preferences", () => {
       registrationId: sofiaReg.registrationId,
     });
     expect((await regOcc(ctx.tMaker, org, occId)).status).toBe("waitlisted");
-    await dana.t.mutation(api.notify.preferences.setMyNotificationPreferences, {
+    await dana.t.mutation(api.notify.mutations.setMyNotificationPreferences, {
       organizationId: org,
       remindersOptOut: false,
       announcementsOptOut: true,
@@ -308,7 +308,7 @@ describe("Phase 6 announcements + notification preferences", () => {
       t: string,
       m: string,
     ) =>
-      a.mutation(api.notify.announcements.sendAnnouncement, {
+      a.mutation(api.notify.mutations.sendAnnouncement, {
         organizationId: org,
         occurrenceId: oId,
         title: t,
@@ -408,7 +408,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     );
 
     const upsertTpl = (subjectTemplate: string) =>
-      ctx.tMaker.mutation(api.notify.templates.upsertNotificationTemplate, {
+      ctx.tMaker.mutation(api.notify.mutations.upsertNotificationTemplate, {
         organizationId: org,
         key: "announcement.generic",
         channel: "email",
@@ -418,7 +418,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     await throws(upsertTpl("{{title}} {{unknown}}"), /unknown placeholder/);
     await upsertTpl("News: {{title}}");
     const tpls = await ctx.tMaker.query(
-      api.notify.templates.listNotificationTemplates,
+      api.notify.queries.listNotificationTemplates,
       { organizationId: org },
     );
     expect(
@@ -437,7 +437,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     await addMember(ctx, orgB, harleyId);
 
     const getPrefs = (a: TestActor, org: OrgId) =>
-      a.query(api.notify.preferences.getMyNotificationPreferences, {
+      a.query(api.notify.queries.getMyNotificationPreferences, {
         organizationId: org,
       });
     const setPrefs = (
@@ -445,7 +445,7 @@ describe("Phase 6 announcements + notification preferences", () => {
       remindersOptOut: boolean,
       announcementsOptOut: boolean,
     ) =>
-      a.mutation(api.notify.preferences.setMyNotificationPreferences, {
+      a.mutation(api.notify.mutations.setMyNotificationPreferences, {
         organizationId: orgA,
         remindersOptOut,
         announcementsOptOut,
@@ -508,7 +508,7 @@ describe("Phase 6 announcements + notification preferences", () => {
     );
     await addMember(ctx, org, dana.id);
     await ctx.tHarley.mutation(
-      api.notify.preferences.setMyNotificationPreferences,
+      api.notify.mutations.setMyNotificationPreferences,
       { organizationId: org, remindersOptOut: true, announcementsOptOut: true },
     );
 
@@ -624,13 +624,13 @@ describe("Phase 6 announcements + notification preferences", () => {
       };
     });
     expect(
-      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+      await ctx.t.mutation(internal.notify.mutations.fireReminder, {
         reminderId: reminderIds.harley,
         now: now2,
       }),
     ).toEqual({ status: "cancelled" });
     expect(
-      await ctx.t.mutation(internal.notify.reminders.fireReminder, {
+      await ctx.t.mutation(internal.notify.mutations.fireReminder, {
         reminderId: reminderIds.dana,
         now: now2,
       }),
@@ -1289,7 +1289,7 @@ describe("Phase 6 authz wrappers and guards", () => {
     const updArg = { ...epArg, active: false };
     const prefArg = { ...o, remindersOptOut: true, announcementsOptOut: false };
     const staffCalls = (a: Actor) => [
-      () => a.mutation(api.notify.announcements.sendAnnouncement, annArg),
+      () => a.mutation(api.notify.mutations.sendAnnouncement, annArg),
       () => a.query(api.reporting.queries.getOrgAnalyticsSummary, o),
       () => a.query(api.reporting.queries.exportBookingsCsv, o),
       () => a.query(api.reporting.queries.exportPaymentsCsv, o),
@@ -1301,12 +1301,9 @@ describe("Phase 6 authz wrappers and guards", () => {
       () => a.query(api.webhooks.queries.listWebhookDeliveries, o),
     ];
     const memberCalls = (a: Actor) => [
-      () => a.query(api.notify.preferences.getMyNotificationPreferences, o),
+      () => a.query(api.notify.queries.getMyNotificationPreferences, o),
       () =>
-        a.mutation(
-          api.notify.preferences.setMyNotificationPreferences,
-          prefArg,
-        ),
+        a.mutation(api.notify.mutations.setMyNotificationPreferences, prefArg),
     ];
 
     for (const c of [...staffCalls(ctx.t), ...memberCalls(ctx.t)]) {
@@ -1477,7 +1474,7 @@ describe("Phase 6 review regression fixes", () => {
     const org = await setupOrg(ctx, "Occurrence Notify Lab");
     const current = wallPartsAt(Date.now(), "Asia/Manila");
     const currentMinute = current.hour * 60 + current.minute;
-    await ctx.tMaker.mutation(api.notify.settings.upsertNotificationSettings, {
+    await ctx.tMaker.mutation(api.notify.mutations.upsertNotificationSettings, {
       organizationId: org,
       quietHoursEnabled: true,
       quietHoursStartMinute: (currentMinute + 1440 - 60) % 1440,
@@ -1497,7 +1494,7 @@ describe("Phase 6 review regression fixes", () => {
       const occId = ev.occurrence._id;
       await regOcc(ctx.tHarley, org, occId);
       const sent = await ctx.tMaker.mutation(
-        api.notify.announcements.sendAnnouncement,
+        api.notify.mutations.sendAnnouncement,
         {
           organizationId: org,
           occurrenceId: occId,
@@ -1574,7 +1571,7 @@ describe("Phase 6 review regression fixes", () => {
       title: string,
       message: string,
     ) =>
-      ctx.tMaker.mutation(api.notify.announcements.sendAnnouncement, {
+      ctx.tMaker.mutation(api.notify.mutations.sendAnnouncement, {
         organizationId: org,
         occurrenceId,
         title,
@@ -1765,14 +1762,11 @@ describe("Phase 6 review regression fixes", () => {
     const ctx = await setupUsers();
     const org = await setupOrg(ctx, "Rate Limit Lab");
     const setPref = (remindersOptOut: boolean, announcementsOptOut: boolean) =>
-      ctx.tHarley.mutation(
-        api.notify.preferences.setMyNotificationPreferences,
-        {
-          organizationId: org,
-          remindersOptOut,
-          announcementsOptOut,
-        },
-      );
+      ctx.tHarley.mutation(api.notify.mutations.setMyNotificationPreferences, {
+        organizationId: org,
+        remindersOptOut,
+        announcementsOptOut,
+      });
     for (let i = 0; i < 10; i++) await setPref(i % 2 === 0, false);
     await throws(setPref(true, true), /rate|too many|limit/i);
     await flushScheduledFunctions(ctx.t);

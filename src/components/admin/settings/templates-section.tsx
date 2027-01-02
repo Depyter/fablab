@@ -40,9 +40,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useCanManageSettings } from "./settings-card";
 
-const templatesApi = api.notify.templates;
+const templateQueries = api.notify.queries;
+const templateMutations = api.notify.mutations;
 type TemplateRow = FunctionReturnType<
-  typeof templatesApi.listNotificationTemplates
+  typeof templateQueries.listNotificationTemplates
 >[number];
 type TemplateChannel = TemplateRow["channel"];
 type TemplateDialogProps = { editing: TemplateRow | null; onClose: () => void };
@@ -84,7 +85,9 @@ const TEMPLATE_CHANNEL_OPTIONS: ReadonlyArray<
   { value: "inApp", label: "In-app" },
 ];
 function TemplateDialog({ editing, onClose }: TemplateDialogProps) {
-  const upsertTemplate = useMutation(templatesApi.upsertNotificationTemplate);
+  const upsertTemplate = useMutation(
+    templateMutations.upsertNotificationTemplate,
+  );
   const { pending, run } = useAdminAction();
   const [key, setKey] = useState(() => editing?.key ?? DEFAULT_TEMPLATE_KEY);
   const [channel, setChannel] = useState<TemplateChannel>(
@@ -196,10 +199,12 @@ function TemplateDialog({ editing, onClose }: TemplateDialogProps) {
 }
 export function TemplatesSection() {
   const templatesQuery = useQuery(
-    convexQuery(templatesApi.listNotificationTemplates, {}),
+    convexQuery(templateQueries.listNotificationTemplates, {}),
   );
   const canManage = useCanManageSettings();
-  const archiveTemplate = useMutation(templatesApi.archiveNotificationTemplate);
+  const archiveTemplate = useMutation(
+    templateMutations.archiveNotificationTemplate,
+  );
   const [dialog, setDialog] = useState<{ editing: TemplateRow | null } | null>(
     null,
   );

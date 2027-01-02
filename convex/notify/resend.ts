@@ -9,7 +9,7 @@ const handleEmailEvent = makeFunctionReference<
   "mutation",
   { id: EmailId; event: EmailEvent },
   { updated: number; ignored?: boolean; providerStatus?: string }
->("notify/emailEvents:handleEmailEvent");
+>("notify/mutations:handleEmailEvent");
 
 export interface NotificationEmailMessage {
   from: string;
