@@ -444,6 +444,37 @@ describe("moderation review fixes: fail-closed completion", () => {
 });
 
 describe("moderation review fixes: stale worker isolation", () => {
+  test("late unapplied verdict marks the task superseded instead of clean or flagged", async () => {
+    const ctx = await setupUsers();
+    const { resourceId, taskId } = await setupPendingResourceTask(
+      ctx,
+      "Late Verdict Org",
+      "late verdict text",
+    );
+    await ctx.t.run((c) =>
+      c.db.patch("catalogResources", resourceId, {
+        moderationStatus: "flagged",
+      }),
+    );
+    await ctx.t.mutation(
+      internal.content.moderationQueue.onModerationComplete,
+      {
+        workId: "test-work" as never,
+        context: { taskId },
+        result: {
+          kind: "success",
+          returnValue: { kind: "verdict", flagged: false, categories: "" },
+        },
+      },
+    );
+    const task = await getTask(ctx, taskId);
+    expect(task).toMatchObject({ status: "superseded", texts: [] });
+    expect(task?.lastError).toBeUndefined();
+    expect(await getRes(ctx, resourceId)).toMatchObject({
+      moderationStatus: "flagged",
+    });
+  });
+
   test("completed tasks reject further provider work and stale completion leaves target untouched", async () => {
     await withEnv(MOD_ENV, async () => {
       const ctx = await setupUsers();

@@ -908,7 +908,7 @@ export default defineSchema({
       v.literal("superseded"),
     ),
     attempts: v.number(),
-    nextAttemptAt: v.number(),
+    nextAttemptAt: v.optional(v.number()),
     leaseUntil: v.optional(v.number()),
     categories: v.optional(v.string()),
     lastError: v.optional(v.string()),

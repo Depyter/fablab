@@ -1069,7 +1069,7 @@ export type FileModerationEvaluation =
 /** Evaluate one file moderation task without mutating task/target state. */
 export async function evaluateFileModerationTask(
   ctx: ActionCtx,
-  args: { targetId: string },
+  args: { targetId: string; taskId: Id<"moderationTasks"> },
 ): Promise<FileModerationEvaluation> {
   const record = await ctx.runQuery(filesApi.getRecordForModerationInternal, {
     targetId: args.targetId,
@@ -1081,7 +1081,11 @@ export async function evaluateFileModerationTask(
       category: "moderation-unavailable",
     };
   }
-  if (record.moderatedAt || record.moderationStatus !== "pending") {
+  if (
+    record.moderatedAt ||
+    record.moderationStatus !== "pending" ||
+    record.moderationTaskId !== args.taskId
+  ) {
     return { kind: "superseded" };
   }
   if (!getOpenAiConfig().apiKey) {

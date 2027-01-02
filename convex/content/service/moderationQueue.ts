@@ -189,7 +189,6 @@ async function supersedePendingAndFailedTasks(
     await ctx.db.patch("moderationTasks", task._id, {
       status: "superseded",
       texts: [],
-      leaseUntil: undefined,
       lastError: undefined,
     });
   }
@@ -228,7 +227,6 @@ async function provisionPendingTask(
     texts: args.texts,
     status: "pending",
     attempts: 0,
-    nextAttemptAt: Date.now(),
   });
   const applied = await applyModerationTargetState(
     ctx,
@@ -275,6 +273,9 @@ async function applyModerationBypassClean(
     },
     organizationId,
   );
+  if (targetType === "booking") {
+    await wakeBookingModerationEffects(ctx, { bookingId: targetId });
+  }
 }
 
 export async function enqueueTargetModeration(
@@ -394,7 +395,6 @@ async function recordAttemptFailure(
   await ctx.db.patch("moderationTasks", task._id, {
     attempts,
     lastError,
-    nextAttemptAt: Date.now(),
     ...(args.failureCategory !== undefined
       ? { categories: args.failureCategory }
       : {}),
@@ -453,6 +453,7 @@ export async function runModerationAction(
     if (task.targetType === "fileRecord") {
       const evaluation = await evaluateFileModerationTask(ctx, {
         targetId: task.targetId,
+        taskId: task._id,
       });
       if (evaluation.kind === "result") {
         return {
@@ -550,7 +551,6 @@ export async function onModerationComplete(
       status: "failed",
       attempts: options.attempts ?? Math.max(1, task.attempts),
       texts: [],
-      leaseUntil: undefined,
       lastError: error,
       ...(options.failureCategory !== undefined
         ? { categories: options.failureCategory }
@@ -601,7 +601,6 @@ export async function onModerationComplete(
     await ctx.db.patch("moderationTasks", task._id, {
       status: "superseded",
       texts: [],
-      leaseUntil: undefined,
       lastError: undefined,
     });
     if (targetState.exists && targetState.moderationTaskId === task._id) {
@@ -622,7 +621,6 @@ export async function onModerationComplete(
     await ctx.db.patch("moderationTasks", task._id, {
       status: "skipped",
       texts: [],
-      leaseUntil: undefined,
       lastError: undefined,
       categories: undefined,
     });
@@ -637,16 +635,23 @@ export async function onModerationComplete(
     }
     return;
   }
+  if (!canApply) {
+    await ctx.db.patch("moderationTasks", task._id, {
+      status: "superseded",
+      texts: [],
+      leaseUntil: undefined,
+      lastError: undefined,
+    });
+    return;
+  }
   const status = parsed.flagged ? "flagged" : "clean";
   const categories = parsed.categories || undefined;
   await ctx.db.patch("moderationTasks", task._id, {
     status,
     texts: [],
-    leaseUntil: undefined,
     lastError: undefined,
     categories,
   });
-  if (!canApply) return;
   const applied = await applyModerationTargetState(
     ctx,
     task.targetType,
@@ -796,8 +801,6 @@ export async function retryTargetModeration(
   await ctx.db.patch("moderationTasks", task._id, {
     status: "pending",
     attempts: 0,
-    nextAttemptAt: Date.now(),
-    leaseUntil: undefined,
     lastError: undefined,
     categories: undefined,
     texts: normalizedTexts,

@@ -314,7 +314,7 @@ describe("durable moderation integration: production chat send path", () => {
         moderationCategory: "violence",
       });
       expect(await getTask(ctx, manualTask._id)).toMatchObject({
-        status: "clean",
+        status: "superseded",
         texts: [],
       });
     });

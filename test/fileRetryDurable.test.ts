@@ -323,6 +323,52 @@ describe("retryFileModeration durable task state machine", () => {
     },
   );
 
+  durableTest(
+    "a superseded file task does not read storage or call the provider",
+    "Superseded File Action Org",
+    async (ctx, org) => {
+      const { fileId, storageId } = await insertRetryFile(
+        ctx,
+        org,
+        "superseded-action.png",
+        "pending",
+      );
+      const oldTaskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "fileRecord",
+        targetId: fileId,
+        texts: [],
+        status: "pending",
+        attempts: 0,
+      });
+      const newerTaskId = await insertModerationTask(ctx.t, {
+        organizationId: org,
+        targetType: "fileRecord",
+        targetId: fileId,
+        texts: [],
+        status: "pending",
+        attempts: 0,
+      });
+      await ctx.t.run((c) =>
+        c.db.patch("fileRecords", fileId, { moderationTaskId: newerTaskId }),
+      );
+      await ctx.t.run((c) => c.storage.delete(storageId));
+      await expect(runModerationTask(ctx, oldTaskId)).resolves.toMatchObject({
+        kind: "success",
+        returnValue: { kind: "stale" },
+      });
+      expect(openaiMock.create).not.toHaveBeenCalled();
+      expect(await task(ctx, oldTaskId)).toMatchObject({
+        status: "superseded",
+        texts: [],
+      });
+      await expectFile(ctx, fileId, {
+        moderationStatus: "pending",
+        moderationTaskId: newerTaskId,
+      });
+    },
+  );
+
   test("retry without a provider key enqueues a durable task whose worker settles skipped", async () => {
     const ctx = await setupUsers();
     const org = await createOrg(ctx, "Retry No Key Org");
