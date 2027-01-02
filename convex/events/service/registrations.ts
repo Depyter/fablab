@@ -1,5 +1,4 @@
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { checkInCodeFor } from "../../../shared/checkin";
 import { toCsv } from "../../../shared/csv";
 import { validateForm } from "../../../shared/forms";
@@ -26,7 +25,6 @@ import {
   sliceLookaheadPage,
 } from "../../lib/invariants";
 import { isModerationVisible } from "../../lib/moderationState";
-import schema from "../../schema";
 import { loadOccurrenceInOrg } from "./occurrences";
 
 function fail(message: string): never {
@@ -1090,25 +1088,22 @@ export async function getMyRegistrations(
     occurrenceByRegistration.set(registration._id, matched);
     return matched;
   };
-  const page = await stream(ctx.db, schema)
+  const items: Array<MyRegistrationDto> = [];
+  let scanned = 0;
+  for await (const registration of ctx.db
     .query("registrations")
     .withIndex("by_participant", (q) =>
       q.eq("participantProfileId", args.participantProfileId),
     )
-    .order("desc")
-    .filterWith(
-      async (registration) =>
-        (await resolveMatchingOccurrence(registration)) !== null,
-    )
-    .paginate({
-      numItems: limit,
-      cursor: null,
-      maximumRowsRead: MAX_LIST_SCAN,
-    });
-  const items: Array<MyRegistrationDto> = [];
-  for (const registration of page.page) {
+    .order("desc")) {
+    scanned += 1;
+    if (scanned > MAX_LIST_SCAN) {
+      fail(
+        `Too many registrations for this participant (max ${MAX_LIST_SCAN})`,
+      );
+    }
     const occurrence = await resolveMatchingOccurrence(registration);
-    if (!occurrence) fail("Occurrence not found in this organization");
+    if (!occurrence) continue;
     const eventType = await ctx.db.get("eventTypes", occurrence.eventTypeId);
     items.push(
       buildMyRegistrationDto(
@@ -1117,6 +1112,7 @@ export async function getMyRegistrations(
         eventType?.name ?? "Unknown event",
       ),
     );
+    if (items.length >= limit) break;
   }
   return items.sort(compareByCreationDesc);
 }

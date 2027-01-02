@@ -361,7 +361,17 @@ async function processAutoJoinOrganizationBatch(
     })
     .order("asc")
     // eslint-disable-next-line @convex-dev/no-filter-in-query
-    .filter((q) => (cursor === null ? true : timeIdTieBreakFilter(q, cursor)))
+    .filter((q) =>
+      cursor === null
+        ? true
+        : q.or(
+            q.gt(q.field("_creationTime"), cursor.creationTime),
+            q.and(
+              q.eq(q.field("_creationTime"), cursor.creationTime),
+              q.gt(q.field("_id"), cursor.id),
+            ),
+          ),
+    )
     .take(AUTO_JOIN_ORGANIZATION_BATCH_SIZE + 1);
   const hasMore = rows.length > AUTO_JOIN_ORGANIZATION_BATCH_SIZE;
   const batch = hasMore

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Doc, Id } from "../convex/_generated/dataModel";
+import { listFeedbackForOccurrence } from "../convex/events/service/feedback";
 import { checkInCodeFor } from "../shared/checkin";
 import {
   auditActions,
@@ -1701,6 +1702,64 @@ describe("Phase 5 feedback surveys", () => {
       summary: { count: 5, averageRating: 3.4, truncated: false },
     });
     expect(secondPage.page).toHaveLength(2);
+
+    const orgKey = "organizations:summary" as Id<"organizations">;
+    const occKey = "occurrences:summary" as Id<"occurrences">;
+    const profileKey = "userProfile:summary" as Id<"userProfile">;
+    const feedbackRows = [5, 5, 5, 1, 1].map((rating, index) => ({
+      _id: `eventFeedback:summary-${index}` as Id<"eventFeedback">,
+      _creationTime: index,
+      organizationId: orgKey,
+      occurrenceId: occKey,
+      registrationId: "registrations:summary" as Id<"registrations">,
+      participantProfileId: profileKey,
+      rating,
+      comment: `fake-${index}`,
+    }));
+    const fakeSummaryCtx = {
+      db: {
+        get: async (table: string) => {
+          if (table === "occurrences") {
+            return { _id: occKey, organizationId: orgKey };
+          }
+          if (table === "userProfile") {
+            return { _id: profileKey, name: "Participant" };
+          }
+          return null;
+        },
+        query: () => {
+          const chain = {
+            order: () => chain,
+            paginate: async () => ({
+              page: feedbackRows.slice(0, 3),
+              isDone: true,
+              continueCursor: "truncated-cursor",
+            }),
+            take: async (limit: number) =>
+              feedbackRows.slice(0, Math.min(limit, feedbackRows.length)),
+          };
+          return { withIndex: () => chain };
+        },
+      },
+    };
+    const endCursorSummary = await listFeedbackForOccurrence(
+      fakeSummaryCtx as never,
+      {
+        organizationId: orgKey,
+        occurrenceId: occKey,
+        paginationOpts: {
+          numItems: 3,
+          cursor: null,
+          endCursor: "truncated-cursor",
+        },
+        includeSummary: true,
+      },
+    );
+    expect(endCursorSummary.summary).toEqual({
+      count: 5,
+      averageRating: 3.4,
+      truncated: false,
+    });
 
     await rejects(listFb(ctx.tAera, orgId, occurrence._id), /Not a member/);
     await rejects(myFb(ctx.tAera, orgId, occurrence._id), /Not a member/);

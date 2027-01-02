@@ -179,7 +179,9 @@ export async function listFeedbackForOccurrence(
     args.includeSummary ?? paginationOpts.cursor === null;
   const summary: FeedbackSummary | null = !shouldIncludeSummary
     ? null
-    : paginationOpts.cursor === null && result.isDone
+    : paginationOpts.cursor === null &&
+        paginationOpts.endCursor == null &&
+        result.isDone
       ? summarizeFeedbackRows(result.page, result.page.length)
       : await computeOccurrenceFeedbackSummary(ctx, occurrence._id);
   return {

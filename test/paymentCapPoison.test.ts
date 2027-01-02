@@ -735,4 +735,56 @@ describe("payment aggregate cap poison resistance", () => {
     expect(bookingDoc?.totalCents).toBe(5000);
     expect(bookingDoc?.totalPaidCents).toBe(0);
   }, 60_000);
+
+  describe("listPaymentsByBooking scan cap", () => {
+    test("succeeds at exact cap and throws past it", async () => {
+      const ctx = await setupUsers();
+      const { organizationId, bookingId } = await insertOrgAndBooking(ctx, {
+        slug: "payment-list-scan-cap",
+        totalCents: 10_000,
+        title: "Payment scan cap booking",
+      });
+      const otherOrg = await insertOrg(ctx.t, "Other Payment Scan Org");
+      await ctx.t.run(async (c) => {
+        for (let i = 0; i < MAX_BOOKING_CHILD_ROWS; i += 1) {
+          await insertPayment(c, {
+            organizationId,
+            bookingId,
+            amountCents: 100,
+            mode: "cash",
+            reference: `scan-cap-${i}`,
+            status: "unverified",
+            recordedBy: ctx.harleyId,
+          });
+        }
+      });
+      await expect(
+        ctx.t.run((c) =>
+          listPaymentsByBooking(c, {
+            organizationId: otherOrg,
+            bookingId,
+          }),
+        ),
+      ).resolves.toEqual([]);
+      await ctx.t.run((c) =>
+        insertPayment(c, {
+          organizationId,
+          bookingId,
+          amountCents: 100,
+          mode: "cash",
+          reference: "scan-cap-overflow",
+          status: "unverified",
+          recordedBy: ctx.harleyId,
+        }),
+      );
+      await expect(
+        ctx.t.run((c) =>
+          listPaymentsByBooking(c, {
+            organizationId: otherOrg,
+            bookingId,
+          }),
+        ),
+      ).rejects.toThrow(/Too many payments for this booking/);
+    }, 30_000);
+  });
 });

@@ -28,8 +28,10 @@ import {
 } from "../convex/events/service/occurrences";
 import {
   countSeatHolding,
+  getMyRegistrations,
   listRegistrationDocsByOccurrence,
   listRegistrationDocsByOrgStatus,
+  MAX_LIST_SCAN,
   MAX_REGISTRATION_SCAN,
 } from "../convex/events/service/registrations";
 import { listWorkshopEventsForViewer } from "../convex/events/service/workshopEvents";
@@ -1122,4 +1124,58 @@ describe("events service feedback APIs", () => {
       conversationId: fixture.conversationId,
     });
   });
+
+  test("getMyRegistrations enforces exact scan cap and fails past it", async () => {
+    const ctx = await setupUsers();
+    const orgA = await insertOrg(ctx.t, "Registration Cap Org A");
+    const orgB = await insertOrg(ctx.t, "Registration Cap Org B");
+    const eventTypeId = await seedEventType(ctx.t, {
+      organizationId: orgA,
+      name: "Cap Registration Event",
+      slug: "cap-registration-event",
+    });
+    const occurrenceId = await insertOccurrence(ctx.t, {
+      organizationId: orgA,
+      eventTypeId,
+      startsAt: BASE,
+    });
+    const insertRegistrationRow = () =>
+      ctx.t.run((c) =>
+        c.db.insert("registrations", {
+          organizationId: orgA,
+          occurrenceId,
+          eventTypeId,
+          participantProfileId: ctx.harleyId,
+          status: "registered",
+        }),
+      );
+    await ctx.t.run(async (c) => {
+      for (let i = 0; i < MAX_LIST_SCAN; i += 1) {
+        await c.db.insert("registrations", {
+          organizationId: orgA,
+          occurrenceId,
+          eventTypeId,
+          participantProfileId: ctx.harleyId,
+          status: "registered",
+        });
+      }
+    });
+    await expect(
+      ctx.t.run((c) =>
+        getMyRegistrations(c, {
+          organizationId: orgB,
+          participantProfileId: ctx.harleyId,
+        }),
+      ),
+    ).resolves.toEqual([]);
+    await insertRegistrationRow();
+    await expect(
+      ctx.t.run((c) =>
+        getMyRegistrations(c, {
+          organizationId: orgB,
+          participantProfileId: ctx.harleyId,
+        }),
+      ),
+    ).rejects.toThrow(/Too many registrations for this participant/);
+  }, 30_000);
 });

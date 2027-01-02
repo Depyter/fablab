@@ -1,7 +1,6 @@
 // Payments domain service: owns payments table access and business rules
 
 import { ConvexError } from "convex/values";
-import { stream } from "convex-helpers/server/stream";
 import { assertCents, currencyExponent } from "../../../shared/money";
 import { assertPaymentAmountWithinRemaining } from "../../../shared/paymentProvider";
 import { evaluateTransition } from "../../../shared/workflowEngine";
@@ -16,7 +15,6 @@ import {
 import { getOrganizationById } from "../../identity/service";
 import { assertBoundedRows } from "../../lib/boundedRows";
 import { compareByCreationAsc, resolveSortOrder } from "../../lib/invariants";
-import schema from "../../schema";
 import { writeBookingAudit } from "./bookingAudit";
 import {
   loadBooking,
@@ -126,19 +124,24 @@ export async function listPaymentsByBooking(
     limit?: number;
   },
 ): Promise<Array<Doc<"payments">>> {
-  const page = await stream(ctx.db, schema)
+  const limit = resolveBookingPaymentLimit(args.limit);
+  const payments: Array<Doc<"payments">> = [];
+  let scanned = 0;
+  for await (const payment of ctx.db
     .query("payments")
     .withIndex("by_booking", (q) => q.eq("bookingId", args.bookingId))
-    .order("asc")
-    .filterWith((payment) =>
-      Promise.resolve(payment.organizationId === args.organizationId),
-    )
-    .paginate({
-      numItems: resolveBookingPaymentLimit(args.limit),
-      cursor: null,
-      maximumRowsRead: MAX_BOOKING_CHILD_ROWS,
-    });
-  return page.page;
+    .order("asc")) {
+    scanned += 1;
+    if (scanned > MAX_BOOKING_CHILD_ROWS) {
+      fail(
+        `Too many payments for this booking (max ${MAX_BOOKING_CHILD_ROWS})`,
+      );
+    }
+    if (payment.organizationId !== args.organizationId) continue;
+    payments.push(payment);
+    if (payments.length >= limit) break;
+  }
+  return payments;
 }
 export async function listPaymentDocsByBooking(
   ctx: DbCtx,
