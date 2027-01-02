@@ -4,27 +4,27 @@ import type { api } from "@convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
 export type ConversationDto = FunctionReturnType<
-  typeof api.comms.chat.listConversations
+  typeof api.comms.queries.listConversations
 >[number];
 export type ChatThreadDto = ConversationDto["threads"][number];
 export type ChatMessageDto = FunctionReturnType<
-  typeof api.comms.chat.getMessagesPaginated
+  typeof api.comms.queries.getMessagesPaginated
 >["page"][number];
 export type ChatMemberDto = FunctionReturnType<
-  typeof api.comms.chat.listConversationMembers
+  typeof api.comms.queries.listConversationMembers
 >[number];
 export type ChatAddableMemberDto = FunctionReturnType<
-  typeof api.comms.chat.listAddableMembers
+  typeof api.comms.queries.listAddableMembers
 >[number];
 export type OrgMemberDto = FunctionReturnType<
   typeof api.identity.queries.listMembers
 >[number];
 export type PresenceDto = FunctionReturnType<
-  typeof api.comms.presence.listPresence
+  typeof api.comms.queries.listPresence
 >[number];
 export type MyProfileDto = FunctionReturnType<
   typeof api.identity.queries.getMyProfile
 >;
 export type ThreadStatusDto = NonNullable<
-  FunctionReturnType<typeof api.comms.chat.getThreadStatus>
+  FunctionReturnType<typeof api.comms.queries.getThreadStatus>
 >;

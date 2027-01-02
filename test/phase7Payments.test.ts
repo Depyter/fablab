@@ -571,7 +571,7 @@ describe("Phase 7.2 booking archival gap", () => {
     if (!conv?.threadId) throw new Error("conversation missing");
     const threadId = conv.threadId as Id<"commsThreads">;
     expect(
-      await e.h.query(api.comms.chat.getThreadStatus, {
+      await e.h.query(api.comms.queries.getThreadStatus, {
         organizationId: orgId,
         threadId,
       }),
@@ -584,7 +584,7 @@ describe("Phase 7.2 booking archival gap", () => {
     });
 
     const archiveBooking = () =>
-      ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
+      ctx.t.mutation(internal.comms.mutations.archiveConversationForBooking, {
         bookingId,
       });
     const getThread = () =>
@@ -624,13 +624,13 @@ describe("Phase 7.2 booking archival gap", () => {
       threadsArchived: 0,
     });
     expect(
-      await e.h.query(api.comms.chat.getThreadStatus, {
+      await e.h.query(api.comms.queries.getThreadStatus, {
         organizationId: orgId,
         threadId,
       }),
     ).toBeNull();
     await rejects(
-      e.h.mutation(api.comms.chat.sendMessage, {
+      e.h.mutation(api.comms.mutations.sendMessage, {
         organizationId: orgId,
         conversationId: conv.conversationId,
         threadId,
@@ -639,7 +639,7 @@ describe("Phase 7.2 booking archival gap", () => {
       /Conversation is archived/,
     );
     await rejects(
-      e.h.mutation(api.comms.chat.createThread, {
+      e.h.mutation(api.comms.mutations.createThread, {
         organizationId: orgId,
         conversationId: conv.conversationId,
         title: "Cannot create",
@@ -658,7 +658,7 @@ describe("Phase 7.2 booking archival gap", () => {
     await e.outbox();
     expect((await getConv())?.archived).toBe(false);
     expect((await getThread())?.archived).toBe(false);
-    await e.h.mutation(api.comms.chat.sendMessage, {
+    await e.h.mutation(api.comms.mutations.sendMessage, {
       organizationId: orgId,
       conversationId: conv.conversationId,
       threadId,

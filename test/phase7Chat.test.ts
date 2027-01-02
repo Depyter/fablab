@@ -95,7 +95,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     });
 
     const { conversationId: supportId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId,
         title: "Support",
@@ -103,11 +103,11 @@ describe("Phase 7.2 comms chat gaps", () => {
       },
     );
     const { threadId: generalId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId, conversationId: supportId, title: "General" },
     );
     const { threadId: billingId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId, conversationId: supportId, title: "Billing" },
     );
     const send = (
@@ -116,7 +116,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       threadId: Id<"commsThreads">,
       content: string,
     ) =>
-      actor.mutation(api.comms.chat.sendMessage, {
+      actor.mutation(api.comms.mutations.sendMessage, {
         organizationId,
         conversationId,
         threadId,
@@ -128,7 +128,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     await send(ctx.tMaker, supportId, billingId, "Hello billing");
     await sleep(3);
     const { conversationId: secondId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId,
         title: "Second Space",
@@ -136,7 +136,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       },
     );
     const { threadId: secondThreadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId, conversationId: secondId, title: "Updates" },
     );
     await sleep(3);
@@ -151,7 +151,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     );
 
     const harleyConversations = await ctx.tHarley.query(
-      api.comms.chat.listConversations,
+      api.comms.queries.listConversations,
       { organizationId },
     );
     expect(harleyConversations.some((c) => c._id === supportId)).toBe(true);
@@ -208,19 +208,19 @@ describe("Phase 7.2 comms chat gaps", () => {
       bookingId,
     });
     expect(
-      await ctx.tHarley.query(api.comms.chat.getThreadStatus, {
+      await ctx.tHarley.query(api.comms.queries.getThreadStatus, {
         organizationId,
         threadId: generalId,
       }),
     ).toBeNull();
 
     const firstRead = await ctx.tHarley.mutation(
-      api.comms.chat.markThreadRead,
+      api.comms.mutations.markThreadRead,
       { organizationId, threadId: generalId },
     );
     expect(firstRead.lastReadMessageCount).toBe(1);
     const afterRead = await ctx.tHarley.query(
-      api.comms.chat.listConversations,
+      api.comms.queries.listConversations,
       { organizationId },
     );
     const supportAfterRead = afterRead.find((c) => c._id === supportId);
@@ -230,7 +230,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     expect(supportAfterRead?.unreadCount).toBe(1);
 
     const memberView = await ctx.tHarley.query(
-      api.comms.chat.listConversationMembers,
+      api.comms.queries.listConversationMembers,
       { organizationId, conversationId: supportId },
     );
     expect(memberView).toHaveLength(3);
@@ -252,21 +252,21 @@ describe("Phase 7.2 comms chat gaps", () => {
     });
     expect(makerMember).not.toHaveProperty("email");
     const staffMemberView = await ctx.tMaker.query(
-      api.comms.chat.listConversationMembers,
+      api.comms.queries.listConversationMembers,
       { organizationId, conversationId: supportId },
     );
     expect(
       staffMemberView.find((m) => m.userProfileId === ctx.harleyId)?.email,
     ).toBe("delivered+harley@resend.dev");
     await expect(
-      eve.t.query(api.comms.chat.listConversationMembers, {
+      eve.t.query(api.comms.queries.listConversationMembers, {
         organizationId,
         conversationId: supportId,
       }),
     ).rejects.toThrow(/not-a-room-member/);
 
     const { conversationId: harleyChannelId } = await ctx.tHarley.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       { organizationId, title: "Harley Channel" },
     );
     const listAddable = (
@@ -274,7 +274,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       conversationId: Id<"commsConversations">,
       extra: { search?: string; limit?: number } = {},
     ) =>
-      actor.query(api.comms.chat.listAddableMembers, {
+      actor.query(api.comms.queries.listAddableMembers, {
         organizationId,
         conversationId,
         ...extra,
@@ -327,7 +327,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       ).rejects.toThrow(/limit/);
     }
 
-    await ctx.tHarley.mutation(api.comms.chat.addConversationMember, {
+    await ctx.tHarley.mutation(api.comms.mutations.addConversationMember, {
       organizationId,
       conversationId: harleyChannelId,
       userProfileId: dana.id,
@@ -358,7 +358,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       conversationId: Id<"commsConversations">,
       title: string,
     ) =>
-      actor.mutation(api.comms.chat.updateConversationTitle, {
+      actor.mutation(api.comms.mutations.updateConversationTitle, {
         organizationId,
         conversationId,
         title,
@@ -391,11 +391,11 @@ describe("Phase 7.2 comms chat gaps", () => {
       ).toBe(true);
     }
 
-    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId,
       conversationId: supportId,
     });
-    const presence = await ctx.tMaker.query(api.comms.presence.listPresence, {
+    const presence = await ctx.tMaker.query(api.comms.queries.listPresence, {
       organizationId,
       conversationId: supportId,
     });
@@ -426,11 +426,11 @@ describe("Phase 7.2 comms chat gaps", () => {
     await addMember(ctx, organizationId, eve.id, "member");
 
     const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       { organizationId, title: "Paging", memberProfileIds: [ctx.harleyId] },
     );
     const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId, conversationId, title: "History" },
     );
 
@@ -464,7 +464,7 @@ describe("Phase 7.2 comms chat gaps", () => {
         clientRequestId?: string;
       } = {},
     ) =>
-      actor.mutation(api.comms.chat.sendMessage, {
+      actor.mutation(api.comms.mutations.sendMessage, {
         organizationId,
         conversationId,
         threadId,
@@ -523,7 +523,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       ).rejects.toThrow(err);
     }
     expect(
-      await ctx.tMaker.query(api.comms.chat.listMessages, {
+      await ctx.tMaker.query(api.comms.queries.listMessages, {
         organizationId,
         threadId,
         limit: 100,
@@ -545,25 +545,25 @@ describe("Phase 7.2 comms chat gaps", () => {
     });
     expect(
       (
-        await ctx.tHarley.query(api.comms.chat.listThreads, {
+        await ctx.tHarley.query(api.comms.queries.listThreads, {
           organizationId,
           conversationId,
         })
       )[0]?.messageCount,
     ).toBe(6);
 
-    await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
+    await ctx.t.mutation(internal.comms.mutations.applyMessageModeration, {
       messageId: m4.messageId,
       status: "pending",
     });
-    await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
+    await ctx.t.mutation(internal.comms.mutations.applyMessageModeration, {
       messageId: m4.messageId,
       status: "flagged",
       category: "violence",
     });
 
     const getPage = (cursor: string | null) =>
-      ctx.tHarley.query(api.comms.chat.getMessagesPaginated, {
+      ctx.tHarley.query(api.comms.queries.getMessagesPaginated, {
         organizationId,
         conversationId,
         threadId,
@@ -614,11 +614,11 @@ describe("Phase 7.2 comms chat gaps", () => {
     expect(page3.isDone).toBe(true);
 
     const { conversationId: otherConvId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       { organizationId, title: "Other" },
     );
     await expect(
-      ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
+      ctx.tMaker.query(api.comms.queries.getMessagesPaginated, {
         organizationId,
         conversationId: otherConvId,
         threadId,
@@ -626,7 +626,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       }),
     ).rejects.toThrow(/does not belong/);
     await expect(
-      eve.t.query(api.comms.chat.getMessagesPaginated, {
+      eve.t.query(api.comms.queries.getMessagesPaginated, {
         organizationId,
         threadId,
         paginationOpts: { numItems: 2, cursor: null },
@@ -642,7 +642,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       status: "flagged",
       categories: "violence",
     });
-    const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
+    const listed = await ctx.tMaker.query(api.comms.queries.listMessages, {
       organizationId,
       threadId,
     });
@@ -677,7 +677,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     await addMember(ctx, organizationId, makerMember.id, "member");
 
     const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId,
         title: "Role Mapping",
@@ -685,7 +685,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       },
     );
     const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId, conversationId, title: "Roles" },
     );
     for (const [actor, content] of [
@@ -693,14 +693,14 @@ describe("Phase 7.2 comms chat gaps", () => {
       [platformAdmin.t, "from platform admin"],
       [makerMember.t, "from maker privilege"],
     ] as const) {
-      await actor.mutation(api.comms.chat.sendMessage, {
+      await actor.mutation(api.comms.mutations.sendMessage, {
         organizationId,
         conversationId,
         threadId,
         content,
       });
     }
-    const messages = await ctx.tMaker.query(api.comms.chat.listMessages, {
+    const messages = await ctx.tMaker.query(api.comms.queries.listMessages, {
       organizationId,
       threadId,
     });
@@ -715,7 +715,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     ).toBe("member");
 
     const members = await ctx.tMaker.query(
-      api.comms.chat.listConversationMembers,
+      api.comms.queries.listConversationMembers,
       { organizationId, conversationId },
     );
     expect(
@@ -762,7 +762,7 @@ describe("Phase 7.2 comms chat gaps", () => {
     ) => {
       const checks: Array<{ promise: Promise<unknown>; pattern: RegExp }> = [
         {
-          promise: ctx.tHarley.mutation(api.comms.chat.sendMessage, {
+          promise: ctx.tHarley.mutation(api.comms.mutations.sendMessage, {
             organizationId,
             conversationId: bookingConversationId,
             threadId: bookingThreadId,
@@ -771,24 +771,30 @@ describe("Phase 7.2 comms chat gaps", () => {
           pattern: conversationPattern,
         },
         {
-          promise: ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
-            organizationId,
-            conversationId: bookingConversationId,
-            title: "Blocked rename",
-          }),
-          pattern,
-        },
-        {
-          promise: ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
-            organizationId,
-            conversationId: bookingConversationId,
-            userProfileId: ctx.makerId,
-          }),
+          promise: ctx.tMaker.mutation(
+            api.comms.mutations.updateConversationTitle,
+            {
+              organizationId,
+              conversationId: bookingConversationId,
+              title: "Blocked rename",
+            },
+          ),
           pattern,
         },
         {
           promise: ctx.tMaker.mutation(
-            api.comms.chat.removeConversationMember,
+            api.comms.mutations.addConversationMember,
+            {
+              organizationId,
+              conversationId: bookingConversationId,
+              userProfileId: ctx.makerId,
+            },
+          ),
+          pattern,
+        },
+        {
+          promise: ctx.tMaker.mutation(
+            api.comms.mutations.removeConversationMember,
             {
               organizationId,
               conversationId: bookingConversationId,
@@ -800,7 +806,7 @@ describe("Phase 7.2 comms chat gaps", () => {
       ];
       if (includeCreateThread) {
         checks.push({
-          promise: ctx.tHarley.mutation(api.comms.chat.createThread, {
+          promise: ctx.tHarley.mutation(api.comms.mutations.createThread, {
             organizationId,
             conversationId: bookingConversationId,
             title: "Archived thread",
@@ -815,18 +821,24 @@ describe("Phase 7.2 comms chat gaps", () => {
 
     await expectBlocked(/closed for this booking/, false);
     expect(
-      await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
-        bookingId,
-      }),
+      await ctx.t.mutation(
+        internal.comms.mutations.archiveConversationForBooking,
+        {
+          bookingId,
+        },
+      ),
     ).toEqual({ archived: false, threadsArchived: 0 });
 
     await ctx.t.run((c) =>
       c.db.patch("bookings", bookingId, { archivalDeadline: Date.now() - 1 }),
     );
     expect(
-      await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
-        bookingId,
-      }),
+      await ctx.t.mutation(
+        internal.comms.mutations.archiveConversationForBooking,
+        {
+          bookingId,
+        },
+      ),
     ).toEqual({ archived: true, threadsArchived: 1 });
 
     const expectArchivedState = async (archived: boolean) => {
@@ -846,9 +858,12 @@ describe("Phase 7.2 comms chat gaps", () => {
     await expectBlocked(/archived/, true, /Conversation is archived/);
 
     expect(
-      await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
-        bookingId,
-      }),
+      await ctx.t.mutation(
+        internal.comms.mutations.archiveConversationForBooking,
+        {
+          bookingId,
+        },
+      ),
     ).toEqual({ archived: false, threadsArchived: 0 });
     const archivedMessages = await ctx.t.run((c) =>
       c.db
@@ -870,17 +885,20 @@ describe("Phase 7.2 comms chat gaps", () => {
     await flushScheduledFunctions(ctx.t);
     await expectArchivedState(false);
 
-    await ctx.tHarley.mutation(api.comms.chat.sendMessage, {
+    await ctx.tHarley.mutation(api.comms.mutations.sendMessage, {
       organizationId,
       conversationId: bookingConversationId,
       threadId: bookingThreadId,
       content: "Reactivated",
     });
-    const newThread = await ctx.tHarley.mutation(api.comms.chat.createThread, {
-      organizationId,
-      conversationId: bookingConversationId,
-      title: "Fresh thread",
-    });
+    const newThread = await ctx.tHarley.mutation(
+      api.comms.mutations.createThread,
+      {
+        organizationId,
+        conversationId: bookingConversationId,
+        title: "Fresh thread",
+      },
+    );
     expect(newThread.threadId).toBeTruthy();
     await flushScheduledFunctions(ctx.t);
   });

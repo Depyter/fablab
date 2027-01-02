@@ -4,7 +4,7 @@ import type { Id } from "../convex/_generated/dataModel";
 import {
   ensureEntityConversation,
   postSystemMessage,
-} from "../convex/comms/chat";
+} from "../convex/comms/helpers";
 import { insertBooking as insertBookingFixture, setupOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 
@@ -71,7 +71,7 @@ const countRows = (ctx: Ctx) =>
 async function seedCrowdedMembers(ctx: Ctx, orgName: string, title: string) {
   const organizationId = await setupOrg(ctx, orgName);
   const { conversationId } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     {
       organizationId,
       title,
@@ -190,7 +190,7 @@ describe("booking-derived moderation gating (outbox effects)", () => {
     const threadId = rows.threads[0]?._id;
     if (!threadId) throw new Error("booking thread missing after clean retry");
     const listedForMember = await ctx.tHarley.query(
-      api.comms.chat.listMessages,
+      api.comms.queries.listMessages,
       {
         organizationId: orgId,
         threadId,
@@ -202,10 +202,13 @@ describe("booking-derived moderation gating (outbox effects)", () => {
       content: `Booking created: ${title}.`,
       moderationStatus: null,
     });
-    const listedForStaff = await ctx.tMaker.query(api.comms.chat.listMessages, {
-      organizationId: orgId,
-      threadId,
-    });
+    const listedForStaff = await ctx.tMaker.query(
+      api.comms.queries.listMessages,
+      {
+        organizationId: orgId,
+        threadId,
+      },
+    );
     expect(
       listedForStaff.find((r) => r.content === `Booking created: ${title}.`),
     ).toMatchObject({
@@ -258,7 +261,7 @@ describe("postSystemMessage explicit moderation status", () => {
     const ctx = await setupUsers();
     const organizationId = await setupOrg(ctx, "Moderation Caps System Lab");
     const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId,
         title: "System Lab",
@@ -266,7 +269,7 @@ describe("postSystemMessage explicit moderation status", () => {
       },
     );
     const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       {
         organizationId,
         conversationId,
@@ -306,7 +309,7 @@ describe("postSystemMessage explicit moderation status", () => {
         ?.moderationStatus,
     ).toBe("clean");
 
-    const listed = await ctx.tMaker.query(api.comms.chat.listMessages, {
+    const listed = await ctx.tMaker.query(api.comms.queries.listMessages, {
       organizationId,
       threadId,
     });
@@ -330,7 +333,7 @@ describe("chat member/list caps fail closed", () => {
       "Crowded",
     );
     await expect(
-      ctx.tMaker.query(api.comms.chat.listConversationMembers, {
+      ctx.tMaker.query(api.comms.queries.listConversationMembers, {
         organizationId,
         conversationId,
       }),
@@ -345,7 +348,9 @@ describe("chat member/list caps fail closed", () => {
       "Many memberships",
     );
     await expect(
-      ctx.tHarley.query(api.comms.chat.listConversations, { organizationId }),
+      ctx.tHarley.query(api.comms.queries.listConversations, {
+        organizationId,
+      }),
     ).rejects.toThrow(/exceeds the maximum of 500/);
   });
 });
@@ -430,9 +435,12 @@ describe("entity conversation sync paginates past 500", () => {
     );
 
     expect(
-      await ctx.t.mutation(internal.comms.chat.archiveConversationForBooking, {
-        bookingId,
-      }),
+      await ctx.t.mutation(
+        internal.comms.mutations.archiveConversationForBooking,
+        {
+          bookingId,
+        },
+      ),
     ).toEqual({
       archived: true,
       threadsArchived: 501,

@@ -8,7 +8,7 @@ import { prefetchStatic } from "../-queries";
 export const Route = createFileRoute("/admin/chat")({
   loader: async ({ context }) => {
     await Promise.allSettled([
-      prefetchStatic(context, api.comms.chat.listConversations, {}),
+      prefetchStatic(context, api.comms.queries.listConversations, {}),
       prefetchStatic(context, api.identity.queries.listMembers, {}),
       prefetchStatic(context, api.identity.queries.getMyProfile, {}),
     ]);

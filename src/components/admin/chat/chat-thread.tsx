@@ -161,20 +161,20 @@ function ChatThreadView({
   const queryClient = useQueryClient();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const sessionTokenRef = useRef<string | null>(null);
-  const heartbeat = useMutation(api.comms.presence.heartbeat);
-  const disconnect = useMutation(api.comms.presence.disconnect);
-  const markThreadRead = useMutation(api.comms.chat.markThreadRead);
+  const heartbeat = useMutation(api.comms.mutations.heartbeat);
+  const disconnect = useMutation(api.comms.mutations.disconnect);
+  const markThreadRead = useMutation(api.comms.mutations.markThreadRead);
 
   const { results, status, loadMore } = usePaginatedQuery(
-    api.comms.chat.getMessagesPaginated,
+    api.comms.queries.getMessagesPaginated,
     { conversationId: c._id, threadId: t._id },
     { initialNumItems: MESSAGE_PAGE_SIZE },
   );
   const threadStatusQuery = useQuery(
-    convexQuery(api.comms.chat.getThreadStatus, { threadId: t._id }),
+    convexQuery(api.comms.queries.getThreadStatus, { threadId: t._id }),
   );
   const presenceQuery = useQuery(
-    convexQuery(api.comms.presence.listPresence, {
+    convexQuery(api.comms.queries.listPresence, {
       conversationId: c._id,
     }),
   );
@@ -466,7 +466,7 @@ function ChatThreadView({
           onSent={() => {
             scrollToLatest("smooth");
             void queryClient.invalidateQueries({
-              queryKey: convexQuery(api.comms.chat.listConversations, {})
+              queryKey: convexQuery(api.comms.queries.listConversations, {})
                 .queryKey,
             });
           }}

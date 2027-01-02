@@ -334,11 +334,11 @@ describe("final review: uniform moderation retry and malformed tasks", () => {
       const orgA = await createOrg(ctx, "Retry Uniform Org A");
       const orgB = await createOrg(ctx, "Retry Uniform Org B");
       const { conversationId } = await ctx.tMaker.mutation(
-        api.comms.chat.createConversation,
+        api.comms.mutations.createConversation,
         { organizationId: orgB, title: "Retry Uniform Chat" },
       );
       const { threadId } = await ctx.tMaker.mutation(
-        api.comms.chat.createThread,
+        api.comms.mutations.createThread,
         { organizationId: orgB, conversationId, title: "Retry Uniform Thread" },
       );
 

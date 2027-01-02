@@ -276,7 +276,7 @@ export function ChatComposer({
   threadId: Id<"commsThreads">;
   onSent?: () => void;
 }) {
-  const sendMessage = useMutation(api.comms.chat.sendMessage);
+  const sendMessage = useMutation(api.comms.mutations.sendMessage);
   const { pending: sending, run } = useAdminAction();
   const {
     pending,

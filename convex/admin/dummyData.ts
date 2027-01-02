@@ -6,7 +6,7 @@ import { zonedDayBounds } from "../../shared/zonedTime";
 import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { env } from "../_generated/server";
-import { removeConversationPresence } from "../comms/service";
+import { removeConversationPresence } from "../comms/helpers";
 import { writeAudit } from "../lib/audit";
 import {
   type Actor,

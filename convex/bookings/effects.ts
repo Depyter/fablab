@@ -5,7 +5,7 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { internalMutation } from "../_generated/server";
-import { ensureEntityConversation, postSystemMessage } from "../comms/service";
+import { ensureEntityConversation, postSystemMessage } from "../comms/helpers";
 import {
   getOccurrenceById,
   getRegistrationStatusForBooking,
@@ -382,7 +382,7 @@ export const onBookingStatusChanged = internalMutation({
               : ARCHIVAL_DELAY_MS;
           await ctx.scheduler.runAfter(
             delay,
-            internal.comms.chat.archiveConversationForBooking,
+            internal.comms.mutations.archiveConversationForBooking,
             { bookingId: booking._id },
           );
         }

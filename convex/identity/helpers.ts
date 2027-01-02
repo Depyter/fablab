@@ -6,7 +6,7 @@ import { components, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { env } from "../_generated/server";
-import { removeOrgMemberCommsAccess } from "../comms/service";
+import { removeOrgMemberCommsAccess } from "../comms/helpers";
 import { normalizeBoundedText } from "../content/service";
 import {
   claimGatewayFileIds,

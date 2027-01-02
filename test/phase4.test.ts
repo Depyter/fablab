@@ -95,7 +95,7 @@ const conv = (
     linkedId?: string;
   } = {},
 ) =>
-  actor.mutation(api.comms.chat.createConversation, {
+  actor.mutation(api.comms.mutations.createConversation, {
     organizationId: orgId,
     title,
     ...extra,
@@ -107,7 +107,7 @@ const thread = (
   conversationId: Id<"commsConversations">,
   title: string,
 ) =>
-  actor.mutation(api.comms.chat.createThread, {
+  actor.mutation(api.comms.mutations.createThread, {
     organizationId: orgId,
     conversationId,
     title,
@@ -121,7 +121,7 @@ const msg = (
   content: string,
   clientRequestId?: string,
 ) =>
-  actor.mutation(api.comms.chat.sendMessage, {
+  actor.mutation(api.comms.mutations.sendMessage, {
     organizationId: orgId,
     conversationId,
     threadId,
@@ -130,7 +130,7 @@ const msg = (
   });
 
 const convs = (actor: TestActor, orgId: Id<"organizations">) =>
-  actor.query(api.comms.chat.listConversations, { organizationId: orgId });
+  actor.query(api.comms.queries.listConversations, { organizationId: orgId });
 
 const threads = (
   actor: TestActor,
@@ -138,7 +138,7 @@ const threads = (
   conversationId: Id<"commsConversations">,
   limit?: number,
 ) =>
-  actor.query(api.comms.chat.listThreads, {
+  actor.query(api.comms.queries.listThreads, {
     organizationId: orgId,
     conversationId,
     ...(limit !== undefined ? { limit } : {}),
@@ -149,7 +149,7 @@ const msgs = (
   orgId: Id<"organizations">,
   threadId: Id<"commsThreads">,
 ) =>
-  actor.query(api.comms.chat.listMessages, {
+  actor.query(api.comms.queries.listMessages, {
     organizationId: orgId,
     threadId,
   });
@@ -160,7 +160,7 @@ const read = (
   threadId: Id<"commsThreads">,
   extra: { seenMessageCount?: number; readUpToCount?: number } = {},
 ) =>
-  actor.mutation(api.comms.chat.markThreadRead, {
+  actor.mutation(api.comms.mutations.markThreadRead, {
     organizationId: orgId,
     threadId,
     ...extra,
@@ -171,7 +171,7 @@ const beat = (
   orgId: Id<"organizations">,
   conversationId: Id<"commsConversations">,
 ) =>
-  actor.mutation(api.comms.presence.heartbeat, {
+  actor.mutation(api.comms.mutations.heartbeat, {
     organizationId: orgId,
     conversationId,
   });
@@ -181,7 +181,7 @@ const pres = (
   orgId: Id<"organizations">,
   conversationId: Id<"commsConversations">,
 ) =>
-  actor.query(api.comms.presence.listPresence, {
+  actor.query(api.comms.queries.listPresence, {
     organizationId: orgId,
     conversationId,
   });
@@ -391,7 +391,7 @@ describe("Phase 4 comms + notify", () => {
     await fail(convs(ctx.tAera, orgId), /Not a member of this organization/);
 
     await msg(ctx.tMaker, orgId, conversationId, threadId, "Welcome");
-    await ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+    await ctx.tMaker.mutation(api.comms.mutations.addConversationMember, {
       organizationId: orgId,
       conversationId,
       userProfileId: harleyId,
@@ -410,14 +410,14 @@ describe("Phase 4 comms + notify", () => {
     ).toBe(1);
 
     const memberView = await ctx.tHarley.query(
-      api.comms.chat.listConversationMembers,
+      api.comms.queries.listConversationMembers,
       { organizationId: orgId, conversationId },
     );
     const harleyMember = memberView.find((m) => m.userProfileId === harleyId);
     expect(harleyMember?.name).toBe("Harley");
     expect(harleyMember).not.toHaveProperty("email");
     const staffView = await ctx.tMaker.query(
-      api.comms.chat.listConversationMembers,
+      api.comms.queries.listConversationMembers,
       { organizationId: orgId, conversationId },
     );
     expect(staffView.find((m) => m.userProfileId === harleyId)?.email).toBe(
@@ -939,14 +939,14 @@ describe("Phase 4 comms + notify", () => {
     );
 
     const { conversationId } = await conv(ctx.tMaker, orgId, "Managed channel");
-    await ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+    await ctx.tMaker.mutation(api.comms.mutations.addConversationMember, {
       organizationId: orgId,
       conversationId,
       userProfileId: harleyId,
     });
 
     await fail(
-      ctx.tHarley.mutation(api.comms.chat.addConversationMember, {
+      ctx.tHarley.mutation(api.comms.mutations.addConversationMember, {
         organizationId: orgId,
         conversationId,
         userProfileId: ctx.makerId,
@@ -954,7 +954,7 @@ describe("Phase 4 comms + notify", () => {
       /Forbidden/,
     );
     await fail(
-      ctx.tHarley.mutation(api.comms.chat.removeConversationMember, {
+      ctx.tHarley.mutation(api.comms.mutations.removeConversationMember, {
         organizationId: orgId,
         conversationId,
         userProfileId: ctx.makerId,
@@ -1008,7 +1008,7 @@ describe("Phase 4 comms + notify", () => {
         (p) => p.userProfileId === harleyId,
       ),
     ).toBe(true);
-    await ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+    await ctx.tMaker.mutation(api.comms.mutations.removeConversationMember, {
       organizationId: orgId,
       conversationId,
       userProfileId: harleyId,

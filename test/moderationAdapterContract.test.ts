@@ -44,14 +44,14 @@ describe("content moderation service adapter contract", () => {
     const orgB = await createOrg(ctx, "O1 Adapter Org B");
 
     const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: orgA,
         title: "O1 Adapter Chat",
       },
     );
     const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       {
         organizationId: orgA,
         conversationId,

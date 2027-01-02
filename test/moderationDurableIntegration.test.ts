@@ -74,7 +74,7 @@ const listMsgs = (
   organizationId: Id<"organizations">,
   threadId: Id<"commsThreads">,
 ) =>
-  ctx.tMaker.query(api.comms.chat.listMessages, {
+  ctx.tMaker.query(api.comms.queries.listMessages, {
     organizationId,
     threadId,
     limit: 100,
@@ -87,7 +87,7 @@ const sendMsg = (
   threadId: Id<"commsThreads">,
   content: string,
 ) =>
-  ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+  ctx.tMaker.mutation(api.comms.mutations.sendMessage, {
     organizationId,
     conversationId,
     threadId,
@@ -114,14 +114,17 @@ const uploadFile = async (
 const createChat = async (ctx: Ctx, orgName: string) => {
   const organizationId = await createOrg(ctx, orgName);
   const { conversationId } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     { organizationId, title: "Durable Moderation Chat" },
   );
-  const { threadId } = await ctx.tMaker.mutation(api.comms.chat.createThread, {
-    organizationId,
-    conversationId,
-    title: "Durable Moderation Thread",
-  });
+  const { threadId } = await ctx.tMaker.mutation(
+    api.comms.mutations.createThread,
+    {
+      organizationId,
+      conversationId,
+      title: "Durable Moderation Thread",
+    },
+  );
   return { organizationId, conversationId, threadId };
 };
 
@@ -297,7 +300,7 @@ describe("durable moderation integration: production chat send path", () => {
         manualSent.messageId,
         "manual chat task",
       );
-      await ctx.t.mutation(internal.comms.chat.applyMessageModeration, {
+      await ctx.t.mutation(internal.comms.mutations.applyMessageModeration, {
         messageId: manualSent.messageId,
         status: "flagged",
         category: "violence",

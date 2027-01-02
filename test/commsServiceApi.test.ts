@@ -13,7 +13,7 @@ import {
   postSystemMessage,
   removeOrgMemberCommsAccess,
   requireConversationForActor,
-} from "../convex/comms/service";
+} from "../convex/comms/helpers";
 import { createExtraUser, insertOrg } from "./fixtures";
 import { setupUsers } from "./helper";
 

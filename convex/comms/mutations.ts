@@ -1,39 +1,19 @@
-// Comms endpoints: org-scoped conversations, threads, messages, and read
-// cursors. Thin authz/validator wrappers over the comms service modules.
-import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import { internalMutation, internalQuery } from "../_generated/server";
-import { authzMutation, authzQuery } from "../lib/authz";
+import { internalMutation } from "../_generated/server";
+import { authzMutation } from "../lib/authz";
 import {
   addConversationMemberForActor,
+  applyMessageModeration as applyMessageModerationService,
+  archiveConversationForBooking as archiveConversationForBookingService,
   createConversationForActor,
   createThreadForActor,
-  getThreadStatusForActor,
-  listAddableMembersForActor,
-  listConversationMembersForActor,
-  listConversationsForActor,
-  listThreadsForActor,
+  disconnectPresence,
+  heartbeatPresence,
   markThreadReadForActor,
   removeConversationMemberForActor,
-  updateConversationTitleForActor,
-} from "./service/chatCore";
-import {
-  applyMessageModeration as applyMessageModerationService,
-  getMessageInternal as getMessageInternalService,
-  getMessagesPaginatedForActor,
-  listMessagesForActor,
   sendMessageForActor,
-} from "./service/chatMessages";
-import { archiveConversationForBooking as archiveConversationForBookingService } from "./service/chatSystem";
-
-export {
-  isActiveOrgMemberProfile,
-  requireConversationForActor,
-} from "./service/access";
-export {
-  ensureEntityConversation,
-  postSystemMessage,
-} from "./service/chatSystem";
+  updateConversationTitleForActor,
+} from "./helpers";
 
 export const createConversation = authzMutation({
   rateLimit: "createConversation",
@@ -69,21 +49,6 @@ export const removeConversationMember = authzMutation({
     await removeConversationMemberForActor(ctx, args),
 });
 
-export const listConversationMembers = authzQuery({
-  args: { conversationId: v.id("commsConversations") },
-  handler: async (ctx, args) =>
-    await listConversationMembersForActor(ctx, args),
-});
-
-export const listAddableMembers = authzQuery({
-  args: {
-    conversationId: v.id("commsConversations"),
-    search: v.optional(v.string()),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => await listAddableMembersForActor(ctx, args),
-});
-
 export const updateConversationTitle = authzMutation({
   rateLimit: "conversationMembers",
   args: {
@@ -94,11 +59,6 @@ export const updateConversationTitle = authzMutation({
     await updateConversationTitleForActor(ctx, args),
 });
 
-export const listConversations = authzQuery({
-  args: {},
-  handler: async (ctx) => await listConversationsForActor(ctx),
-});
-
 export const createThread = authzMutation({
   rateLimit: "createThread",
   args: {
@@ -106,31 +66,6 @@ export const createThread = authzMutation({
     title: v.string(),
   },
   handler: async (ctx, args) => await createThreadForActor(ctx, args),
-});
-
-export const listThreads = authzQuery({
-  args: {
-    conversationId: v.id("commsConversations"),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => await listThreadsForActor(ctx, args),
-});
-
-export const listMessages = authzQuery({
-  args: {
-    threadId: v.id("commsThreads"),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, args) => await listMessagesForActor(ctx, args),
-});
-
-export const getMessagesPaginated = authzQuery({
-  args: {
-    conversationId: v.optional(v.id("commsConversations")),
-    threadId: v.id("commsThreads"),
-    paginationOpts: paginationOptsValidator,
-  },
-  handler: async (ctx, args) => await getMessagesPaginatedForActor(ctx, args),
 });
 
 export const sendMessage = authzMutation({
@@ -156,16 +91,6 @@ export const markThreadRead = authzMutation({
   handler: async (ctx, args) => await markThreadReadForActor(ctx, args),
 });
 
-export const getThreadStatus = authzQuery({
-  args: { threadId: v.id("commsThreads") },
-  handler: async (ctx, args) => await getThreadStatusForActor(ctx, args),
-});
-
-export const getMessageInternal = internalQuery({
-  args: { messageId: v.id("commsMessages") },
-  handler: async (ctx, args) => await getMessageInternalService(ctx, args),
-});
-
 export const applyMessageModeration = internalMutation({
   args: {
     messageId: v.id("commsMessages"),
@@ -186,4 +111,20 @@ export const archiveConversationForBooking = internalMutation({
   args: { bookingId: v.id("bookings") },
   handler: async (ctx, args) =>
     await archiveConversationForBookingService(ctx, args),
+});
+
+export const heartbeat = authzMutation({
+  rateLimit: "heartbeat",
+  args: {
+    conversationId: v.id("commsConversations"),
+    sessionId: v.optional(v.string()),
+    intervalMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => await heartbeatPresence(ctx, args),
+});
+
+export const disconnect = authzMutation({
+  rateLimit: "heartbeat",
+  args: { sessionToken: v.string() },
+  handler: async (ctx, args) => await disconnectPresence(ctx, args),
 });

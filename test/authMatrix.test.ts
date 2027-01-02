@@ -727,20 +727,20 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
     assertAllowed: expectArr,
   },
   {
-    ref: "api.comms.chat.createConversation",
+    ref: "api.comms.mutations.createConversation",
     access: "member",
     call: (a, fx) =>
-      a.mutation(api.comms.chat.createConversation, {
+      a.mutation(api.comms.mutations.createConversation, {
         ...orgArg(fx),
         title: "Auth Matrix Conversation",
       }),
     assertAllowed: expectId("conversationId"),
   },
   {
-    ref: "api.comms.chat.sendMessage",
+    ref: "api.comms.mutations.sendMessage",
     access: "member",
     call: (a, fx) =>
-      a.mutation(api.comms.chat.sendMessage, {
+      a.mutation(api.comms.mutations.sendMessage, {
         ...orgArg(fx),
         conversationId: fx.conversationId,
         threadId: fx.threadId,
@@ -753,24 +753,30 @@ const MATRIX_ENDPOINTS: ReadonlyArray<EndpointCase> = [
       }),
   },
   {
-    ref: "api.comms.presence.disconnect",
+    ref: "api.comms.mutations.disconnect",
     access: "authenticated",
     call: (a) =>
-      a.mutation(api.comms.presence.disconnect, {
+      a.mutation(api.comms.mutations.disconnect, {
         sessionToken: "auth-matrix-session-token",
       }),
     assertAllowed: (r) => expect(r).toBeNull(),
   },
   {
-    ref: "api.comms.presence.heartbeat",
+    ref: "api.comms.mutations.heartbeat",
     access: "member",
     call: (a, fx) =>
-      a.mutation(api.comms.presence.heartbeat, {
+      a.mutation(api.comms.mutations.heartbeat, {
         ...orgArg(fx),
         conversationId: fx.conversationId,
       }),
     assertAllowed: (r) =>
       expect(r).toMatchObject({ sessionToken: expect.any(String) }),
+  },
+  {
+    ref: "api.comms.queries.listConversations",
+    access: "member",
+    call: (a, fx) => a.query(api.comms.queries.listConversations, orgArg(fx)),
+    assertAllowed: expectArr,
   },
   {
     ref: "api.content.moderationQueue.retryTargetModeration",

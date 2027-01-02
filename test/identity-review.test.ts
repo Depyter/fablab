@@ -728,7 +728,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
 
     await withUnmoderatedText(async () => {
       const { conversationId } = await ctx.tMaker.mutation(
-        api.comms.chat.createConversation,
+        api.comms.mutations.createConversation,
         {
           organizationId: org,
           title: "Private Ops",
@@ -737,7 +737,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
         },
       );
       const { threadId } = await ctx.tMaker.mutation(
-        api.comms.chat.createThread,
+        api.comms.mutations.createThread,
         {
           organizationId: org,
           conversationId,
@@ -746,7 +746,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
       );
       const canSee = async () =>
         (
-          await target.t.query(api.comms.chat.listConversations, {
+          await target.t.query(api.comms.queries.listConversations, {
             organizationId: org,
           })
         ).some((c) => c._id === conversationId);
@@ -771,7 +771,7 @@ describe("identity + auth review regressions (P1/P2)", () => {
       await acceptInv(target.t, reinvite.invitationId);
       expect(await canSee()).toBe(false);
       await throws(
-        target.t.mutation(api.comms.chat.sendMessage, {
+        target.t.mutation(api.comms.mutations.sendMessage, {
           organizationId: org,
           conversationId,
           threadId,

@@ -4,7 +4,7 @@ import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import { listBookingDocsByOccurrence } from "../../bookings/service";
 import { getMaterialById, getResourceById } from "../../catalog/service";
-import { getConversationLocatorForEntity } from "../../comms/service";
+import { getConversationLocatorForEntity } from "../../comms/helpers";
 import { getProfileById } from "../../identity/helpers";
 import {
   assertEpochMs,

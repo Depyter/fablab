@@ -85,7 +85,7 @@ async function conv(
   memberProfileIds: Array<Id<"userProfile">>,
 ) {
   const { conversationId } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     {
       organizationId,
       title: "Final Review Presence",
@@ -264,15 +264,15 @@ describe("final review identity & presence regressions", () => {
       name: "Presence Ghost",
     });
 
-    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: orgId,
       conversationId: convId,
     });
-    await ctx.tMaker.mutation(api.comms.presence.heartbeat, {
+    await ctx.tMaker.mutation(api.comms.mutations.heartbeat, {
       organizationId: orgId,
       conversationId: convId,
     });
-    await tGhost.mutation(api.comms.presence.heartbeat, {
+    await tGhost.mutation(api.comms.mutations.heartbeat, {
       organizationId: orgId,
       conversationId: convId,
     });
@@ -291,7 +291,7 @@ describe("final review identity & presence regressions", () => {
       });
     });
 
-    const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
+    const listed = await ctx.tMaker.query(api.comms.queries.listPresence, {
       organizationId: orgId,
       conversationId: convId,
     });
@@ -312,12 +312,12 @@ describe("final review identity & presence regressions", () => {
     });
     for (const call of [
       () =>
-        tOutsider.query(api.comms.presence.listPresence, {
+        tOutsider.query(api.comms.queries.listPresence, {
           organizationId: orgId,
           conversationId: convId,
         }),
       () =>
-        tOutsider.mutation(api.comms.presence.heartbeat, {
+        tOutsider.mutation(api.comms.mutations.heartbeat, {
           organizationId: orgId,
           conversationId: convId,
         }),
@@ -325,7 +325,7 @@ describe("final review identity & presence regressions", () => {
       await fail(call(), /not-a-room-member/);
     }
     await fail(
-      ctx.tAera.query(api.comms.presence.listPresence, {
+      ctx.tAera.query(api.comms.queries.listPresence, {
         organizationId: orgId,
         conversationId: convId,
       }),

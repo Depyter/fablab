@@ -55,8 +55,10 @@ export function NewConversationSheet({
 }) {
   const { members, profile } = useChatLayout();
   const { pending, run } = useAdminAction();
-  const createConversation = useMutation(api.comms.chat.createConversation);
-  const createThread = useMutation(api.comms.chat.createThread);
+  const createConversation = useMutation(
+    api.comms.mutations.createConversation,
+  );
+  const createThread = useMutation(api.comms.mutations.createThread);
   const [title, setTitle] = useState("");
   const [threadTitle, setThreadTitle] = useState("General");
   const [kind, setKind] = useState<ConversationKind>("channel");

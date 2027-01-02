@@ -81,14 +81,17 @@ async function insertPendingTargets(
   org: OrgId,
 ): Promise<Record<ModerationTargetType, TargetFixture>> {
   const { conversationId } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     { organizationId: org, title: "Adversarial Moderation" },
   );
-  const { threadId } = await ctx.tMaker.mutation(api.comms.chat.createThread, {
-    organizationId: org,
-    conversationId,
-    title: "Adversarial Thread",
-  });
+  const { threadId } = await ctx.tMaker.mutation(
+    api.comms.mutations.createThread,
+    {
+      organizationId: org,
+      conversationId,
+      title: "Adversarial Thread",
+    },
+  );
   const eventTypeId = await insertEventType(ctx.t, {
     organizationId: org,
     name: "Adversarial Event",

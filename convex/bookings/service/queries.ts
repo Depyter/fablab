@@ -3,7 +3,7 @@ import { unitToMinutes } from "../../../shared/money";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import { getMaterialById, getResourceById } from "../../catalog/service";
-import { getConversationLocatorForEntity } from "../../comms/service";
+import { getConversationLocatorForEntity } from "../../comms/helpers";
 import {
   getEventTypeById,
   getOccurrenceById,

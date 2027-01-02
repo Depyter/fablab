@@ -21,7 +21,7 @@ export function ChatLayout() {
   const [newConversationOpen, setNewConversationOpen] = useState(false);
 
   const conversationsQuery = useQuery(
-    convexQuery(api.comms.chat.listConversations, {}),
+    convexQuery(api.comms.queries.listConversations, {}),
   );
   const membersQuery = useQuery(
     convexQuery(api.identity.queries.listMembers, {}),

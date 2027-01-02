@@ -20,7 +20,7 @@ import {
   applyMessageModerationState,
   clearMessageModerationTaskReference,
   getMessageInternal,
-} from "../../comms/service";
+} from "../../comms/helpers";
 import {
   applyEventTypeModerationState,
   clearEventTypeModerationTaskReference,

@@ -7,7 +7,7 @@ import {
   listBookingDocsByOccurrence,
   transitionBooking,
 } from "../bookings/service";
-import { ensureEntityConversation, postSystemMessage } from "../comms/service";
+import { ensureEntityConversation, postSystemMessage } from "../comms/helpers";
 import {
   getMembershipForOrgUser,
   getOrganizationById,

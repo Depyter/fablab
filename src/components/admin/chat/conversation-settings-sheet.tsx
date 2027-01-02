@@ -67,9 +67,11 @@ function ConversationSettingsContent({
   const live =
     conversations?.find((item) => item._id === conversation._id) ??
     conversation;
-  const updateTitle = useMutation(api.comms.chat.updateConversationTitle);
-  const addMember = useMutation(api.comms.chat.addConversationMember);
-  const removeMember = useMutation(api.comms.chat.removeConversationMember);
+  const updateTitle = useMutation(api.comms.mutations.updateConversationTitle);
+  const addMember = useMutation(api.comms.mutations.addConversationMember);
+  const removeMember = useMutation(
+    api.comms.mutations.removeConversationMember,
+  );
   const { run } = useAdminAction();
 
   const [title, setTitle] = useState(live.title);
@@ -78,12 +80,12 @@ function ConversationSettingsContent({
   const [removeTarget, setRemoveTarget] = useState<ChatMemberDto | null>(null);
 
   const membersQuery = useQuery(
-    convexQuery(api.comms.chat.listConversationMembers, {
+    convexQuery(api.comms.queries.listConversationMembers, {
       conversationId: live._id,
     }),
   );
   const addableQuery = useQuery(
-    convexQuery(api.comms.chat.listAddableMembers, {
+    convexQuery(api.comms.queries.listAddableMembers, {
       conversationId: live._id,
       limit: 25,
       ...(memberSearch.trim() ? { search: memberSearch.trim() } : {}),

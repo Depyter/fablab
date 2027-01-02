@@ -387,7 +387,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
     });
 
     const { conversationId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: org,
         title: "Sibling Chat",
@@ -395,20 +395,23 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
       },
     );
     const { threadId } = await ctx.tMaker.mutation(
-      api.comms.chat.createThread,
+      api.comms.mutations.createThread,
       { organizationId: org, conversationId, title: "Sibling Thread" },
     );
-    await ctx.tHarley.mutation(api.comms.chat.sendMessage, {
+    await ctx.tHarley.mutation(api.comms.mutations.sendMessage, {
       organizationId: org,
       conversationId,
       threadId,
       content: "attachment message",
       attachmentFileIds: [cleanFileId],
     });
-    const beforeSibling = await ctx.tHarley.query(api.comms.chat.listMessages, {
-      organizationId: org,
-      threadId,
-    });
+    const beforeSibling = await ctx.tHarley.query(
+      api.comms.queries.listMessages,
+      {
+        organizationId: org,
+        threadId,
+      },
+    );
     expect(beforeSibling[0]?.files).toHaveLength(1);
     expect(typeof beforeSibling[0]?.fileUrl).toBe("string");
 
@@ -421,7 +424,7 @@ describe("final review: discovery cache poisoning, races, and org scoping", () =
       moderationStatus: "flagged",
     });
 
-    const chatAfter = await ctx.tHarley.query(api.comms.chat.listMessages, {
+    const chatAfter = await ctx.tHarley.query(api.comms.queries.listMessages, {
       organizationId: org,
       threadId,
     });

@@ -152,11 +152,11 @@ describe("moderation unification: commsMessage generic queue integration", () =>
       const ctx = await setupUsers();
       const organizationId = await createOrg(ctx, "Unified Comms Org");
       const { conversationId } = await ctx.tMaker.mutation(
-        api.comms.chat.createConversation,
+        api.comms.mutations.createConversation,
         { organizationId, title: "Unified Moderation" },
       );
       const { threadId } = await ctx.tMaker.mutation(
-        api.comms.chat.createThread,
+        api.comms.mutations.createThread,
         { organizationId, conversationId, title: "Moderation Thread" },
       );
       const insertMsg = (
@@ -175,7 +175,7 @@ describe("moderation unification: commsMessage generic queue integration", () =>
           }),
         );
       const listMsgs = () =>
-        ctx.tMaker.query(api.comms.chat.listMessages, {
+        ctx.tMaker.query(api.comms.queries.listMessages, {
           organizationId,
           threadId,
           limit: 100,

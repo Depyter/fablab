@@ -47,11 +47,11 @@ async function setupChat(ctx: TestSetup, orgName: string, title = "Chat") {
   const harleyId = await profileIdBySubject(ctx.t, "1");
   await addMember(ctx, org, harleyId);
   const { conversationId: conv } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     { organizationId: org, title, memberProfileIds: [harleyId] },
   );
   const { threadId: th } = await ctx.tMaker.mutation(
-    api.comms.chat.createThread,
+    api.comms.mutations.createThread,
     { organizationId: org, conversationId: conv, title: "General" },
   );
   return { org, harleyId, conv, th };
@@ -213,7 +213,7 @@ describe("comms-review chat moderation fail-closed", () => {
       "Mod",
     );
     const list = () =>
-      ctx.tMaker.query(api.comms.chat.listMessages, {
+      ctx.tMaker.query(api.comms.queries.listMessages, {
         organizationId: org,
         threadId: th,
       });
@@ -223,7 +223,7 @@ describe("comms-review chat moderation fail-closed", () => {
       content: string,
       attachmentFileIds?: Array<Id<"fileRecords">>,
     ) =>
-      ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      ctx.tMaker.mutation(api.comms.mutations.sendMessage, {
         organizationId: org,
         conversationId: conv,
         threadId: th,
@@ -282,14 +282,14 @@ describe("comms-review chat moderation fail-closed", () => {
       "Mod2",
     );
     const list = () =>
-      ctx.tMaker.query(api.comms.chat.listMessages, {
+      ctx.tMaker.query(api.comms.queries.listMessages, {
         organizationId: org,
         threadId: th,
       });
     const getMsg = (id: Id<"commsMessages">) =>
       getDoc(ctx, "commsMessages", id);
     const send = (content: string) =>
-      ctx.tMaker.mutation(api.comms.chat.sendMessage, {
+      ctx.tMaker.mutation(api.comms.mutations.sendMessage, {
         organizationId: org,
         conversationId: conv,
         threadId: th,
@@ -413,7 +413,7 @@ describe("comms-review chat moderation fail-closed", () => {
       }),
     }));
 
-    const harleyList = await ctx.tHarley.query(api.comms.chat.listMessages, {
+    const harleyList = await ctx.tHarley.query(api.comms.queries.listMessages, {
       organizationId: org,
       threadId: th,
     });
@@ -433,7 +433,7 @@ describe("comms-review chat moderation fail-closed", () => {
       moderationStatus: "pending",
     });
 
-    const staffList = await ctx.tMaker.query(api.comms.chat.listMessages, {
+    const staffList = await ctx.tMaker.query(api.comms.queries.listMessages, {
       organizationId: org,
       threadId: th,
     });
@@ -466,17 +466,17 @@ describe("comms-review conversation lifecycle", () => {
 
     await patchDoc(ctx, "commsConversations", conv, { archived: true });
     for (const p of [
-      ctx.tMaker.mutation(api.comms.chat.updateConversationTitle, {
+      ctx.tMaker.mutation(api.comms.mutations.updateConversationTitle, {
         organizationId: org,
         conversationId: conv,
         title: "Nope",
       }),
-      ctx.tMaker.mutation(api.comms.chat.addConversationMember, {
+      ctx.tMaker.mutation(api.comms.mutations.addConversationMember, {
         organizationId: org,
         conversationId: conv,
         userProfileId: dana.id,
       }),
-      ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+      ctx.tMaker.mutation(api.comms.mutations.removeConversationMember, {
         organizationId: org,
         conversationId: conv,
         userProfileId: harleyId,
@@ -486,11 +486,11 @@ describe("comms-review conversation lifecycle", () => {
     }
 
     const { conversationId: soloId } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       { organizationId: org, title: "Solo" },
     );
     await throws(
-      ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+      ctx.tMaker.mutation(api.comms.mutations.removeConversationMember, {
         organizationId: org,
         conversationId: soloId,
         userProfileId: ctx.makerId,
@@ -501,7 +501,7 @@ describe("comms-review conversation lifecycle", () => {
     await patchDoc(ctx, "commsConversations", conv, { archived: false });
 
     const now = Date.now();
-    await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: org,
       conversationId: conv,
     });
@@ -537,13 +537,13 @@ describe("comms-review conversation lifecycle", () => {
       }
       return ids;
     });
-    await ctx.tMaker.mutation(api.comms.chat.removeConversationMember, {
+    await ctx.tMaker.mutation(api.comms.mutations.removeConversationMember, {
       organizationId: org,
       conversationId: conv,
       userProfileId: harleyId,
     });
     const presenceAfter = await ctx.tMaker.query(
-      api.comms.presence.listPresence,
+      api.comms.queries.listPresence,
       { organizationId: org, conversationId: conv },
     );
     expect(presenceAfter).toEqual([]);
@@ -592,7 +592,7 @@ describe("comms-review chat pagination bounds", () => {
       maximumRowsRead?: number;
       maximumBytesRead?: number;
     }) =>
-      ctx.tMaker.query(api.comms.chat.getMessagesPaginated, {
+      ctx.tMaker.query(api.comms.queries.getMessagesPaginated, {
         organizationId: org,
         conversationId: conv,
         threadId: th,
@@ -631,18 +631,18 @@ describe("comms-review presence sessions and disconnect", () => {
     );
 
     const listPresence = () =>
-      ctx.tMaker.query(api.comms.presence.listPresence, {
+      ctx.tMaker.query(api.comms.queries.listPresence, {
         organizationId: org,
         conversationId: conv,
       });
 
-    const tabA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const tabA = await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: org,
       conversationId: conv,
       sessionId: "tab-a",
       intervalMs: 10_000,
     });
-    const tabB = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const tabB = await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: org,
       conversationId: conv,
       sessionId: "tab-b",
@@ -652,21 +652,21 @@ describe("comms-review presence sessions and disconnect", () => {
       harleyId,
     ]);
 
-    await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+    await ctx.tHarley.mutation(api.comms.mutations.disconnect, {
       sessionToken: tabA.sessionToken,
     });
     expect((await listPresence()).map((r) => r.userProfileId)).toEqual([
       harleyId,
     ]);
 
-    await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+    await ctx.tHarley.mutation(api.comms.mutations.disconnect, {
       sessionToken: tabB.sessionToken,
     });
     expect(await listPresence()).toEqual([]);
 
     for (const badInterval of [0, 4_999, 120_001, 10_000.5]) {
       await throws(
-        ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+        ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
           organizationId: org,
           conversationId: conv,
           intervalMs: badInterval,
@@ -682,7 +682,7 @@ describe("comms-review presence sessions and disconnect", () => {
     const harleyId = await profileIdBySubject(ctx.t, "1");
     await addMember(ctx, org, harleyId);
     const { conversationId: convA } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: org,
         title: "Presence Room A",
@@ -690,7 +690,7 @@ describe("comms-review presence sessions and disconnect", () => {
       },
     );
     const { conversationId: convB } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: org,
         title: "Presence Room B",
@@ -698,18 +698,18 @@ describe("comms-review presence sessions and disconnect", () => {
       },
     );
 
-    const beatA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const beatA = await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: org,
       conversationId: convA,
     });
-    const beatB = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const beatB = await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: org,
       conversationId: convB,
     });
     expect(beatA.sessionToken).not.toBe(beatB.sessionToken);
 
     for (const conversationId of [convA, convB]) {
-      const listed = await ctx.tMaker.query(api.comms.presence.listPresence, {
+      const listed = await ctx.tMaker.query(api.comms.queries.listPresence, {
         organizationId: org,
         conversationId,
       });
@@ -724,7 +724,7 @@ describe("comms-review presence sessions and disconnect", () => {
     const harleyId = await profileIdBySubject(ctx.t, "1");
     await addMember(ctx, orgA, harleyId);
     const { conversationId: convA } = await ctx.tMaker.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: orgA,
         title: "Presence Cross-Org A",
@@ -732,7 +732,7 @@ describe("comms-review presence sessions and disconnect", () => {
       },
     );
     const { conversationId: convB } = await ctx.tAera.mutation(
-      api.comms.chat.createConversation,
+      api.comms.mutations.createConversation,
       {
         organizationId: orgB,
         title: "Presence Cross-Org B",
@@ -740,24 +740,24 @@ describe("comms-review presence sessions and disconnect", () => {
       },
     );
 
-    const beatA = await ctx.tHarley.mutation(api.comms.presence.heartbeat, {
+    const beatA = await ctx.tHarley.mutation(api.comms.mutations.heartbeat, {
       organizationId: orgA,
       conversationId: convA,
       sessionId: "shared-tab",
     });
-    const beatB = await ctx.tAera.mutation(api.comms.presence.heartbeat, {
+    const beatB = await ctx.tAera.mutation(api.comms.mutations.heartbeat, {
       organizationId: orgB,
       conversationId: convB,
       sessionId: "shared-tab",
     });
     expect(beatA.sessionToken).not.toBe(beatB.sessionToken);
 
-    const listedA = await ctx.tMaker.query(api.comms.presence.listPresence, {
+    const listedA = await ctx.tMaker.query(api.comms.queries.listPresence, {
       organizationId: orgA,
       conversationId: convA,
     });
     expect(listedA.map((entry) => entry.userProfileId)).toEqual([harleyId]);
-    const listedB = await ctx.tAera.query(api.comms.presence.listPresence, {
+    const listedB = await ctx.tAera.query(api.comms.queries.listPresence, {
       organizationId: orgB,
       conversationId: convB,
     });
@@ -770,7 +770,7 @@ describe("comms-review presence sessions and disconnect", () => {
     let limited = 0;
     for (let i = 0; i < 25; i += 1) {
       try {
-        await ctx.tHarley.mutation(api.comms.presence.disconnect, {
+        await ctx.tHarley.mutation(api.comms.mutations.disconnect, {
           sessionToken: "unknown-session-token",
         });
         allowed += 1;

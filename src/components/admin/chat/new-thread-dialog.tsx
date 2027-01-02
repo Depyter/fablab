@@ -34,7 +34,7 @@ export function NewThreadDialog({
   ) => void;
 }) {
   const { pending, run } = useAdminAction();
-  const createThread = useMutation(api.comms.chat.createThread);
+  const createThread = useMutation(api.comms.mutations.createThread);
   const [title, setTitle] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 

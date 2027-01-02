@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { applyMessageModerationState } from "../convex/comms/service";
+import { applyMessageModerationState } from "../convex/comms/helpers";
 import {
   applyModerationTargetState,
   loadModerationTargetState,
@@ -84,17 +84,20 @@ async function insertTargetFixtures(
   organizationId: Id<"organizations">,
 ): Promise<Record<ModerationTargetType, string>> {
   const { conversationId } = await ctx.tMaker.mutation(
-    api.comms.chat.createConversation,
+    api.comms.mutations.createConversation,
     {
       organizationId,
       title: "Review Fixes Moderation",
     },
   );
-  const { threadId } = await ctx.tMaker.mutation(api.comms.chat.createThread, {
-    organizationId,
-    conversationId,
-    title: "Review Fixes Thread",
-  });
+  const { threadId } = await ctx.tMaker.mutation(
+    api.comms.mutations.createThread,
+    {
+      organizationId,
+      conversationId,
+      title: "Review Fixes Thread",
+    },
+  );
   const eventType = await insertEventType(ctx, {
     organizationId,
     name: "Transition Event",
