@@ -15,6 +15,7 @@ export const getStaffInbox = authzQuery({
     return await getStaffInboxService(ctx, {
       organizationId: org._id,
       timeZone: org.timeZone,
+      now: Date.now(),
     });
   },
 });

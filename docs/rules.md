@@ -110,7 +110,7 @@
   `authzMutation` / `authzAction` / `publicQuery` wrapper using the single
   `{ args, handler }` object shape with an explicit `args` validator. Direct
   `Math.random()` calls are rejected in all wrapper handlers, and direct
-  `Date.now()` calls are rejected in `authzQuery`/`publicQuery` handlers.
+  `Date.now()` calls are rejected in `publicQuery` handlers.
   `test/authMatrixContract.ts` is the lean curated runtime-matrix contract
   (tier + platform-admin bypass for endpoints exercised in
   `test/authMatrix.test.ts`); `bun run verify:endpoints` verifies every
@@ -321,7 +321,7 @@ for the full harness layout.
   `scripts/verify-endpoints.mjs` guard (`bun run verify:endpoints`) enforces
   the single `{ args, handler }` shape + explicit `args` validator, rejects
   direct `Math.random()` in all wrapper handlers and `Date.now()` in
-  `authzQuery`/`publicQuery`, checks generated `api.d.ts` public refs against
+  `publicQuery`, checks generated `api.d.ts` public refs against
   exported source wrappers, verifies contract refs exist and every public
   endpoint module has runtime-matrix coverage, and enforces public allowlist
   parity.

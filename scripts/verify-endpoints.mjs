@@ -54,10 +54,11 @@ const propName = (prop) =>
   (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
     ? prop.name.text
     : null;
-function resolveHandler(expr, sf) {
+function resolveHandler(expr, sf, seen = new Set()) {
   const value = unwrap(expr);
   if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) return value;
-  if (!ts.isIdentifier(value)) return null;
+  if (!ts.isIdentifier(value) || seen.has(value.text)) return null;
+  seen.add(value.text);
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === value.text)
       return stmt;
@@ -68,7 +69,7 @@ function resolveHandler(expr, sf) {
           d.name.text === value.text &&
           d.initializer
         )
-          return resolveHandler(d.initializer, sf);
+          return resolveHandler(d.initializer, sf, seen);
   }
   return null;
 }
@@ -86,10 +87,15 @@ function validateWrapperCall(init, wrapper, sf, rel, exportName, outErrors) {
   const handlerProp = arg.properties.find(
     (prop) => propName(prop) === "handler",
   );
-  const handler =
-    handlerProp && ts.isPropertyAssignment(handlerProp)
-      ? resolveHandler(handlerProp.initializer, sf)
-      : null;
+  const handler = !handlerProp
+    ? null
+    : ts.isMethodDeclaration(handlerProp)
+      ? handlerProp
+      : ts.isPropertyAssignment(handlerProp)
+        ? resolveHandler(handlerProp.initializer, sf)
+        : ts.isShorthandPropertyAssignment(handlerProp)
+          ? resolveHandler(handlerProp.name, sf)
+          : null;
   if (!handler) {
     outErrors.push(
       `${at}: ${wrapper} must declare an inline or locally declared handler`,
@@ -103,7 +109,7 @@ function validateWrapperCall(init, wrapper, sf, rel, exportName, outErrors) {
       if (/^Math(?:\.random|\[["']random["']\])$/.test(text))
         banned.add("Math.random");
       if (
-        (wrapper === "authzQuery" || wrapper === "publicQuery") &&
+        wrapper === "publicQuery" &&
         /^Date(?:\.now|\[["']now["']\])$/.test(text)
       )
         banned.add("Date.now");

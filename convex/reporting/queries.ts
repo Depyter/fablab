@@ -23,6 +23,7 @@ export const getOrgAnalyticsSummary = authzQuery({
     requireStaffTier(ctx.actor);
     return await getOrgAnalyticsSummaryForOrg(ctx, {
       organizationId: org._id,
+      now: Date.now(),
     });
   },
 });

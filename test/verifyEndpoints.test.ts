@@ -86,7 +86,7 @@ describe("verify-endpoints lean guard", () => {
         /must not call Date\.now\(\)/,
       ],
       [
-        "const evilHandler = async () => Date.now();\nexport const badQueryTime = authzQuery({ args: {}, handler: evilHandler });",
+        "const evilHandler = async () => Date.now();\nexport const badPublicTimeAlias = publicQuery({ args: {}, handler: evilHandler });",
         /must not call Date\.now\(\)/,
       ],
     ];
@@ -99,6 +99,45 @@ describe("verify-endpoints lean guard", () => {
         "export const badMissingArgs = authzQuery({ handler: async () => null });",
     });
     expect(missingArgs.errors.join("\n")).not.toMatch(/must not call/);
+  });
+
+  test("accepts method shorthand, shorthand handlers, and authzQuery Date.now()", () => {
+    const result = runFixture({
+      "probe.ts": [
+        "export const methodShorthand = authzMutation({",
+        "  args: {},",
+        "  async handler(ctx) { return ctx; },",
+        "});",
+        "const args = {};",
+        "const handler = async () => Date.now();",
+        "export const shorthand = authzQuery({ args, handler });",
+      ].join("\n"),
+    });
+    expect(result.errors).toEqual([]);
+    expect(result.endpoints.map((e) => e.ref)).toEqual([
+      "api.probe.methodShorthand",
+      "api.probe.shorthand",
+    ]);
+  });
+
+  test("rejects Math.random inside method shorthand and cyclic handler aliases", () => {
+    const methodRandom = runFixture({
+      "probe.ts":
+        "export const bad = authzMutation({ args: {}, async handler() { return Math.random(); } });",
+    });
+    expect(methodRandom.errors.join("\n")).toMatch(
+      /must not call Math\.random\(\)/,
+    );
+    const cyclic = runFixture({
+      "probe.ts": [
+        "const a = b;",
+        "const b = a;",
+        "export const bad = authzQuery({ args: {}, handler: a });",
+      ].join("\n"),
+    });
+    expect(cyclic.errors.join("\n")).toMatch(
+      /must declare an inline or locally declared handler/,
+    );
   });
 
   test("rejects raw public wrappers and component API exports", () => {

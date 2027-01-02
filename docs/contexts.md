@@ -104,7 +104,7 @@ client-callable `FunctionReference` leaf in `convex/_generated/api.d.ts`
 against exported `authzQuery`/`authzMutation`/`authzAction`/`publicQuery`
 wrappers in source, enforces the single `{ args, handler }` object shape with
 an explicit `args` validator, rejects direct `Math.random()` calls in all
-wrapper handlers and `Date.now()` in `authzQuery`/`publicQuery` handlers,
+wrapper handlers and `Date.now()` in `publicQuery` handlers,
 verifies every `test/authMatrixContract.ts` ref exists in source and every
 public endpoint module has at least one runtime-matrix contract entry, and
 checks `PUBLIC_ENDPOINT_ALLOWLIST` parity. Standard Convex registrar rules
