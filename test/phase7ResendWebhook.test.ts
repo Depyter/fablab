@@ -142,9 +142,9 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     ] as const) {
       const msgId = `re_${expectedStatus}`;
       const rowId = await addSentNotif(ctx, orgId, msgId);
-      const before = Date.now();
+      const before = await ctx.t.run(async () => Date.now());
       const result = await sendEv(ctx, msgId, eventType);
-      const after = Date.now();
+      const after = await ctx.t.run(async () => Date.now());
 
       expect(result).toEqual({ updated: 1, providerStatus: expectedStatus });
       const row = await getNotif(ctx, rowId);
@@ -336,7 +336,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
     const { orgId } = await createFixture(ctx);
 
     const bouncedId = await addSentNotif(ctx, orgId, "re_bounced");
-    const beforeBounce = Date.now();
+    const beforeBounce = await ctx.t.run(async () => Date.now());
     expect(
       await sendEv(
         ctx,
@@ -345,7 +345,7 @@ describe("Phase 7 Resend delivery-event webhook", () => {
         bouncePayload("Mailbox does not exist"),
       ),
     ).toEqual({ updated: 1, providerStatus: "bounced" });
-    const afterBounce = Date.now();
+    const afterBounce = await ctx.t.run(async () => Date.now());
     const bounced = await getNotif(ctx, bouncedId);
     expect(bounced).toMatchObject({
       status: "sent",

@@ -59,6 +59,13 @@ function assertWallParts(w: WallTimeParts): void {
   }
 }
 
+function zonedWallDate(wall: WallTimeParts, timeZone: string): TZDate {
+  const date = new TZDate(0, timeZone);
+  date.setFullYear(wall.year, wall.month - 1, wall.day);
+  date.setHours(wall.hour, wall.minute, wall.second, 0);
+  return date;
+}
+
 function sameWall(a: WallTimeParts, b: WallTimeParts): boolean {
   return (
     a.year === b.year &&
@@ -98,16 +105,18 @@ export function wallTimeToEpoch(
   }
   assertWallParts(wall);
   assertValidTimeZone(timeZone);
-  const date = new TZDate(
-    wall.year,
-    wall.month - 1,
-    wall.day,
-    wall.hour,
-    wall.minute,
-    wall.second,
-    timeZone,
-  );
-  const epochMs = date.getTime();
+  const date = zonedWallDate(wall, timeZone);
+  let epochMs = date.getTime();
+  if (wall.year >= 0 && wall.year <= 99) {
+    // Date/TZDate constructors map years 0..99 to 1900..1999; resolve the
+    // early-year wall time against its UTC base and fractional-minute offset.
+    const base = new Date(0);
+    base.setUTCFullYear(wall.year, wall.month - 1, wall.day);
+    base.setUTCHours(wall.hour, wall.minute, wall.second, 0);
+    const baseMs = base.getTime();
+    const first = baseMs - tzOffset(timeZone, new Date(baseMs)) * 60_000;
+    epochMs = baseMs - tzOffset(timeZone, new Date(first)) * 60_000;
+  }
   if (!Number.isFinite(epochMs)) {
     throw new Error(
       `Cannot resolve local time ${JSON.stringify(wall)} in ${timeZone}`,
